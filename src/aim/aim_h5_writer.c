@@ -268,14 +268,15 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
              h5_put_str_scalar(g_sys, "model", d->model ? d->model : "SCF") &&
              h5_put_f64_scalar(g_sys, "net_charge", d->net_charge) &&
              h5_put_f64_scalar(g_sys, "n_electrons", d->n_electrons) &&
-             h5_put_i32_scalar(g_sys, "n_alpha_electrons", d->n_alpha) &&
-             h5_put_i32_scalar(g_sys, "n_beta_electrons", d->n_beta) &&
              h5_put_i32_scalar(g_sys, "multiplicity", d->multiplicity) &&
              h5_put_i32_scalar(g_sys, "is_four_component", d->is_four_component ? 1 : 0) &&
              h5_put_i32_scalar(g_sys, "is_spinor", d->is_spinor ? 1 : 0) &&
              h5_put_i32_scalar(g_sys, "is_spin_free", d->is_spin_free ? 1 : 0) &&
              h5_put_f64_scalar(g_sys, "c_au", d->c_au > 0.0 ? d->c_au : 137.035999074) &&
              h5_put_i32_scalar(g_sys, "pair_density_unavailable", d->pair_density_unavailable ? 1 : 0);
+        if (ok && !d->is_spinor)
+            ok = h5_put_i32_scalar(g_sys, "n_alpha_electrons", d->n_alpha) &&
+                 h5_put_i32_scalar(g_sys, "n_beta_electrons", d->n_beta);
         if (ok && d->rel_hamiltonian && d->rel_hamiltonian[0] && strcmp(d->rel_hamiltonian, "NONE") != 0)
             ok = h5_put_str_scalar(g_sys, "relativistic_hamiltonian", d->rel_hamiltonian);
         if (ok && d->is_spinor)
@@ -285,38 +286,42 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
     }
 
     /* 3. /basis & 4. /orbitals & 5. /rdm */
+    if (ok && d->n_prim_l > 0) {
+        ok = write_unrolled_prims(g_basis, d->is_spinor ? "electronic_large" : "electronic_scalar",
+                                  d->n_prim_l, d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
+    }
+    if (ok && d->is_spinor && d->n_prim_s > 0) {
+        ok = write_unrolled_prims(g_basis, "electronic_small", d->n_prim_s,
+                                  d->s_center0, d->s_lx, d->s_ly, d->s_lz, d->s_exponents);
+    }
+    if (ok && d->n_mo > 0 && d->n_prim_l > 0) {
+        hsize_t dno[1] = {(hsize_t)d->n_mo};
+        hsize_t dmc[2] = {(hsize_t)d->n_mo, (hsize_t)d->n_prim_l};
+        ok = h5_put_i32_scalar(g_orb, "mo_count", d->n_mo) &&
+             h5_put_f64_arr(g_orb, "occupations", 1, dno, d->mo_occ) &&
+             h5_put_f64_arr(g_orb, "prim_coeffs_re", 2, dmc, d->mo_prim_re);
+        if (ok && d->mo_prim_im)
+            ok = h5_put_f64_arr(g_orb, "prim_coeffs_im", 2, dmc, d->mo_prim_im);
+        if (ok && d->mo_energies)
+            ok = h5_put_f64_arr(g_orb, "energies_hartree", 1, dno, d->mo_energies);
+        if (ok && d->mo_spin_types) {
+            char *sp_buf = (char *)calloc((size_t)d->n_mo * 16u, 1u);
+            if (!sp_buf) ok = 0;
+            else {
+                for (int32_t m = 0; m < d->n_mo; ++m)
+                    snprintf(sp_buf + (size_t)m * 16u, 16u, "%s",
+                             d->mo_spin_types[m] ? d->mo_spin_types[m] : "Alpha and Beta");
+                ok = h5_put_str_arr(g_orb, "spin_types", (size_t)d->n_mo, 16u, sp_buf);
+                free(sp_buf);
+            }
+        }
+        if (ok && d->n_ext_mo > 0 && d->ext_mo_prim_re) {
+            hsize_t dex[2] = {(hsize_t)d->n_ext_mo, (hsize_t)d->n_prim_l};
+            ok = h5_put_i32_scalar(g_orb, "extended_mo_count", d->n_ext_mo) &&
+                 h5_put_f64_arr(g_orb, "extended_prim_coeffs_re", 2, dex, d->ext_mo_prim_re);
+        }
+    }
     if (ok && !d->is_spinor) {
-        if (d->n_prim_l > 0) {
-            ok = write_unrolled_prims(g_basis, "electronic_scalar", d->n_prim_l,
-                                      d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
-        }
-        if (ok && d->n_mo > 0 && d->n_prim_l > 0) {
-            hsize_t dno[1] = {(hsize_t)d->n_mo};
-            hsize_t dmc[2] = {(hsize_t)d->n_mo, (hsize_t)d->n_prim_l};
-            ok = h5_put_i32_scalar(g_orb, "mo_count", d->n_mo) &&
-                 h5_put_f64_arr(g_orb, "occupations", 1, dno, d->mo_occ) &&
-                 h5_put_f64_arr(g_orb, "prim_coeffs_re", 2, dmc, d->mo_prim_re);
-            if (ok && d->mo_prim_im)
-                ok = h5_put_f64_arr(g_orb, "prim_coeffs_im", 2, dmc, d->mo_prim_im);
-            if (ok && d->mo_energies)
-                ok = h5_put_f64_arr(g_orb, "energies_hartree", 1, dno, d->mo_energies);
-            if (ok && d->mo_spin_types) {
-                char *sp_buf = (char *)calloc((size_t)d->n_mo * 16u, 1u);
-                if (!sp_buf) ok = 0;
-                else {
-                    for (int32_t m = 0; m < d->n_mo; ++m)
-                        snprintf(sp_buf + (size_t)m * 16u, 16u, "%s",
-                                 d->mo_spin_types[m] ? d->mo_spin_types[m] : "Alpha and Beta");
-                    ok = h5_put_str_arr(g_orb, "spin_types", (size_t)d->n_mo, 16u, sp_buf);
-                    free(sp_buf);
-                }
-            }
-            if (ok && d->n_ext_mo > 0 && d->ext_mo_prim_re) {
-                hsize_t dex[2] = {(hsize_t)d->n_ext_mo, (hsize_t)d->n_prim_l};
-                ok = h5_put_i32_scalar(g_orb, "extended_mo_count", d->n_ext_mo) &&
-                     h5_put_f64_arr(g_orb, "extended_prim_coeffs_re", 2, dex, d->ext_mo_prim_re);
-            }
-        }
         if (ok && d->n_rdm1_blocks > 0 && d->rdm1_blocks) {
             hid_t gss = H5Gcreate2(g_rdm, "state_specific_1rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             if (gss < 0) ok = 0;
@@ -375,14 +380,6 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
             }
         }
     } else if (ok) {
-        if (d->n_prim_l > 0) {
-            ok = write_unrolled_prims(g_basis, "electronic_large", d->n_prim_l,
-                                      d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
-        }
-        if (ok && d->n_prim_s > 0) {
-            ok = write_unrolled_prims(g_basis, "electronic_small", d->n_prim_s,
-                                      d->s_center0, d->s_lx, d->s_ly, d->s_lz, d->s_exponents);
-        }
         if (ok && d->n_spinors > 0) {
             ok = h5_put_i32_scalar(g_orb, "n_spinors", d->n_spinors) &&
                  h5_put_i32_scalar(g_orb, "n_kramers_pairs", d->n_kramers_pairs);

@@ -100,7 +100,7 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   }
 
   std::vector<const char *> spinPtrs;
-  if (!snap.isSpinor) {
+  if (snap.nMO > 0) {
     d.n_mo = snap.nMO;
     d.mo_occ = snap.moOcc.empty() ? nullptr : snap.moOcc.data();
     d.mo_energies = snap.moEnergies.empty() ? nullptr : snap.moEnergies.data();
@@ -113,7 +113,8 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     }
     d.n_ext_mo = snap.nExtMO;
     d.ext_mo_prim_re = snap.extMoPrimRe.empty() ? nullptr : snap.extMoPrimRe.data();
-  } else {
+  }
+  if (snap.isSpinor) {
     d.n_spinors = snap.nSpinors;
     d.n_kramers_pairs = snap.nKramersPairs;
     d.pair_index = snap.pairIndex0.empty() ? nullptr : snap.pairIndex0.data();

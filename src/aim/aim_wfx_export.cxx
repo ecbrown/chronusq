@@ -47,6 +47,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <tuple>
@@ -74,6 +75,13 @@ std::string elementSymbolFromZ(int32_t Z) {
   if (Z >= 0 && Z < static_cast<int32_t>(sizeof(syms) / sizeof(syms[0])))
     return syms[Z];
   return "X";
+}
+
+void clearIfZero(std::vector<double> &v) {
+  for (double x : v) {
+    if (x != 0.0) return;
+  }
+  v.clear();
 }
 
 struct AOPrimMapEntry {
@@ -314,11 +322,137 @@ void fillGeometryAndFields(
 }
 
 template <typename MatsT, typename IntsT>
+void populateTwoCompChargeNaturalOrbitals(
+    WavefunctionSnapshot &snap,
+    SingleSlater<MatsT, IntsT> &ss,
+    const UnfoldedBasisData &ubasis) {
+  // The real spatial projection below requires real-valued basis functions.
+  // The native spinors and their complex 1-RDM remain available for London AOs.
+  if (ss.nC != 2 || snap.londonGIAO || snap.oneRDMs.empty() || !ss.aoints_ || !ss.aoints_->overlap) return;
+  const size_t NB = ss.nAlphaOrbital();
+  if (NB == 0 || NB > static_cast<size_t>(std::numeric_limits<int32_t>::max()) / 2) return;
+  const size_t nSpinor = 2 * NB;
+  const auto &rdm1 = snap.oneRDMs[0];
+  if (static_cast<size_t>(rdm1.dimension) != nSpinor ||
+      nSpinor > std::numeric_limits<size_t>::max() / nSpinor ||
+      rdm1.re.size() != nSpinor * nSpinor ||
+      (!rdm1.im.empty() && rdm1.im.size() != rdm1.re.size())) return;
+
+  // Build C_alpha, C_beta (NB x nSpinor, ColMajor) and spinor 1-RDM D_MO (nSpinor x nSpinor).
+  const auto &C = ss.mo[0];
+  std::vector<dcomplex> Ca(NB * nSpinor), Cb(NB * nSpinor), Dmo(nSpinor * nSpinor);
+  for (size_t p = 0; p < nSpinor; ++p) {
+    for (size_t mu = 0; mu < NB; ++mu) {
+      Ca[mu + p * NB] = dcomplex(reVal(C(mu, p)), imVal(C(mu, p)));
+      Cb[mu + p * NB] = dcomplex(reVal(C(NB + mu, p)), imVal(C(NB + mu, p)));
+    }
+    for (size_t q = 0; q < nSpinor; ++q) {
+      const size_t idx = p * nSpinor + q;
+      const double im = rdm1.im.empty() ? 0.0 : rdm1.im[idx];
+      Dmo[p + q * nSpinor] = dcomplex(rdm1.re[idx], im);
+    }
+  }
+
+  std::vector<dcomplex> tmp(NB * nSpinor), Daa(NB * NB), Dbb(NB * NB);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             NB, nSpinor, nSpinor, dcomplex(1.0, 0.0), Ca.data(), NB,
+             Dmo.data(), nSpinor, dcomplex(0.0, 0.0), tmp.data(), NB);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
+             NB, NB, nSpinor, dcomplex(1.0, 0.0), tmp.data(), NB,
+             Ca.data(), NB, dcomplex(0.0, 0.0), Daa.data(), NB);
+
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             NB, nSpinor, nSpinor, dcomplex(1.0, 0.0), Cb.data(), NB,
+             Dmo.data(), nSpinor, dcomplex(0.0, 0.0), tmp.data(), NB);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
+             NB, NB, nSpinor, dcomplex(1.0, 0.0), tmp.data(), NB,
+             Cb.data(), NB, dcomplex(0.0, 0.0), Dbb.data(), NB);
+
+  // Real-symmetrized spatial charge density matrix M = Re(D_aa + D_bb).
+  std::vector<double> mAO(NB * NB, 0.0);
+  for (size_t mu = 0; mu < NB; ++mu) {
+    for (size_t nu = 0; nu < NB; ++nu) {
+      const double a = std::real(Daa[mu + nu * NB] + Dbb[mu + nu * NB]);
+      const double b = std::real(Daa[nu + mu * NB] + Dbb[nu + mu * NB]);
+      mAO[mu + nu * NB] = 0.5 * (a + b);
+    }
+  }
+
+  // Orthogonalize spatial AO overlap S -> S^{1/2}, S^{-1/2}, and diagonalize S^{1/2} M S^{1/2}.
+  const auto &Sraw = ss.aoints_->overlap->matrix();
+  std::vector<double> sMat(NB * NB, 0.0), sEig(NB, 0.0);
+  for (size_t mu = 0; mu < NB; ++mu)
+    for (size_t nu = 0; nu < NB; ++nu)
+      sMat[mu + nu * NB] = 0.5 * (reVal(Sraw(mu, nu)) + reVal(Sraw(nu, mu)));
+  if (HermitianEigen('V', 'U', static_cast<int>(NB), sMat.data(), static_cast<int>(NB), sEig.data())) return;
+  const double cutoff = std::numeric_limits<double>::epsilon() * NB * sEig.back();
+  if (!(sEig.front() > cutoff) || !std::isfinite(sEig.back())) return;
+
+  std::vector<double> sHalf(NB * NB, 0.0), sInvHalf(NB * NB, 0.0);
+  for (size_t k = 0; k < NB; ++k) {
+    const double sq = std::sqrt(sEig[k]);
+    const double inv = 1.0 / sq;
+    for (size_t i = 0; i < NB; ++i) {
+      const double vi = sMat[i + k * NB];
+      for (size_t j = 0; j < NB; ++j) {
+        const double vj = sMat[j + k * NB];
+        sHalf[i + j * NB] += sq * vi * vj;
+        sInvHalf[i + j * NB] += inv * vi * vj;
+      }
+    }
+  }
+
+  std::vector<double> mTmp(NB * NB, 0.0), mOrth(NB * NB, 0.0), mEig(NB, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             NB, NB, NB, 1.0, sHalf.data(), NB, mAO.data(), NB, 0.0, mTmp.data(), NB);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             NB, NB, NB, 1.0, mTmp.data(), NB, sHalf.data(), NB, 0.0, mOrth.data(), NB);
+  if (HermitianEigen('V', 'U', static_cast<int>(NB), mOrth.data(), static_cast<int>(NB), mEig.data())) return;
+
+  std::vector<double> cNO(NB * NB, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             NB, NB, NB, 1.0, sInvHalf.data(), NB, mOrth.data(), NB, 0.0, cNO.data(), NB);
+
+  const int32_t nPrimL = snap.largePrims.nPrimitives;
+  int32_t nOccNO = 0;
+  double trace = 0.0;
+  for (double occ : mEig) {
+    if (!std::isfinite(occ) || occ < -1e-9 || occ > 2.0 + 1e-9) return;
+    if (occ > 1e-12) { ++nOccNO; trace += occ; }
+  }
+  if (std::abs(trace - snap.nElectrons) > 1e-8 * std::max(1, snap.nElectrons)) return;
+
+  snap.nMO = nOccNO;
+  snap.nExtMO = static_cast<int32_t>(NB);
+  snap.moOcc.assign(nOccNO, 0.0);
+  snap.moEnergies.clear();
+  snap.moSpin.assign(nOccNO, "Alpha and Beta");
+  snap.moPrimRe.assign(static_cast<size_t>(nOccNO) * nPrimL, 0.0);
+  snap.extMoPrimRe.assign(NB * nPrimL, 0.0);
+  snap.moPrimIm.clear();
+  snap.extMoPrimIm.clear();
+
+  int32_t occOut = 0;
+  for (size_t idx = 0; idx < NB; ++idx) {
+    const size_t k = NB - 1 - idx;
+    for (const auto &map : ubasis.aoToLarge) {
+      snap.extMoPrimRe[idx * nPrimL + map.primIdx] += cNO[map.aoIdx + k * NB] * map.weight;
+    }
+    if (occOut < nOccNO) {
+      snap.moOcc[occOut] = std::max(0.0, mEig[k]);
+      std::copy_n(&snap.extMoPrimRe[idx * nPrimL], nPrimL,
+                  &snap.moPrimRe[static_cast<size_t>(occOut) * nPrimL]);
+      ++occOut;
+    }
+  }
+}
+
+template <typename MatsT, typename IntsT>
 void populateSingleSlaterTyped(
     WavefunctionSnapshot &snap,
     SingleSlater<MatsT, IntsT> &ss,
     const EMPerturbation &pert,
-    const ExportMetadata &meta) {
+    const ExportMetadata &meta, bool projectCharge = true) {
   bool finiteNuc = false;
   bool isKS = false;
   std::string relHam = "NONE";
@@ -334,7 +468,10 @@ void populateSingleSlaterTyped(
   snap.pairUnavailable = isKS;
 
   if (ss.nC == 4) {
-    if (hopts.SpinFree) relHam = "SF-DYALL";
+    if (hopts.SpinFree && !hopts.BareCoulomb &&
+        (hopts.DiracCoulomb || hopts.DiracCoulombSSSS || hopts.Gaunt || hopts.Gauge)) {
+      relHam = "SF-DYALL";
+    }
     else if (hopts.Gaunt && hopts.Gauge) relHam = "4C-DCB";
     else if (hopts.Gaunt) relHam = "4C-DCG";
     else relHam = "4C-DC";
@@ -420,6 +557,7 @@ void populateSingleSlaterTyped(
       appendMOBlock(0, ss.mo[0], ss.eps1, nA, 1.0, "Alpha");
       appendMOBlock(nA, ss.mo[1], ss.eps2, nB, 1.0, "Beta");
     }
+    clearIfZero(snap.moPrimIm);
     return;
   }
 
@@ -531,6 +669,7 @@ void populateSingleSlaterTyped(
       rdm1.re[static_cast<size_t>(p) * nElecMO + p] = snap.spinorOcc[p];
   }
   snap.oneRDMs.push_back(std::move(rdm1));
+  if (projectCharge && ss.nC == 2) populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
 }
 
 template <typename MatsT, typename IntsT>
@@ -545,7 +684,7 @@ void populateMCWaveFunctionTyped(
     else if (mcwfn.MOPartition.scheme == RAS) refMeta.methodName = "RASSCF";
     else refMeta.methodName = "CASSCF";
   }
-  populateSingleSlaterTyped(snap, mcwfn.reference(), pert, refMeta);
+  populateSingleSlaterTyped(snap, mcwfn.reference(), pert, refMeta, false);
   snap.isKSDFT = false;
   snap.pairUnavailable = false;
   snap.oneRDMs.clear();
@@ -611,6 +750,8 @@ void populateMCWaveFunctionTyped(
         }
       }
     }
+    clearIfZero(snap.moPrimIm);
+    clearIfZero(snap.extMoPrimIm);
   } else {
     // Update spinor occupations from state 0 1-RDM
     for (int32_t s = 0; s < nElecMO; ++s) {
@@ -665,6 +806,12 @@ void populateMCWaveFunctionTyped(
       snap.twoRDMs.push_back(std::move(r2));
     }
   }
+  if (mopart.scheme == RAS || snap.twoRDMs.empty()) snap.pairUnavailable = true;
+  if (mcwfn.getnC() == 2) {
+    auto &ss = mcwfn.reference();
+    const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
+    populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
+  }
 }
 
 template <typename MatsT, typename IntsT>
@@ -676,7 +823,7 @@ void populatePostHFTyped(
   ExportMetadata refMeta = meta;
   if (refMeta.methodName.empty())
     refMeta.methodName = !posthf.corrSpace.gasSpaces.empty() ? "GASSCF" : "CI";
-  populateSingleSlaterTyped(snap, *posthf.reference(), pert, refMeta);
+  populateSingleSlaterTyped(snap, *posthf.reference(), pert, refMeta, false);
   snap.isKSDFT = false;
   snap.pairUnavailable = false;
   snap.oneRDMs.clear();
@@ -753,6 +900,12 @@ void populatePostHFTyped(
             }
       snap.twoRDMs.push_back(std::move(r2));
     }
+  }
+  if (snap.twoRDMs.empty()) snap.pairUnavailable = true;
+  if (posthf.reference() && posthf.reference()->nC == 2) {
+    auto &ss = *posthf.reference();
+    const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
+    populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
   }
 }
 
@@ -1034,7 +1187,7 @@ void maybeRunDirectExport(
     return;
   }
   if (!h5Path.empty()) {
-    std::string outAimH5 = (std::filesystem::path(dir) / (stem + "_aim.h5")).string();
+    std::string outAimH5 = (std::filesystem::path(dir) / (stem + "_aim.aimh5")).string();
     std::string outAimWfx = (std::filesystem::path(dir) / (stem + "_aim.wfx")).string();
     runDirectAimAnalysis(h5Path, outAimH5, outAimWfx);
   }
@@ -1068,7 +1221,7 @@ void autoExportSingleSlater(
   else writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".aimh5")).string();
   writeH5File(outH5, snap);
 #endif
   if (!isTDFrame) maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
@@ -1091,7 +1244,7 @@ void autoExportMCWaveFunction(
   writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".aimh5")).string();
   writeH5File(outH5, snap);
 #endif
   maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
@@ -1113,7 +1266,7 @@ void autoExportPostHartreeFock(
   writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".aimh5")).string();
   writeH5File(outH5, snap);
 #endif
 }

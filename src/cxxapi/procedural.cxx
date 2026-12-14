@@ -639,8 +639,10 @@ namespace ChronusQ {
             }
 #if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
             if (mcwfn) {
-              EMPerturbation totalPert(emPert);
-              totalPert.addField(mcscf->mcscfPert);
+              // handleField already resolved inheritance from SCF and
+              // explicit FIELD=OFF. Mirror MCSCF::run's combined field.
+              EMPerturbation totalPert(mcscf->mcscfPert);
+              totalPert.addField(additionalPert);
               aim::autoExportMCWaveFunction(
                   *mcwfn, totalPert, inFileName,
                   mcscf->settings->doSCF ? "MCSCF" : "CI_UNRELAXED");

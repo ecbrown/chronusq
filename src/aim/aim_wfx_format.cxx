@@ -82,7 +82,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
   os << "<Keywords>\n " << snap.keywords << "\n</Keywords>\n";
   os << "<Number of Nuclei>\n " << snap.nAtoms << "\n</Number of Nuclei>\n";
   os << "<Number of Primitives>\n " << snap.largePrims.nPrimitives << "\n</Number of Primitives>\n";
-  if (!snap.isSpinor) {
+  if (!snap.isSpinor || snap.nMO > 0) {
     os << "<Number of Occupied Molecular Orbitals>\n " << snap.nMO << "\n</Number of Occupied Molecular Orbitals>\n";
   }
   os << "<Number of Perturbations>\n " << (snap.hasExtFieldFrame ? 1 : 0) << "\n</Number of Perturbations>\n";
@@ -111,12 +111,12 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
   if (maxL >= 5)
     writeIntArray(os, "Primitive Exponents Lx Ly Lz", snap.largePrims.lxyz, 0, 9);
 
-  if (!snap.isSpinor) {
+  if (snap.nMO > 0) {
     writeRealArray(os, "Molecular Orbital Occupation Numbers", snap.moOcc, 5);
     os << "<Molecular Orbital Spin Types>\n";
     for (const auto &sp : snap.moSpin) os << " " << sp << "\n";
     os << "</Molecular Orbital Spin Types>\n";
-    writeRealArray(os, "Molecular Orbital Energies", snap.moEnergies, 5);
+    if (!snap.moEnergies.empty()) writeRealArray(os, "Molecular Orbital Energies", snap.moEnergies, 5);
 
     auto emitMOCoeffs = [&](const char *outerTag, int32_t count, const std::vector<double> &coeffs) {
       const int32_t nP = snap.largePrims.nPrimitives;
@@ -134,7 +134,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     if (!snap.moPrimIm.empty())
       emitMOCoeffs("Molecular Orbital Primitive Coefficients Imag", snap.nMO, snap.moPrimIm);
 
-    if (!snap.oneRDMs.empty() && !snap.extMoPrimRe.empty()) {
+    if (!snap.isSpinor && !snap.oneRDMs.empty() && !snap.extMoPrimRe.empty()) {
       os << "<Extended MO Count>\n " << snap.nExtMO << "\n</Extended MO Count>\n";
       emitMOCoeffs("Extended MO Primitive Coefficients", snap.nExtMO, snap.extMoPrimRe);
       os << "<State Specific 1-RDMs>\n";
@@ -149,7 +149,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       }
       os << "</State Specific 1-RDMs>\n";
     }
-    if (!snap.twoRDMs.empty() && snap.nActive > 0) {
+    if (!snap.isSpinor && !snap.twoRDMs.empty() && snap.nActive > 0) {
       os << "<Active 2-RDMs>\n " << snap.nActive << "\n";
       for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
       os << "\n";
@@ -164,7 +164,8 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       }
       os << "</Active 2-RDMs>\n";
     }
-  } else {
+  }
+  if (snap.isSpinor) {
     os << "<Relativistic 4c and X2C Spinor Blocks>\n</Relativistic 4c and X2C Spinor Blocks>\n";
     os << "<Relativistic Hamiltonian>\n " << snap.relHamiltonian << "\n</Relativistic Hamiltonian>\n";
     os << "<Speed of Light au>\n " << std::setprecision(16) << std::scientific
