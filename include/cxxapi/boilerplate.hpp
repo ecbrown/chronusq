@@ -25,6 +25,7 @@
 
 
 #include <chronusq_sys.hpp>
+#include <hdf5.h>
 #include <libint2/cxxapi.h>
 #include <basisset/basisset_def.hpp>
 #include <util/threads.hpp>
@@ -60,6 +61,10 @@ namespace ChronusQ {
    *  calculation)
    */ 
   inline void initialize() {
+
+    // Initialize HDF5 before HighFive's static PropertyListBase::Default()
+    // so HDF5's atexit teardown runs after static HighFive destructors.
+    H5open();
 
     // Bootstrap libint2 env
     if (!libint2::initialized()) {

@@ -32,6 +32,7 @@
 #endif
 
 #include <fstream>
+#include <filesystem>
 
 #include <cerr.hpp>
 
@@ -95,12 +96,11 @@ int main(int argc, char *argv[]) {
 
   if( inFileName.empty() ) CErr("No Input File Specified!");
 
-  std::vector<std::string> tokens;
-  split(tokens,inFileName,".");
+  const std::filesystem::path inputPath(inFileName);
 
-  if( outFileName.empty() ) outFileName = tokens[0] + ".out";
+  if( outFileName.empty() ) outFileName = std::filesystem::path(inputPath).replace_extension(".out").string();
   if( rstFileName.empty() ){
-    rstFileName = tokens[0] + ".bin";
+    rstFileName = std::filesystem::path(inputPath).replace_extension(".bin").string();
     rstExist = false;
   } else {
     rstExist = true;
