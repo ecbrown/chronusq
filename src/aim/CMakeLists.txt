@@ -20,3 +20,10 @@
 if(CQ_ENABLE_AIM_WFX)
   target_sources(cq PRIVATE aim_wfx_format.cxx aim_wfx_export.cxx)
 endif()
+
+if(CQ_ENABLE_AIM_H5)
+  find_package(HDF5 COMPONENTS C REQUIRED)
+  target_sources(cq PRIVATE aim_h5_writer.c aim_h5_export.cxx)
+  target_include_directories(cq PRIVATE ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(cq PUBLIC ${HDF5_C_LIBRARIES} pthread)
+endif()

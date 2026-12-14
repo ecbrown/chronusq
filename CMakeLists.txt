@@ -48,6 +48,7 @@ option(CQ_PREFER_STATIC_HDF5 "Prefer static HDF5 and deps" OFF)
 set(HDF5_USE_STATIC_LIBRARIES ${CQ_PREFER_STATIC_HDF5} CACHE BOOL "" FORCE)
 option(CQ_ENABLE_D3     "Enable Grimme D3 dispersion via simple-dftd3" OFF)
 option(CQ_ENABLE_AIM_WFX "Enable standalone AIM-WFX-3.0 / PGA-WFX-2.0 wavefunction exporter" ON)
+option(CQ_ENABLE_AIM_H5 "Enable canonical 14-group AIM HDF5 (.h5 / .aimh5) wavefunction exporter" ON)
 
 # -----------------------------------------------------------------------------
 # Build the CQ Libaray

@@ -1034,9 +1034,15 @@ void autoExportSingleSlater(
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
+#ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   if (isTDFrame) appendTdWfxFrame(outPath, snap);
   else writeWfxFile(outPath, snap);
+#endif
+#ifdef CQ_ENABLE_AIM_H5
+  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  writeH5File(outH5, snap);
+#endif
 }
 
 void autoExportMCWaveFunction(
@@ -1050,8 +1056,14 @@ void autoExportMCWaveFunction(
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
+#ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   writeWfxFile(outPath, snap);
+#endif
+#ifdef CQ_ENABLE_AIM_H5
+  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  writeH5File(outH5, snap);
+#endif
 }
 
 void autoExportPostHartreeFock(
@@ -1065,8 +1077,14 @@ void autoExportPostHartreeFock(
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
   auto snap = extractSnapshotFromPostHartreeFock(posthf, pert, meta);
+#ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   writeWfxFile(outPath, snap);
+#endif
+#ifdef CQ_ENABLE_AIM_H5
+  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  writeH5File(outH5, snap);
+#endif
 }
 
 } // namespace aim

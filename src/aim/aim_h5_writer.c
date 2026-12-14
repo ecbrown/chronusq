@@ -1,0 +1,609 @@
+/*
+ *  This file is part of the Chronus Quantum (ChronusQ) software package
+ *
+ *  Copyright (C) 2014-2026 Li Research Group (University of Washington)
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ *  Contact the Developers:
+ *    E-Mail: xsli@uw.edu
+ *
+ */
+
+#include <aim/aim_h5_writer.h>
+
+#include <hdf5.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static pthread_mutex_t g_cq_aimh5_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int h5_put_str_attr(hid_t obj, const char *name, const char *val) {
+    if (!val) val = "";
+    size_t slen = strlen(val);
+    hid_t tid = H5Tcopy(H5T_C_S1);
+    if (tid < 0) return 0;
+    H5Tset_size(tid, slen > 0 ? slen : 1);
+    H5Tset_strpad(tid, H5T_STR_NULLTERM);
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t aid = H5Acreate2(obj, name, tid, sid, H5P_DEFAULT, H5P_DEFAULT);
+        if (aid >= 0) {
+            const char *buf = slen > 0 ? val : "";
+            ok = (H5Awrite(aid, tid, buf) >= 0);
+            H5Aclose(aid);
+        }
+        H5Sclose(sid);
+    }
+    H5Tclose(tid);
+    return ok;
+}
+
+static int h5_put_i32_attr(hid_t obj, const char *name, int32_t val) {
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t aid = H5Acreate2(obj, name, H5T_NATIVE_INT32, sid, H5P_DEFAULT, H5P_DEFAULT);
+        if (aid >= 0) {
+            ok = (H5Awrite(aid, H5T_NATIVE_INT32, &val) >= 0);
+            H5Aclose(aid);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_str_scalar(hid_t grp, const char *name, const char *val) {
+    if (!val) val = "";
+    size_t slen = strlen(val);
+    hid_t tid = H5Tcopy(H5T_C_S1);
+    if (tid < 0) return 0;
+    H5Tset_size(tid, slen > 0 ? slen : 1);
+    H5Tset_strpad(tid, H5T_STR_NULLTERM);
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, tid, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            const char *buf = slen > 0 ? val : "";
+            ok = (H5Dwrite(did, tid, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    H5Tclose(tid);
+    return ok;
+}
+
+static int h5_put_i32_scalar(hid_t grp, const char *name, int32_t val) {
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_INT32, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, &val) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_f64_scalar(hid_t grp, const char *name, double val) {
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_DOUBLE, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &val) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_i32_arr(hid_t grp, const char *name, int rank, const hsize_t *dims, const int32_t *buf) {
+    hid_t sid = H5Screate_simple(rank, dims, NULL);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_INT32, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_f64_arr(hid_t grp, const char *name, int rank, const hsize_t *dims, const double *buf) {
+    hid_t sid = H5Screate_simple(rank, dims, NULL);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_DOUBLE, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_u8_arr(hid_t grp, const char *name, int rank, const hsize_t *dims, const uint8_t *buf) {
+    hid_t sid = H5Screate_simple(rank, dims, NULL);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_UINT8, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_UINT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_str_arr(hid_t grp, const char *name, size_t count, size_t width, const char *buf) {
+    hid_t tid = H5Tcopy(H5T_C_S1);
+    if (tid < 0) return 0;
+    H5Tset_size(tid, width);
+    H5Tset_strpad(tid, H5T_STR_NULLTERM);
+    hsize_t dims[1] = {(hsize_t)count};
+    hid_t sid = H5Screate_simple(1, dims, NULL);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, tid, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, tid, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    H5Tclose(tid);
+    return ok;
+}
+
+static int write_unrolled_prims(
+    hid_t g_basis, const char *space_name, int32_t n_prim,
+    const int32_t *ctr0, const int32_t *lx, const int32_t *ly, const int32_t *lz,
+    const double *exps) {
+    hid_t gs = H5Gcreate2(g_basis, space_name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (gs < 0) return 0;
+    hid_t gu = H5Gcreate2(gs, "unrolled_primitives", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (gu < 0) {
+        H5Gclose(gs);
+        return 0;
+    }
+    hsize_t dp[1] = {(hsize_t)n_prim};
+    int ok = h5_put_i32_scalar(gu, "n_primitives", n_prim) &&
+             h5_put_i32_arr(gu, "center_index", 1, dp, ctr0) &&
+             h5_put_i32_arr(gu, "lx", 1, dp, lx) &&
+             h5_put_i32_arr(gu, "ly", 1, dp, ly) &&
+             h5_put_i32_arr(gu, "lz", 1, dp, lz) &&
+             h5_put_f64_arr(gu, "exponents", 1, dp, exps);
+    H5Gclose(gu);
+    H5Gclose(gs);
+    return ok;
+}
+
+static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
+    const char *title = d->title ? d->title : "ChronusQ Calculation";
+    const char *src_fmt = d->source_format ? d->source_format : (d->is_spinor ? "PGA-WFX-2.0" : "AIM-WFX-3.0");
+
+    int ok = h5_put_i32_attr(fid, "index_base", 0) &&
+             h5_put_str_attr(fid, "format", "aimh5") &&
+             h5_put_str_attr(fid, "format_name", "AIM HDF5") &&
+             h5_put_str_attr(fid, "format_version", "1.0.0") &&
+             h5_put_str_attr(fid, "units", "hartree_atomic_units") &&
+             h5_put_str_attr(fid, "title", title) &&
+             h5_put_str_attr(fid, "source_format", src_fmt);
+
+    static const char *const group_names[14] = {
+        "geometry", "system", "basis", "orbitals", "rdm", "fields",
+        "multicomponent", "integrals", "approx_density", "aim",
+        "metadata", "trajectory", "response", "wfx_passthrough"
+    };
+    hid_t g[14];
+    for (int i = 0; i < 14; ++i) g[i] = -1;
+    for (int i = 0; ok && i < 14; ++i) {
+        g[i] = H5Gcreate2(fid, group_names[i], H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g[i] < 0) ok = 0;
+    }
+
+    hid_t g_geom = g[0], g_sys = g[1], g_basis = g[2], g_orb = g[3], g_rdm = g[4];
+    hid_t g_fld = g[5], g_mc = g[6], g_int = g[7], g_approx = g[8], g_aim = g[9];
+    hid_t g_meta = g[10], g_traj = g[11], g_pass = g[13];
+
+    if (ok) {
+        ok = h5_put_i32_scalar(g_int, "has_integrals", 0) &&
+             h5_put_i32_attr(g_approx, "present", 0) &&
+             h5_put_str_scalar(g_aim, "status", "pending") &&
+             h5_put_i32_scalar(g_aim, "has_topology", 0) &&
+             h5_put_i32_scalar(g_aim, "has_basins", 0) &&
+             h5_put_i32_scalar(g_aim, "has_iqa", 0) &&
+             h5_put_str_scalar(g_meta, "producer", "ChronusQ") &&
+             h5_put_str_scalar(g_meta, "format_version", "1.0.0") &&
+             h5_put_str_scalar(g_meta, "wfx_source_tag", src_fmt);
+        if (ok && d->n_mc_species <= 0)
+            ok = h5_put_i32_scalar(g_mc, "n_species", 0);
+    }
+
+    /* 1. /geometry */
+    if (ok && d->n_atoms > 0) {
+        hsize_t da[1] = {(hsize_t)d->n_atoms};
+        hsize_t dc[2] = {(hsize_t)d->n_atoms, 3};
+        ok = h5_put_i32_scalar(g_geom, "n_atoms", d->n_atoms) &&
+             h5_put_f64_arr(g_geom, "atomic_numbers", 1, da, d->atomic_numbers) &&
+             h5_put_f64_arr(g_geom, "nuclear_charges", 1, da, d->nuclear_charges) &&
+             h5_put_f64_arr(g_geom, "coordinates_bohr", 2, dc, d->coords_bohr) &&
+             h5_put_str_scalar(g_geom, "nuclear_charge_model",
+                               d->nuclear_charge_model ? d->nuclear_charge_model : "POINT");
+        if (ok && d->nuclear_gaussian_exponents)
+            ok = h5_put_f64_arr(g_geom, "nuclear_gaussian_exponents", 1, da, d->nuclear_gaussian_exponents);
+        if (ok && d->nuclear_velocities_au)
+            ok = h5_put_f64_arr(g_geom, "nuclear_velocities_au", 2, dc, d->nuclear_velocities_au);
+    }
+
+    /* 2. /system */
+    if (ok) {
+        ok = h5_put_str_scalar(g_sys, "title", title) &&
+             h5_put_str_scalar(g_sys, "keywords", d->keywords ? d->keywords : "GTO") &&
+             h5_put_str_scalar(g_sys, "model", d->model ? d->model : "SCF") &&
+             h5_put_f64_scalar(g_sys, "net_charge", d->net_charge) &&
+             h5_put_f64_scalar(g_sys, "n_electrons", d->n_electrons) &&
+             h5_put_i32_scalar(g_sys, "n_alpha_electrons", d->n_alpha) &&
+             h5_put_i32_scalar(g_sys, "n_beta_electrons", d->n_beta) &&
+             h5_put_i32_scalar(g_sys, "multiplicity", d->multiplicity) &&
+             h5_put_i32_scalar(g_sys, "is_four_component", d->is_four_component ? 1 : 0) &&
+             h5_put_i32_scalar(g_sys, "is_spinor", d->is_spinor ? 1 : 0) &&
+             h5_put_i32_scalar(g_sys, "is_spin_free", d->is_spin_free ? 1 : 0) &&
+             h5_put_f64_scalar(g_sys, "c_au", d->c_au > 0.0 ? d->c_au : 137.035999074) &&
+             h5_put_i32_scalar(g_sys, "pair_density_unavailable", d->pair_density_unavailable ? 1 : 0);
+        if (ok && d->rel_hamiltonian && d->rel_hamiltonian[0] && strcmp(d->rel_hamiltonian, "NONE") != 0)
+            ok = h5_put_str_scalar(g_sys, "relativistic_hamiltonian", d->rel_hamiltonian);
+        if (ok && d->is_spinor)
+            ok = h5_put_str_scalar(g_sys, "pga_extended_wfx_version", "PGA-WFX-2.0  ChronusQ");
+        else if (ok)
+            ok = h5_put_str_scalar(g_sys, "aim_extended_wfx_version", "AIM-WFX-3.0  ChronusQ");
+    }
+
+    /* 3. /basis & 4. /orbitals & 5. /rdm */
+    if (ok && !d->is_spinor) {
+        if (d->n_prim_l > 0) {
+            ok = write_unrolled_prims(g_basis, "electronic_scalar", d->n_prim_l,
+                                      d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
+        }
+        if (ok && d->n_mo > 0 && d->n_prim_l > 0) {
+            hsize_t dno[1] = {(hsize_t)d->n_mo};
+            hsize_t dmc[2] = {(hsize_t)d->n_mo, (hsize_t)d->n_prim_l};
+            ok = h5_put_i32_scalar(g_orb, "mo_count", d->n_mo) &&
+                 h5_put_f64_arr(g_orb, "occupations", 1, dno, d->mo_occ) &&
+                 h5_put_f64_arr(g_orb, "prim_coeffs_re", 2, dmc, d->mo_prim_re);
+            if (ok && d->mo_prim_im)
+                ok = h5_put_f64_arr(g_orb, "prim_coeffs_im", 2, dmc, d->mo_prim_im);
+            if (ok && d->mo_energies)
+                ok = h5_put_f64_arr(g_orb, "energies_hartree", 1, dno, d->mo_energies);
+            if (ok && d->mo_spin_types) {
+                char *sp_buf = (char *)calloc((size_t)d->n_mo * 16u, 1u);
+                if (!sp_buf) ok = 0;
+                else {
+                    for (int32_t m = 0; m < d->n_mo; ++m)
+                        snprintf(sp_buf + (size_t)m * 16u, 16u, "%s",
+                                 d->mo_spin_types[m] ? d->mo_spin_types[m] : "Alpha and Beta");
+                    ok = h5_put_str_arr(g_orb, "spin_types", (size_t)d->n_mo, 16u, sp_buf);
+                    free(sp_buf);
+                }
+            }
+            if (ok && d->n_ext_mo > 0 && d->ext_mo_prim_re) {
+                hsize_t dex[2] = {(hsize_t)d->n_ext_mo, (hsize_t)d->n_prim_l};
+                ok = h5_put_i32_scalar(g_orb, "extended_mo_count", d->n_ext_mo) &&
+                     h5_put_f64_arr(g_orb, "extended_prim_coeffs_re", 2, dex, d->ext_mo_prim_re);
+            }
+        }
+        if (ok && d->n_rdm1_blocks > 0 && d->rdm1_blocks) {
+            hid_t gss = H5Gcreate2(g_rdm, "state_specific_1rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (gss < 0) ok = 0;
+            else {
+                int32_t nblk = d->n_rdm1_blocks;
+                int32_t dim = d->rdm1_blocks[0].dimension;
+                size_t n2 = (size_t)dim * (size_t)dim;
+                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
+                double *mats = (double *)calloc((size_t)nblk * n2, sizeof(double));
+                if (!st_idx || !kbuf || !mats) ok = 0;
+                else {
+                    for (int32_t b = 0; b < nblk; ++b) {
+                        st_idx[b] = d->rdm1_blocks[b].state_index;
+                        snprintf(kbuf + (size_t)b * 32u, 32u, "%s",
+                                 d->rdm1_blocks[b].kind ? d->rdm1_blocks[b].kind : "MCSCF");
+                        memcpy(mats + (size_t)b * n2, d->rdm1_blocks[b].re, n2 * sizeof(double));
+                    }
+                    hsize_t db1[1] = {(hsize_t)nblk};
+                    hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)dim, (hsize_t)dim};
+                    ok = h5_put_i32_scalar(gss, "block_count", nblk) &&
+                         h5_put_i32_scalar(gss, "dimension", dim) &&
+                         h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
+                         h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
+                         h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
+                }
+                free(st_idx); free(kbuf); free(mats);
+                H5Gclose(gss);
+            }
+        }
+        if (ok && d->n_rdm2_blocks > 0 && d->n_active > 0 && d->rdm2_blocks) {
+            hid_t ga2 = H5Gcreate2(g_rdm, "active_2rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (ga2 < 0) ok = 0;
+            else {
+                int32_t nblk = d->n_rdm2_blocks;
+                size_t na = (size_t)d->n_active;
+                size_t n4 = na * na * na * na;
+                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                double *tens = (double *)calloc((size_t)nblk * n4, sizeof(double));
+                if (!st_idx || !tens) ok = 0;
+                else {
+                    for (int32_t b = 0; b < nblk; ++b) {
+                        st_idx[b] = d->rdm2_blocks[b].state_index;
+                        memcpy(tens + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
+                    }
+                    hsize_t da[1] = {na}, db1[1] = {(hsize_t)nblk};
+                    hsize_t dt[2] = {(hsize_t)nblk, (hsize_t)n4};
+                    ok = h5_put_i32_scalar(ga2, "n_active", d->n_active) &&
+                         h5_put_i32_scalar(ga2, "block_count", nblk) &&
+                         h5_put_i32_arr(ga2, "active_mo_indices", 1, da, d->active_indices0) &&
+                         h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
+                         h5_put_f64_arr(ga2, "tensors", 2, dt, tens);
+                }
+                free(st_idx); free(tens);
+                H5Gclose(ga2);
+            }
+        }
+    } else if (ok) {
+        if (d->n_prim_l > 0) {
+            ok = write_unrolled_prims(g_basis, "electronic_large", d->n_prim_l,
+                                      d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
+        }
+        if (ok && d->n_prim_s > 0) {
+            ok = write_unrolled_prims(g_basis, "electronic_small", d->n_prim_s,
+                                      d->s_center0, d->s_lx, d->s_ly, d->s_lz, d->s_exponents);
+        }
+        if (ok && d->n_spinors > 0) {
+            ok = h5_put_i32_scalar(g_orb, "n_spinors", d->n_spinors) &&
+                 h5_put_i32_scalar(g_orb, "n_kramers_pairs", d->n_kramers_pairs);
+            if (ok) {
+                hid_t gspb = H5Gcreate2(g_orb, "spinor_basis", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                if (gspb < 0) ok = 0;
+                else {
+                    hsize_t ds1[1] = {(hsize_t)d->n_spinors};
+                    hsize_t dla[3] = {(hsize_t)d->n_spinors, (hsize_t)d->n_prim_l, 4};
+                    ok = h5_put_i32_arr(gspb, "pair_index", 1, ds1, d->pair_index) &&
+                         h5_put_i32_arr(gspb, "kramers_partner", 1, ds1, d->kramers_partner) &&
+                         h5_put_f64_arr(gspb, "energies_hartree", 1, ds1, d->spinor_energies) &&
+                         h5_put_f64_arr(gspb, "occupations", 1, ds1, d->spinor_occ) &&
+                         h5_put_i32_arr(gspb, "shell_class", 1, ds1, d->shell_class) &&
+                         h5_put_f64_arr(gspb, "large_alpha_beta_re_im", 3, dla, d->large_alpha_beta_re_im);
+                    if (ok && d->n_prim_s > 0 && d->small_alpha_beta_re_im) {
+                        hsize_t dsa[3] = {(hsize_t)d->n_spinors, (hsize_t)d->n_prim_s, 4};
+                        ok = h5_put_f64_arr(gspb, "small_alpha_beta_re_im", 3, dsa, d->small_alpha_beta_re_im);
+                    }
+                    H5Gclose(gspb);
+                }
+            }
+        }
+        if (ok && d->n_rdm1_blocks > 0 && d->rdm1_blocks) {
+            hid_t gk1 = H5Gcreate2(g_rdm, "kramers_1rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (gk1 < 0) ok = 0;
+            else {
+                int32_t nblk = d->n_rdm1_blocks;
+                int32_t dim = d->rdm1_blocks[0].dimension;
+                size_t n2 = (size_t)dim * (size_t)dim;
+                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                int32_t *dims_a = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
+                double *dre = (double *)calloc((size_t)nblk * n2, sizeof(double));
+                double *dim_arr = (double *)calloc((size_t)nblk * n2, sizeof(double));
+                if (!st_idx || !dims_a || !kbuf || !dre || !dim_arr) ok = 0;
+                else {
+                    for (int32_t b = 0; b < nblk; ++b) {
+                        st_idx[b] = d->rdm1_blocks[b].state_index;
+                        dims_a[b] = d->rdm1_blocks[b].dimension;
+                        snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
+                                 d->rdm1_blocks[b].kind ? d->rdm1_blocks[b].kind : "SCF");
+                        memcpy(dre + (size_t)b * n2, d->rdm1_blocks[b].re, n2 * sizeof(double));
+                        if (d->rdm1_blocks[b].im)
+                            memcpy(dim_arr + (size_t)b * n2, d->rdm1_blocks[b].im, n2 * sizeof(double));
+                    }
+                    hsize_t db1[1] = {(hsize_t)nblk};
+                    hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)dim, (hsize_t)dim};
+                    ok = h5_put_i32_scalar(gk1, "block_count", nblk) &&
+                         h5_put_i32_arr(gk1, "state_index", 1, db1, st_idx) &&
+                         h5_put_str_arr(gk1, "kind", (size_t)nblk, 64u, kbuf) &&
+                         h5_put_i32_arr(gk1, "dimension", 1, db1, dims_a) &&
+                         h5_put_f64_arr(gk1, "re", 3, dm3, dre) &&
+                         h5_put_f64_arr(gk1, "im", 3, dm3, dim_arr);
+                }
+                free(st_idx); free(dims_a); free(kbuf); free(dre); free(dim_arr);
+                H5Gclose(gk1);
+            }
+        }
+        if (ok && d->n_rdm2_blocks > 0 && d->n_active > 0 && d->rdm2_blocks) {
+            hid_t gk2 = H5Gcreate2(g_rdm, "kramers_active_2rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (gk2 < 0) ok = 0;
+            else {
+                int32_t nblk = d->n_rdm2_blocks;
+                size_t na = (size_t)d->n_active;
+                size_t n4 = na * na * na * na;
+                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
+                double *kre = (double *)calloc((size_t)nblk * n4, sizeof(double));
+                double *kim = (double *)calloc((size_t)nblk * n4, sizeof(double));
+                if (!st_idx || !kbuf || !kre || !kim) ok = 0;
+                else {
+                    for (int32_t b = 0; b < nblk; ++b) {
+                        st_idx[b] = d->rdm2_blocks[b].state_index;
+                        snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
+                                 d->rdm2_blocks[b].kind ? d->rdm2_blocks[b].kind : "MCSCF");
+                        memcpy(kre + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
+                        if (d->rdm2_blocks[b].im)
+                            memcpy(kim + (size_t)b * n4, d->rdm2_blocks[b].im, n4 * sizeof(double));
+                    }
+                    hsize_t dam[1] = {na}, db1[1] = {(hsize_t)nblk};
+                    hsize_t d2r[2] = {(hsize_t)nblk, (hsize_t)n4};
+                    ok = h5_put_i32_scalar(gk2, "n_roots", d->n_roots > 0 ? d->n_roots : nblk) &&
+                         h5_put_i32_scalar(gk2, "n_active", d->n_active) &&
+                         h5_put_i32_scalar(gk2, "n_spinors", d->n_spinors) &&
+                         h5_put_i32_arr(gk2, "active_spinor_map", 1, dam, d->active_indices0) &&
+                         h5_put_i32_scalar(gk2, "block_count", nblk) &&
+                         h5_put_i32_arr(gk2, "state_index", 1, db1, st_idx) &&
+                         h5_put_str_arr(gk2, "kind", (size_t)nblk, 64u, kbuf) &&
+                         h5_put_f64_arr(gk2, "re", 2, d2r, kre) &&
+                         h5_put_f64_arr(gk2, "im", 2, d2r, kim);
+                }
+                free(st_idx); free(kbuf); free(kre); free(kim);
+                H5Gclose(gk2);
+            }
+        }
+    }
+
+    if (ok && d->n_gas > 0 && d->gas_n_orb && d->gas_min_e && d->gas_max_e) {
+        hsize_t dgas[1] = {(hsize_t)d->n_gas};
+        ok = h5_put_i32_scalar(g_rdm, "n_gas_subspaces", d->n_gas) &&
+             h5_put_i32_arr(g_rdm, "gas_n_orbitals", 1, dgas, d->gas_n_orb) &&
+             h5_put_i32_arr(g_rdm, "gas_min_elec", 1, dgas, d->gas_min_e) &&
+             h5_put_i32_arr(g_rdm, "gas_max_elec", 1, dgas, d->gas_max_e);
+    }
+
+    /* 6. /fields */
+    if (ok) {
+        hsize_t d3[1] = {3};
+        ok = h5_put_i32_scalar(g_fld, "has_ext_field_frame", d->has_ext_field_frame ? 1 : 0) &&
+             h5_put_f64_arr(g_fld, "ext_efield_au", 1, d3, d->ext_efield_au) &&
+             h5_put_f64_arr(g_fld, "ext_bfield_au", 1, d3, d->ext_bfield_au) &&
+             h5_put_i32_scalar(g_fld, "london_giao", d->london_giao ? 1 : 0);
+        if (ok && d->has_gauge_origin)
+            ok = h5_put_f64_arr(g_fld, "gauge_origin_bohr", 1, d3, d->gauge_origin_bohr);
+        if (ok && d->has_vector_potential)
+            ok = h5_put_f64_arr(g_fld, "vector_potential_au", 1, d3, d->vector_potential_au);
+        if (ok && (d->is_td_frame || d->time_step_index != 0 || d->time_au != 0.0)) {
+            ok = h5_put_f64_scalar(g_fld, "time_au", d->time_au) &&
+                 h5_put_i32_scalar(g_fld, "time_step_index", d->time_step_index);
+        }
+    }
+
+    /* 7. /multicomponent */
+    if (ok && d->n_mc_species > 0 && d->mc_species) {
+        const char *frame = (d->mc_coordinate_frame && d->mc_coordinate_frame[0])
+            ? d->mc_coordinate_frame : "body_frame";
+        int32_t rnorm = (d->mc_rdm_norm == 2) ? 2 : 1;
+        ok = h5_put_str_scalar(g_mc, "coordinate_frame", frame) &&
+             h5_put_i32_scalar(g_mc, "rdm_norm", rnorm) &&
+             h5_put_i32_scalar(g_mc, "n_species", d->n_mc_species);
+        for (int32_t s = 0; ok && s < d->n_mc_species; ++s) {
+            const cq_aimh5_mc_species *sp = &d->mc_species[s];
+            char gname[32];
+            snprintf(gname, sizeof(gname), "species_%d", (int)s);
+            hid_t gs = H5Gcreate2(g_mc, gname, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (gs < 0) {
+                ok = 0;
+                break;
+            }
+            hsize_t d_ctr[2] = {(hsize_t)sp->n_prims, 3};
+            hsize_t d_1[1] = {(hsize_t)sp->n_prims};
+            ok = h5_put_str_scalar(gs, "symbol", sp->symbol ? sp->symbol : "H") &&
+                 h5_put_f64_scalar(gs, "mass_me", sp->mass_me) &&
+                 h5_put_f64_scalar(gs, "charge", sp->charge) &&
+                 h5_put_f64_scalar(gs, "spin", sp->spin) &&
+                 h5_put_str_scalar(gs, "statistics", sp->statistics ? sp->statistics : "FERMION") &&
+                 h5_put_f64_scalar(gs, "n_particles", sp->n_particles) &&
+                 h5_put_i32_scalar(gs, "n_prims", sp->n_prims) &&
+                 h5_put_f64_arr(gs, "coordinates_bohr", 2, d_ctr, sp->coordinates_bohr) &&
+                 h5_put_i32_arr(gs, "lx", 1, d_1, sp->lx) &&
+                 h5_put_i32_arr(gs, "ly", 1, d_1, sp->ly) &&
+                 h5_put_i32_arr(gs, "lz", 1, d_1, sp->lz) &&
+                 h5_put_f64_arr(gs, "exponents", 1, d_1, sp->exponents);
+            if (ok && sp->n_orb > 0 && sp->occ && sp->orb_coeffs) {
+                hsize_t d_no[1] = {(hsize_t)sp->n_orb};
+                hsize_t d_mc[2] = {(hsize_t)sp->n_orb, (hsize_t)sp->n_prims};
+                ok = h5_put_i32_scalar(gs, "n_orb", sp->n_orb) &&
+                     h5_put_f64_arr(gs, "occ", 1, d_no, sp->occ) &&
+                     h5_put_f64_arr(gs, "orb_coeffs", 2, d_mc, sp->orb_coeffs);
+            } else if (ok && sp->prim_rdm1 && sp->n_prims > 0) {
+                hsize_t d_gp[2] = {(hsize_t)sp->n_prims, (hsize_t)sp->n_prims};
+                ok = h5_put_i32_scalar(gs, "n_orb", 0) &&
+                     h5_put_f64_arr(gs, "rdm1", 2, d_gp, sp->prim_rdm1);
+            }
+            if (ok && sp->has_ea_2rdm && sp->ea_n_e_orb > 0 && sp->ea_n_sp_orb > 0 && sp->gamma_ea) {
+                size_t pair_dim = (size_t)sp->ea_n_e_orb * (size_t)sp->ea_n_sp_orb;
+                hsize_t d_ea[1] = {(hsize_t)(pair_dim * pair_dim)};
+                ok = h5_put_i32_scalar(gs, "has_ea_2rdm", 1) &&
+                     h5_put_i32_scalar(gs, "ea_n_e_orb", sp->ea_n_e_orb) &&
+                     h5_put_i32_scalar(gs, "ea_n_sp_orb", sp->ea_n_sp_orb) &&
+                     h5_put_f64_arr(gs, "gamma_ea", 1, d_ea, sp->gamma_ea);
+            }
+            H5Gclose(gs);
+        }
+    }
+
+    /* 12. /trajectory */
+    if (ok) {
+        ok = h5_put_i32_scalar(g_traj, "has_frames", d->is_td_frame ? 1 : 0) &&
+             h5_put_f64_scalar(g_traj, "time_au", d->time_au) &&
+             h5_put_i32_scalar(g_traj, "time_step_index", d->time_step_index);
+    }
+
+    /* 14. /wfx_passthrough */
+    if (ok && d->raw_wfx_buf && d->raw_wfx_len > 0) {
+        hsize_t draw[1] = {(hsize_t)d->raw_wfx_len};
+        ok = h5_put_u8_arr(g_pass, "raw_wfx_text", 1, draw, (const uint8_t *)d->raw_wfx_buf);
+    }
+
+    for (int i = 13; i >= 0; --i) {
+        if (g[i] >= 0) H5Gclose(g[i]);
+    }
+    return ok ? 0 : -1;
+}
+
+int32_t cq_aimh5_write_file(const char *h5_path, const cq_aimh5_data *data) {
+    if (!h5_path || !*h5_path || !data) return -1;
+
+    pthread_mutex_lock(&g_cq_aimh5_mutex);
+
+    H5E_auto2_t old_func = NULL;
+    void *old_ctx = NULL;
+    H5Eget_auto2(H5E_DEFAULT, &old_func, &old_ctx);
+    H5Eset_auto2(H5E_DEFAULT, NULL, NULL);
+
+    int32_t rc = -1;
+    hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+    if (fapl >= 0) {
+        if (H5Pset_libver_bounds(fapl, H5F_LIBVER_V110, H5F_LIBVER_V110) >= 0) {
+            hid_t fid = H5Fcreate(h5_path, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
+            if (fid >= 0) {
+                rc = write_dataset_locked(fid, data);
+                H5Fflush(fid, H5F_SCOPE_GLOBAL);
+                H5Fclose(fid);
+            }
+        }
+        H5Pclose(fapl);
+    }
+
+    H5Eset_auto2(H5E_DEFAULT, old_func, old_ctx);
+    pthread_mutex_unlock(&g_cq_aimh5_mutex);
+    return rc;
+}

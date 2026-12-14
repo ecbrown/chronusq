@@ -200,6 +200,7 @@ namespace ChronusQ {
     std::string formatWfxString(const WavefunctionSnapshot &snap);
     bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap);
     bool appendTdWfxFrame(const std::string &path, const WavefunctionSnapshot &snap);
+    bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap);
 
     void autoExportSingleSlater(SingleSlaterBase &ss, const EMPerturbation &pert,
                                 const std::string &stem, bool isTDFrame = false,
