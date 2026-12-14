@@ -96,11 +96,15 @@ int main(int argc, char *argv[]) {
 
   if( inFileName.empty() ) CErr("No Input File Specified!");
 
-  const std::filesystem::path inputPath(inFileName);
-
-  if( outFileName.empty() ) outFileName = std::filesystem::path(inputPath).replace_extension(".out").string();
+  const auto outputPath = [&inFileName](const char *extension) {
+    std::filesystem::path path(inFileName);
+    if (path.extension() == extension) path += extension;
+    else path.replace_extension(extension);
+    return path.string();
+  };
+  if( outFileName.empty() ) outFileName = outputPath(".out");
   if( rstFileName.empty() ){
-    rstFileName = std::filesystem::path(inputPath).replace_extension(".bin").string();
+    rstFileName = outputPath(".bin");
     rstExist = false;
   } else {
     rstExist = true;
