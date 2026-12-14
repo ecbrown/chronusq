@@ -23,7 +23,9 @@
  */
 #pragma once
 
+#include <chronusq_config.hpp>
 #include <orbitalmodifiernew/realtimeSCF.hpp>
+#include <aim/aim_export.hpp>
 #include <orbitalmodifiernew/realtimeSCF/propagation.hpp>
 #include <cxxapi/output.hpp>
 #include <physcon.hpp>
@@ -364,7 +366,16 @@ void RealTimeSCF<singleSlaterT,MatsT,IntsT>::saveState(EMPerturbation& currentPe
 
     if(integrationProgress.currentStep == tdSCFOptions.restoreFromStep
         and tdSCFOptions.restoreFromStep != 0) {
-      integrationProgress.lastSavePoint++;
+  #if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+    if constexpr (std::is_base_of_v<SingleSlaterBase, singleSlaterT<MatsT, IntsT>>) {
+      aim::autoExportSingleSlater(
+          this->singleSlaterSystem, currentPerturbation, "rt_frames", true,
+          integrationProgress.currentTime,
+          static_cast<int32_t>(integrationProgress.currentStep));
+    }
+#endif
+
+    integrationProgress.lastSavePoint++;
       return; // For the first step after restart, disable saving
     }
     
@@ -385,6 +396,15 @@ void RealTimeSCF<singleSlaterT,MatsT,IntsT>::saveState(EMPerturbation& currentPe
         savFile.partialWriteData("RTNEW/TD_1PDM" + std::to_string(i), tempOnePDM[i]->pointer(),{integrationProgress.lastSavePoint*nBasis*nBasis}, {nBasis * nBasis}, {0}, {nBasis * nBasis});
       }
     }
+
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+    if constexpr (std::is_base_of_v<SingleSlaterBase, singleSlaterT<MatsT, IntsT>>) {
+      aim::autoExportSingleSlater(
+          this->singleSlaterSystem, currentPerturbation, "rt_frames", true,
+          integrationProgress.currentTime,
+          static_cast<int32_t>(integrationProgress.currentStep));
+    }
+#endif
 
     integrationProgress.lastSavePoint++;
   }

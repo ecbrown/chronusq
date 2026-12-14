@@ -51,6 +51,7 @@ add_subdirectory(geometrymodifier)
 add_subdirectory(perturb)
 add_subdirectory(mp)
 add_subdirectory(cubegen)
+add_subdirectory(aim)
 
 
 add_subdirectory(cxxapi)

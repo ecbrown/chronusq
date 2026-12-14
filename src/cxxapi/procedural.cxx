@@ -43,6 +43,7 @@
 #include <singleslater.hpp>
 #include <singleslater/multiparticless.hpp>
 #include <coupledcluster.hpp>
+#include <aim/aim_export.hpp>
 #include <mcwavefunction.hpp>
 #include <mcscf.hpp>
 #include <newperturb.hpp>
@@ -513,6 +514,9 @@ namespace ChronusQ {
             ss->initializeSCF();
             conventionalSCF->run(emPert);
             if(cube) ss->runCube(cubes);
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+            aim::autoExportSingleSlater(*ss, emPert, inFileName);
+#endif
           }
         }
 
@@ -548,6 +552,10 @@ namespace ChronusQ {
             if(realtimeSCF) {
               realtimeSCF->initialize(0);
               realtimeSCF->run(emPert);
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+              aim::autoExportSingleSlater(*ss, emPert, inFileName, true, tdSCFOptions.tMax,
+                                          static_cast<int32_t>(tdSCFOptions.maxSteps));
+#endif
             }
           }
         }
@@ -629,6 +637,15 @@ namespace ChronusQ {
               perturb->savFile = rstFile;
               perturb->run(emPert);  /// LXL: need to change the fields accordingly
             }
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+            if (mcwfn) {
+              EMPerturbation totalPert(emPert);
+              totalPert.addField(mcscf->mcscfPert);
+              aim::autoExportMCWaveFunction(
+                  *mcwfn, totalPert, inFileName,
+                  mcscf->settings->doSCF ? "MCSCF" : "CI_UNRELAXED");
+            }
+#endif
           }
 
           if (input.containsSection("CI")) {
@@ -651,6 +668,11 @@ namespace ChronusQ {
               mrpt->savFile = rstFile;
               mrpt->run(additionalPert);  
             }
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+            if (ci) {
+              aim::autoExportPostHartreeFock(*ci, emPert, inFileName, "MCSCF");
+            }
+#endif
           }
         }
 

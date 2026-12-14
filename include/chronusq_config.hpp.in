@@ -54,6 +54,9 @@
 #cmakedefine CQ_HAS_TA
 #cmakedefine CQ_HAS_D3
 
+// AIM wavefunction export
+#cmakedefine CQ_ENABLE_AIM_WFX
+
 /*
 // Add a fatal preprocessor error if less than ICC 17.0.4
 #ifdef __INTEL_COMPILER
