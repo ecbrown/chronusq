@@ -34,5 +34,7 @@ nsmp = 1
 
 [INTS]
 alg = direct
+# Resolve the 1.03e-9 Hartree fine-structure gap in the statewise J² and L·S checks.
+SCHWARZ = 1e-16
 Libcint = True
 PRINTANGULAR = true
