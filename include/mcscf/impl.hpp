@@ -78,6 +78,7 @@ namespace ChronusQ {
 
     // Initial 1RDM construction
     this->computeOneRDM();
+    if (!this->settings->doSCF) mcwfn_->computeTwoRDM();
     // MCSCF Cycles 
     
     if(this->settings->doSCF) {
@@ -111,19 +112,31 @@ namespace ChronusQ {
         if(std::abs(EDiff) <= settings->scfEnergyConv) converged = true; 
         
         // compute RDMs
-        if (this->StateAverage) {
-          this->computeOneRDM(); 
-          this->computeTwoRDM(); 
+        if (this->StateAverage || isMultiParticle_) {
+          this->computeOneRDM();
+          this->computeTwoRDM();
         } else {
-          this->computeOneRDM(this->NStates - 1); 
+          this->computeOneRDM(this->NStates - 1);
           this->computeTwoRDM(this->NStates - 1);
         }
         
         // this->print1RDMs();
         
         // compute gradient 
-        double orbitalGradientNorm = 
-          moRotator->computeOrbGradient(pert, *oneRDMSOI, *twoRDMSOI);
+        double orbitalGradientNorm = 0.;
+        if (isMultiParticle_) {
+          auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+          for (const auto &label : mpwfn->getOrder()) {
+            auto sub = mpwfn->getSubMCWaveFunction(label);
+            auto rotIt = subMoRotators.find(label);
+            if (rotIt == subMoRotators.end() || !rotIt->second || !sub->oneRDMSOI || !sub->twoRDMSOI) continue;
+            double gn = rotIt->second->computeOrbGradient(pert, *sub->oneRDMSOI, *sub->twoRDMSOI);
+            orbitalGradientNorm = std::max(orbitalGradientNorm, gn);
+          }
+        } else {
+          orbitalGradientNorm = 
+            moRotator->computeOrbGradient(pert, *oneRDMSOI, *twoRDMSOI);
+        }
         
         // Gradient Convergence exam
         std::cout << "  Orbital Gradient Residue   = " << std::setw(18) 
@@ -139,12 +152,22 @@ namespace ChronusQ {
         // compute hession diagonal and rotate orbitals
         FormattedLine(std::cout, "Performing Orbital Rotation ...");
         
-        moRotator->rotateMO(pert, *oneRDMSOI, *twoRDMSOI);
-        
-        ProgramTimer::tock("Orbital Rotation");
-        
-        mcwfn_->mointsTF->clearAllCache();
-        mcwfn_->moints->clear();
+        if (isMultiParticle_) {
+          auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+          for (const auto &label : mpwfn->getOrder()) {
+            auto sub = mpwfn->getSubMCWaveFunction(label);
+            auto rotIt = subMoRotators.find(label);
+            if (rotIt != subMoRotators.end() && rotIt->second && sub->oneRDMSOI && sub->twoRDMSOI)
+              rotIt->second->rotateMO(pert, *sub->oneRDMSOI, *sub->twoRDMSOI);
+          }
+          ProgramTimer::tock("Orbital Rotation");
+          mpwfn->clearIntegralCaches();
+        } else {
+          moRotator->rotateMO(pert, *oneRDMSOI, *twoRDMSOI);
+          ProgramTimer::tock("Orbital Rotation");
+          mcwfn_->mointsTF->clearAllCache();
+          mcwfn_->moints->clear();
+        }
 
         // print energy and update EPrev
         std::copy_n(mcwfn_->StateEnergy->begin(), this->NStates, EPrev.begin());
@@ -176,13 +199,27 @@ namespace ChronusQ {
       if(not converged) 
         CErr("\n MCSCF failed to converged in " + std::to_string(settings->maxSCFIter) + " cycles !");
     
-      // compute 1RDMs
-      if (this->StateAverage) this->computeOneRDM(); 
-      else this->computeOneRDM(this->NStates - 1); 
+      // compute final 1RDMs and root-resolved + state-averaged 2RDMs
+      this->computeOneRDM();
+      mcwfn_->computeTwoRDM();
+      if (!isMultiParticle_ && !this->StateAverage && this->NStates == 1 && !mcwfn_->oneRDM.empty() && oneRDMSOI)
+        *oneRDMSOI = mcwfn_->oneRDM[0]; 
       
       // generate IVOs as needed
       ProgramTimer::tick("Gen IVOs");
-      if (this->settings->doIVOs) moRotator->generateIVOs(pert, *oneRDMSOI);   
+      if (this->settings->doIVOs) {
+        if (isMultiParticle_) {
+          auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+          for (const auto &label : mpwfn->getOrder()) {
+            auto sub = mpwfn->getSubMCWaveFunction(label);
+            auto rotIt = subMoRotators.find(label);
+            if (rotIt != subMoRotators.end() && rotIt->second && sub->oneRDMSOI)
+              rotIt->second->generateIVOs(pert, *sub->oneRDMSOI);
+          }
+        } else {
+          moRotator->generateIVOs(pert, *oneRDMSOI);
+        }
+      }
       ProgramTimer::tock("Gen IVOs");
 
     } // doSCF
@@ -260,8 +297,18 @@ namespace ChronusQ {
     
     // only save MO when doing orbital rotation
     if (settings->doSCF and this->savFile.exists()) {
-      auto mo_dim = mcwfn_->reference().mo[0].nRows();
-      this->savFile.safeWriteData("SCF/MO1", mcwfn_->reference().mo[0].pointer(), {mo_dim, mo_dim});
+      if (isMultiParticle_) {
+        auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+        for (const auto &label : mpwfn->getOrder()) {
+          auto &subRef = mpwfn->getSubMCWaveFunction(label)->reference();
+          auto mo_dim = subRef.mo[0].nRows();
+          std::string ds = (label == "E") ? "SCF/MO1" : ("SCF/" + label + "_MO1");
+          this->savFile.safeWriteData(ds, subRef.mo[0].pointer(), {mo_dim, mo_dim});
+        }
+      } else {
+        auto mo_dim = mcwfn_->reference().mo[0].nRows();
+        this->savFile.safeWriteData("SCF/MO1", mcwfn_->reference().mo[0].pointer(), {mo_dim, mo_dim});
+      }
     }
 
   }; // MCSCF::saveCurrentStates
@@ -280,27 +327,70 @@ namespace ChronusQ {
       settings->maxDavidsonSpace, settings->nDavidsonGuess,
       settings->energyRefs);
     
-    if (this->settings->doSCF) {
-      
-      mcwfn_->cacheHalfTransTPI_ = true;
-      
-      size_t nCorrO = mcwfn_->MOPartition.nCorrO;
-      oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
-      twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+    auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+    isMultiParticle_ = (mpwfn != nullptr);
 
-      // Pass these pointers to the MCWaveFunction Object
-      mcwfn_->oneRDMSOI = oneRDMSOI;
-      mcwfn_->twoRDMSOI = twoRDMSOI;
-
-      // If doing state-averaging, we need to inform the MCWaveFunction of this primarily
-      // for CubeGen of the average density
-      if(this->StateAverage)
-      {
-        mcwfn_->StateAverage = true;
-        mcwfn_->SAWeight = this->SAWeight;
+    if (this->StateAverage) {
+      mcwfn_->StateAverage = true;
+      mcwfn_->SAWeight = this->SAWeight;
+      if (isMultiParticle_) {
+        for (const auto &label : mpwfn->getOrder()) {
+          auto sub = mpwfn->getSubMCWaveFunction(label);
+          sub->StateAverage = true;
+          sub->SAWeight = this->SAWeight;
+          size_t nCorrO = sub->MOPartition.nCorrO;
+          if (nCorrO > 0) {
+            sub->oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+            sub->twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+          }
+        }
+      } else {
+        size_t nCorrO = mcwfn_->MOPartition.nCorrO;
+        oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+        twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+        mcwfn_->oneRDMSOI = oneRDMSOI;
+        mcwfn_->twoRDMSOI = twoRDMSOI;
       }
-      
-      moRotator = std::make_shared<OrbitalRotation<MatsT, IntsT>>(*mcwfn_,settings->ORSettings);
+    }
+
+    if (this->settings->doSCF) {
+      if (isMultiParticle_) {
+        subMoRotators.clear();
+        for (const auto &label : mpwfn->getOrder()) {
+          auto sub = mpwfn->getSubMCWaveFunction(label);
+          sub->cacheHalfTransTPI_ = true;
+          size_t nCorrO = sub->MOPartition.nCorrO;
+          if (!sub->oneRDMSOI && nCorrO > 0)
+            sub->oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+          if (!sub->twoRDMSOI && nCorrO > 0)
+            sub->twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+          if (nCorrO > 0) {
+            OrbitalRotationSettings subOR = settings->ORSettings;
+            subOR.rotate_inter_gas = (settings->ORSettings.rotate_inter_gas &&
+                                      sub->MOPartition.scheme == GAS &&
+                                      sub->MOPartition.nGAS >= 2);
+            subOR.rotate_negative_positive = (settings->ORSettings.rotate_negative_positive &&
+                                              sub->getnC() == 4);
+            auto rot = std::make_shared<OrbitalRotation<MatsT, IntsT>>(*sub, subOR);
+            rot->setMultiParticleContext(mpwfn.get(), label);
+            subMoRotators.emplace(label, rot);
+          }
+        }
+      } else {
+        mcwfn_->cacheHalfTransTPI_ = true;
+
+        size_t nCorrO = mcwfn_->MOPartition.nCorrO;
+        if (!oneRDMSOI) {
+          oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+          mcwfn_->oneRDMSOI = oneRDMSOI;
+        }
+        if (!twoRDMSOI) {
+          twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+          mcwfn_->twoRDMSOI = twoRDMSOI;
+        }
+
+        moRotator = std::make_shared<OrbitalRotation<MatsT, IntsT>>(*mcwfn_,settings->ORSettings);
+      }
     }
   }
 
@@ -310,6 +400,7 @@ namespace ChronusQ {
     twoRDMSOI = nullptr;
     ciSolver  = nullptr;
     moRotator = nullptr;
+    subMoRotators.clear();
   }
 
   template <typename MatsT, typename IntsT>

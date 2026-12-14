@@ -93,6 +93,7 @@ namespace ChronusQ {
     
     // Reduced density Matrices (RDMs) only span over correlated space
     std::vector<cqmatrix::Matrix<MatsT>> oneRDM;
+    std::vector<std::shared_ptr<InCore4indexTPI<MatsT>>> twoRDMs;
     // oneRDMSOI belongs to MCSCF, but we will maintain a copy here for potential use
     std::shared_ptr<cqmatrix::Matrix<MatsT>> oneRDMSOI;
     std::shared_ptr<InCore4indexTPI<MatsT>> twoRDMSOI;
@@ -159,6 +160,7 @@ namespace ChronusQ {
     virtual void computeOneRDM(size_t);    
     virtual void computeOneRDM();
     virtual void computeTwoRDM(size_t, InCore4indexTPI<MatsT> &);
+    virtual void computeTwoRDM();
     std::shared_ptr<InCore4indexTPI<MatsT>> computeFull2RDM(size_t);
     virtual void computeTDMs(); // compute TDMs
     void rdm2pdm(cqmatrix::Matrix<MatsT> &, double scale = 1., bool isTDM = false);
@@ -181,8 +183,8 @@ namespace ChronusQ {
     virtual void printMOSpacePartition(std::string label = "");
     void printMCStates();
     virtual void printMCState(std::ostream&,size_t,double,MatsT*,std::vector<size_t>&,size_t,const size_t n_item_per_row = 5);
-    void print1RDMs();
-    void printMOInfo(std::ostream&, size_t a = 0);
+    virtual void print1RDMs();
+    virtual void printMOInfo(std::ostream&, size_t a = 0);
 
     // Properties
     void populationAnalysis(size_t);
@@ -202,6 +204,10 @@ namespace ChronusQ {
 
     // Post-processing functions
     void runCube(std::vector<std::shared_ptr<CubeGen>> cu);
+    void clearIntegralCaches() override {
+      if (mointsTF) mointsTF->clearAllCache();
+      if (moints) moints->clear();
+    }
 
     // Memory functions
     virtual void alloc(bool owner = true);
@@ -225,6 +231,7 @@ namespace ChronusQ {
       virtual void addMCWaveFunction(std::string,std::shared_ptr<MCWaveFunctionBase>) = 0;
       virtual void addInteraction(const std::string label1, const std::string label2, const std::shared_ptr<IntegralsBase>&) = 0;
   };
+  using NEOMCWaveFunctionBase = MultiParticleMCWaveFunctionBase;
 
   /**
    *  \brief The MultiParticleMCWaveFunction class. 
@@ -323,6 +330,12 @@ namespace ChronusQ {
       // (Essentially, unpack all alpha / beta into individual components)
       std::unordered_map<std::string,OneParticleCIBuilderHelper> oneparticlebuilders;
       std::unordered_map<std::string,std::vector<TwoParticleCIBuilderHelper>> twoparticlebuilders;
+      bool usesGAS_ = false;
+
+      // Cross-species active pair 2-RDMs: crossTwoRDMs[state][label1][label2] = Gamma^{l1,l2}_{pq,rs}
+      // and state-averaged pair 2-RDM crossTwoRDMSOI[label1][label2]
+      std::vector<std::unordered_map<std::string,std::unordered_map<std::string,std::shared_ptr<InCore4indexTPI<MatsT>>>>> crossTwoRDMs;
+      std::unordered_map<std::string,std::unordered_map<std::string,std::shared_ptr<InCore4indexTPI<MatsT>>>> crossTwoRDMSOI;
 
 
       template <typename F>
@@ -352,6 +365,36 @@ namespace ChronusQ {
       std::vector<std::string> getOrder()const{return order_;};
       std::vector<std::string> getCIOrder()const{return ciBuilderorder_;};
       std::unordered_map<std::string,size_t> getRDMOrder()const{return rdmorder_;};
+      bool usesGAS() const { return usesGAS_; }
+      std::shared_ptr<MultiParticleSS<MatsT,IntsT>> getMultiParticleSS() const { return mcSSref_; }
+      std::shared_ptr<MixedMOIntsTransformer<MatsT,IntsT>> getInterparticleMOTransformer(
+          const std::string &l1, const std::string &l2) const {
+        auto it1 = interparticleMOTransformers.find(l1);
+        if (it1 != interparticleMOTransformers.end()) {
+          auto it2 = it1->second.find(l2);
+          if (it2 != it1->second.end()) return it2->second;
+        }
+        return nullptr;
+      }
+      std::shared_ptr<InCore4indexTPI<MatsT>> getCrossTwoRDM(
+          size_t stateIdx, const std::string &l1, const std::string &l2) const {
+        if (stateIdx >= crossTwoRDMs.size()) return nullptr;
+        auto it1 = crossTwoRDMs[stateIdx].find(l1);
+        if (it1 == crossTwoRDMs[stateIdx].end()) return nullptr;
+        auto it2 = it1->second.find(l2);
+        return (it2 != it1->second.end()) ? it2->second : nullptr;
+      }
+      std::shared_ptr<InCore4indexTPI<MatsT>> getCrossTwoRDMSOI(
+          const std::string &l1, const std::string &l2) const {
+        auto it1 = crossTwoRDMSOI.find(l1);
+        if (it1 == crossTwoRDMSOI.end()) return nullptr;
+        auto it2 = it1->second.find(l2);
+        return (it2 != it1->second.end()) ? it2->second : nullptr;
+      }
+      auto & getCrossTwoRDMStorage() { return crossTwoRDMs; }
+      const auto & getCrossTwoRDMStorage() const { return crossTwoRDMs; }
+      auto & getCrossTwoRDMSOIStorage() { return crossTwoRDMSOI; }
+      const auto & getCrossTwoRDMSOIStorage() const { return crossTwoRDMSOI; }
       OneParticleCIBuilderHelper getOneParticleCIHelper(std::string sys){return oneparticlebuilders.at(sys);};
       std::vector<TwoParticleCIBuilderHelper> getTwoParticleCIHelper(std::string sys){return twoparticlebuilders.at(sys);};
       // Add an additional wavefunction to the existing list
@@ -364,12 +407,19 @@ namespace ChronusQ {
 
       // Functions which override MCWaveFunction functionality
       void alloc(bool owner) override;
+      void clearIntegralCaches() override;
       void printMOSpacePartition(std::string label) override;
+      void print1RDMs() override;
+      void printMOInfo(std::ostream&, size_t a = 0) override;
       void transformInts(EMPerturbation&,std::string) override;
+      void saveCurrentStates(bool) override;
 
       // RDM Functionality
       void computeOneRDM() override;
       void computeOneRDM(size_t) override;
+      void computeTwoRDM(size_t, InCore4indexTPI<MatsT>&) override;
+      void computeTwoRDM() override;
+      void computeCrossTwoRDM(size_t);
       void computeTDMs() override;
       void formNaturalOrbs(size_t);
 
@@ -384,6 +434,9 @@ namespace ChronusQ {
 
       void runCube(std::vector<std::shared_ptr<CubeGen>>) override {CErr("CubeGen NYI for MultiParticleCI!");};
   };
+
+  template <typename MatsT, typename IntsT>
+  using NEOMCWaveFunction = MultiParticleMCWaveFunction<MatsT, IntsT>;
 
 
 

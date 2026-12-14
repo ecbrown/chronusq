@@ -105,6 +105,13 @@ namespace ChronusQ {
     
     // point to start of the positive energy MO part 
     MatsT * HP = H + nNegMO * (nTOrb + 1);
+
+    if (settings.rotate_inter_gas && mopart.scheme == GAS && mopart.gasSpaces.size() >= 2) {
+      std::vector<size_t> subOrbs;
+      subOrbs.reserve(mopart.gasSpaces.size());
+      for (const auto &sp : mopart.gasSpaces) subOrbs.push_back(sp.nOrbitals);
+      fillInterGASHessianDiagBlocks(HP, nTOrb, nInact, subOrbs, RDM1_tt, F1_tt, F2_tt);
+    }
     
     // IN-CO block
     if (settings.rotate_inact_correlated) {

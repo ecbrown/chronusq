@@ -27,6 +27,7 @@
 #include <chronusq_sys.hpp>
 #include <detstringmanager/detstring.hpp>
 #include <detstringmanager/excitationlist.hpp>
+#include <mcwavefunction/base.hpp>
 #include <util/math.hpp>
 
 namespace ChronusQ {
@@ -177,6 +178,102 @@ namespace ChronusQ {
     //void dealloc() { exList_ = nullptr; }
 
   }; // class RASStringManager
+
+  struct GASSubspace {
+    size_t nOrbitals = 0;  /// < Number of orbitals in this GAS subspace
+    size_t minElec   = 0;  /// < Minimum cumulative or subspace electron count
+    size_t maxElec   = 0;  /// < Maximum cumulative or subspace electron count
+    size_t nRefElec  = 0;  /// < Reference electron count in this subspace
+  };
+
+  struct GASCategory {
+    std::vector<size_t> occ;
+    std::vector<size_t> strides;
+    std::vector<size_t> nSubStr;
+    size_t nStrings = 0;
+    size_t offset = 0;
+    bool isValid = false;
+  };
+
+  struct GASSubspaceSingleEx {
+    size_t p = 0;
+    size_t q = 0;
+    size_t destStr = 0;
+    int sign = 1;
+  };
+
+  struct GASSubspaceStepEx {
+    size_t orb = 0;
+    size_t destStr = 0;
+    int sign = 1;
+  };
+
+  struct GASSubspaceTable {
+    size_t nOrb = 0;
+    size_t nE = 0;
+    size_t nStr = 0;
+    DetStringManager::int_matrix addrArray;
+    DetStringManager::int_matrix deAddrArray;
+    std::vector<std::vector<GASSubspaceSingleEx>> intra;
+    std::vector<std::vector<GASSubspaceStepEx>> ann;
+    std::vector<std::vector<GASSubspaceStepEx>> cre;
+  };
+
+  class GASStringManager: public DetStringManager {
+
+  protected:
+    std::vector<GASSubspace> gasSpaces_;
+    std::vector<size_t> orbOffsets_;
+    bool isSpinor_ = false;
+    size_t nValidCat_ = 0;
+    size_t nInterStr_ = 0;
+    std::vector<GASCategory> categories_; // [0..nValidCat_-1] valid, [nValidCat_..] 1-hop intermediates
+    std::unordered_map<std::string, size_t> catKeyToIdx_;
+    std::map<std::pair<size_t, size_t>, GASSubspaceTable> subTables_;
+
+    void buildSubspaceTable(size_t nOrb, size_t nE);
+    std::string makeCatKey(const std::vector<size_t> &occ) const;
+    size_t registerCategory(const std::vector<size_t> &occ, bool valid, size_t &validOffset, size_t &interOffset);
+
+  public:
+    GASStringManager() = delete;
+    GASStringManager(const GASStringManager &) = default;
+    GASStringManager(GASStringManager &&) = default;
+
+    GASStringManager(const std::vector<GASSubspace> &gasSpaces, size_t nE, bool isSpinor,
+        ExcitationScheme scheme = PRECOMPUTED_CONFIGURATION_DRIVEN_LIST):
+        DetStringManager(
+          std::accumulate(gasSpaces.begin(), gasSpaces.end(), size_t(0),
+            [](size_t s, const GASSubspace &g) { return s + g.nOrbitals; }),
+          nE, scheme),
+        gasSpaces_(gasSpaces), isSpinor_(isSpinor) {
+      if (gasSpaces_.empty() || gasSpaces_.size() > 8)
+        CErr("GASStringManager requires 1 <= N_GAS <= 8 subspaces");
+      orbOffsets_.resize(gasSpaces_.size(), 0);
+      for (size_t g = 1; g < gasSpaces_.size(); g++)
+        orbOffsets_[g] = orbOffsets_[g - 1] + gasSpaces_[g - 1].nOrbitals;
+      nStr_ = 0;
+    }
+
+    ~GASStringManager() = default;
+
+    const std::vector<GASSubspace> &gasSpaces() const { return gasSpaces_; }
+    const std::vector<size_t> &orbOffsets() const { return orbOffsets_; }
+    const std::vector<GASCategory> &categories() const { return categories_; }
+    size_t nValidCategories() const { return nValidCat_; }
+    size_t nTotalCategories() const { return categories_.size(); }
+    size_t nInterStrings() const { return nInterStr_; }
+    bool isSpinor() const { return isSpinor_; }
+    const GASSubspaceTable &subspaceTable(size_t nOrb, size_t nE) const {
+      return subTables_.at({nOrb, nE});
+    }
+    std::vector<size_t> occupiedOrbitals(size_t iCat, size_t localStr) const;
+
+    template <typename Callback>
+    void visitSingleExcitations(size_t iCat, size_t localStr, bool allowIntermediateCat, Callback &&cb) const;
+
+    void computeList() override;
+  }; // class GASStringManager
 
 
 }; // namespace ChronusQ

@@ -49,6 +49,7 @@ struct OrbitalRotationSettings {
   
   // blocks for rotation
   bool rotate_within_correlated   = false;
+  bool rotate_inter_gas           = false;
   bool rotate_inact_correlated    = true;
   bool rotate_correlated_virtual  = true;
   bool rotate_inact_virtual       = true;
@@ -79,6 +80,7 @@ struct OrbitalRotationSettings {
  
     FormattedLine(std::cout, "  Rotation Blocks:");
     FormattedLine(std::cout, "  - Within Correlated:",               rotate_within_correlated);
+    FormattedLine(std::cout, "  - Inter-GAS Active-Active:",         rotate_inter_gas);
     FormattedLine(std::cout, "  - Between Inactive and Correlated:", rotate_inact_correlated);
     FormattedLine(std::cout, "  - Between Inactive and Virtual:",    rotate_inact_virtual);
     FormattedLine(std::cout, "  - Between Correlated and Virtual:",  rotate_correlated_virtual);
@@ -158,6 +160,54 @@ public:
   //void computeOrbOrbHessian(MatsT *);
   
 }; // class NewOrbitalRotation
-  
+
+template <typename MatsT>
+inline void fillInterGASGradientBlocks(
+    MatsT *G, size_t nTOrb, size_t nInact, size_t nCorrO,
+    const std::vector<size_t> &subOrbCounts, const MatsT *F2_tu) {
+  if (subOrbCounts.size() < 2) return;
+  std::vector<size_t> offsets(subOrbCounts.size(), 0);
+  for (size_t i = 1; i < subOrbCounts.size(); ++i)
+    offsets[i] = offsets[i - 1] + subOrbCounts[i - 1];
+
+  for (size_t I = 0; I < subOrbCounts.size(); ++I) {
+    for (size_t J = I + 1; J < subOrbCounts.size(); ++J) {
+      for (size_t ti = 0; ti < subOrbCounts[I]; ++ti) {
+        const size_t t = offsets[I] + ti;
+        for (size_t uj = 0; uj < subOrbCounts[J]; ++uj) {
+          const size_t u = offsets[J] + uj;
+          const MatsT g_tu = F2_tu[u + t * nCorrO] - SmartConj(F2_tu[t + u * nCorrO]);
+          G[(nInact + t) + (nInact + u) * nTOrb] = g_tu;
+          G[(nInact + u) + (nInact + t) * nTOrb] = -SmartConj(g_tu);
+        }
+      }
+    }
+  }
+}
+
+template <typename MatsT>
+inline void fillInterGASHessianDiagBlocks(
+    MatsT *HP, size_t nTOrb, size_t nInact,
+    const std::vector<size_t> &subOrbCounts,
+    const MatsT *RDM1_tt, const MatsT *F1_tt, const MatsT *F2_tt) {
+  if (subOrbCounts.size() < 2) return;
+  std::vector<size_t> offsets(subOrbCounts.size(), 0);
+  for (size_t i = 1; i < subOrbCounts.size(); ++i)
+    offsets[i] = offsets[i - 1] + subOrbCounts[i - 1];
+
+  for (size_t I = 0; I < subOrbCounts.size(); ++I) {
+    for (size_t J = I + 1; J < subOrbCounts.size(); ++J) {
+      for (size_t ti = 0; ti < subOrbCounts[I]; ++ti) {
+        const size_t t = offsets[I] + ti;
+        for (size_t uj = 0; uj < subOrbCounts[J]; ++uj) {
+          const size_t u = offsets[J] + uj;
+          const MatsT h_tu = RDM1_tt[t] * F1_tt[u] + RDM1_tt[u] * F1_tt[t] - F2_tt[t] - F2_tt[u];
+          HP[(nInact + t) + (nInact + u) * nTOrb] = h_tu;
+          HP[(nInact + u) + (nInact + t) * nTOrb] = h_tu;
+        }
+      }
+    }
+  }
+}
 
 } // namespace ChronusQ

@@ -76,6 +76,21 @@ void ConfigurationInteraction<MatsT, IntsT>::run(EMPerturbation & pert) {
 
   // Initial 1RDM construction
   this->computeOneRDM();
+  if (!this->ciSettings.doSCF) {
+    const size_t nCorrO = this->corrSpace.nCorrO;
+    this->twoRDMs.resize(this->NStates, nullptr);
+    for (size_t i = 0; i < this->NStates; ++i) {
+      if (!this->twoRDMs[i]) this->twoRDMs[i] = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      this->compute2RDM(i, i, this->twoRDMs[i]);
+    }
+    if (this->StateAverage && this->SAWeight.size() == this->NStates && nCorrO > 0) {
+      this->saOneRDM = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+      this->saTwoRDM = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      if (auto dv = std::dynamic_pointer_cast<DistributedVectors<MatsT>>(CIVectors)) {
+        ciBuilder->computeStateAveragedSpinorRDMs(*dv, this->SAWeight, *this->saOneRDM, *this->saTwoRDM);
+      }
+    }
+  }
   
   // SCF Cycles 
   if(this->ciSettings.doSCF) {
@@ -176,9 +191,20 @@ void ConfigurationInteraction<MatsT, IntsT>::run(EMPerturbation & pert) {
     if(not converged) 
       CErr("\n ConfigInteraction failed to converged in " + std::to_string(ciSettings.maxSCFIter) + " cycles !");
   
-    // compute 1RDMs
-    if (this->StateAverage) this->computeOneRDM(); 
-    else this->computeOneRDM(this->NStates - 1); 
+    // compute 1RDMs & 2RDMs
+    this->computeOneRDM();
+    const size_t nCorrO = this->corrSpace.nCorrO;
+    this->twoRDMs.resize(this->NStates, nullptr);
+    for (size_t i = 0; i < this->NStates; ++i) {
+      if (!this->twoRDMs[i]) this->twoRDMs[i] = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      this->compute2RDM(i, i, this->twoRDMs[i]);
+    }
+    if (this->StateAverage && this->SAWeight.size() == this->NStates && nCorrO > 0) {
+      this->saOneRDM = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+      this->saTwoRDM = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      *this->saOneRDM = *oneRDMSOI;
+      *(this->saTwoRDM) = *twoRDMSOI;
+    } 
     
     // generate IVOs as needed
     ProgramTimer::tick("Gen IVOs");
@@ -301,12 +327,16 @@ void ConfigurationInteraction<MatsT, IntsT>::initialization() {
   auto buildCat = tick();
   auto newCategoricalSpace = detFactory->buildEmptyDetsSpace();
 
-  // build and add user defined categories based on the reference occupation number
-  for (auto const & refOccupation: ciSettings.refOcc) {
-    newCategoricalSpace->addReferenceCategory(refOccupation);
+  if (ciSettings.isGAS) {
+    newCategoricalSpace->addGASCategories(this->corrSpace.nCorrE);
+  } else {
+    // build and add user defined categories based on the reference occupation number
+    for (auto const & refOccupation: ciSettings.refOcc) {
+      newCategoricalSpace->addReferenceCategory(refOccupation);
+    }
+    // build new categories based on excitation operator
+    newCategoricalSpace->expandCategory(ciSettings.maxInterSpaceEx);
   }
-  // build new categories based on excitation operator
-  newCategoricalSpace->expandCategory(ciSettings.maxInterSpaceEx);
   auto durationBuildCat = tock(buildCat);
   // std::cout << "Construct Categorical Space Done: " << durationBuildCat << " s"<<std::endl;
   // std::cout << "Total Number of Categories = "<<newCategoricalSpace->nCategories()<<std::endl;

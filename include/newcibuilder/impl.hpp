@@ -1166,4 +1166,78 @@ void NewCIBuilder<MatsT>::buildTDM(const DistributedSparseVectors<MatsT>& CBra,
 } // NewCIBuilder::buildTDM
 #endif
 
+template <typename MatsT>
+void NewCIBuilder<MatsT>::computeSpinorOneRDM(
+    const DistributedVectors<MatsT>& CIVecs,
+    size_t stateIdx,
+    cqmatrix::Matrix<MatsT>& oneRDM) const {
+  auto rdm1Ptr = std::make_shared<cqmatrix::Matrix<MatsT>>(oneRDM.dimension());
+  rdm1Ptr->clear();
+  buildTDM(CIVecs, CIVecs, {stateIdx, stateIdx}, rdm1Ptr, false, 1.0, nullptr);
+  oneRDM = *rdm1Ptr;
+}
+
+template <typename MatsT>
+void NewCIBuilder<MatsT>::computeSpinorTwoRDM(
+    const DistributedVectors<MatsT>& CIVecs,
+    size_t stateIdx,
+    cqmatrix::Matrix<MatsT>& oneRDM,
+    InCore4indexTPI<MatsT>& twoRDM) const {
+  const size_t nCorrO = oneRDM.dimension();
+  auto rdm1Ptr = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+  auto rdm2Ptr = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+  rdm1Ptr->clear();
+  rdm2Ptr->clear();
+
+  buildTDM(CIVecs, CIVecs, {stateIdx, stateIdx},
+           rdm1Ptr, false, 1.0,
+           rdm2Ptr, false, 1.0);
+
+  oneRDM = *rdm1Ptr;
+  // Subtract delta_{qr} D_{ps} inside each active space block (matching ConfigurationInteraction::compute2RDM)
+  const auto& spaces = detFactory_.activeSpaces();
+  const auto& orbOffs = detFactory_.orbOffsInEachSpace();
+  for (size_t iS = 0; iS < spaces.size(); ++iS) {
+    const size_t beg = orbOffs[iS];
+    const size_t end = beg + spaces[iS].nOrbitals;
+    for (size_t q = beg; q < end; ++q)
+      for (size_t p = beg; p < end; ++p)
+        for (size_t s = beg; s < end; ++s)
+          (*rdm2Ptr)(p, q, q, s) -= oneRDM(p, s);
+  }
+  std::copy_n(rdm2Ptr->pointer(), nCorrO * nCorrO * nCorrO * nCorrO, twoRDM.pointer());
+}
+
+template <typename MatsT>
+void NewCIBuilder<MatsT>::computeStateAveragedSpinorRDMs(
+    const DistributedVectors<MatsT>& CIVecs,
+    const std::vector<double>& weights,
+    cqmatrix::Matrix<MatsT>& avgOneRDM,
+    InCore4indexTPI<MatsT>& avgTwoRDM) const {
+  const size_t nCorrO = avgOneRDM.dimension();
+  auto rdm1Ptr = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+  auto rdm2Ptr = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+  rdm1Ptr->clear();
+  rdm2Ptr->clear();
+
+  for (size_t i = 0; i < weights.size(); ++i) {
+    if (weights[i] == 0.0) continue;
+    buildTDM(CIVecs, CIVecs, {i, i},
+             rdm1Ptr, true, weights[i],
+             rdm2Ptr, true, weights[i]);
+  }
+  avgOneRDM = *rdm1Ptr;
+  const auto& spaces = detFactory_.activeSpaces();
+  const auto& orbOffs = detFactory_.orbOffsInEachSpace();
+  for (size_t iS = 0; iS < spaces.size(); ++iS) {
+    const size_t beg = orbOffs[iS];
+    const size_t end = beg + spaces[iS].nOrbitals;
+    for (size_t q = beg; q < end; ++q)
+      for (size_t p = beg; p < end; ++p)
+        for (size_t s = beg; s < end; ++s)
+          (*rdm2Ptr)(p, q, q, s) -= avgOneRDM(p, s);
+  }
+  std::copy_n(rdm2Ptr->pointer(), nCorrO * nCorrO * nCorrO * nCorrO, avgTwoRDM.pointer());
+}
+
 } // namespace ChronusQ

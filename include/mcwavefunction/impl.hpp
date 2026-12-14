@@ -144,12 +144,15 @@ namespace ChronusQ {
         ciBuilder = std::make_shared<CASCI<MatsT,IntsT>>();
       } else if (MOPartition.scheme == RAS) {
         ciBuilder = std::make_shared<RASCI<MatsT,IntsT>>();
+      } else if (MOPartition.scheme == GAS) {
+        ciBuilder = std::make_shared<GASCI<MatsT,IntsT>>();
       } else {
         CErr("Unrecognized CI Builder type!");
       }
     }
 
     oneRDM.reserve(NS);
+    twoRDMs.resize(NS, nullptr);
 
     try {
       for (auto i = 0ul; i < NS; i++) {
@@ -183,6 +186,7 @@ namespace ChronusQ {
 #endif
 
     oneRDM.clear();
+    twoRDMs.clear();
     ciBuilder  = nullptr;    
     MCWaveFunction_COLLECTIVE_OP(DEALLOC_OP_5, DEALLOC_VEC_OP_5);
     
@@ -209,10 +213,47 @@ namespace ChronusQ {
 
       auto & mopart = this->MOPartition;
       savFile.safeWriteData(prefix + "ORB_INDEX", & (mopart.orbIndices[0]),{mopart.nMO});
+      savFile.safeWriteData(prefix + "N_CORR_O", &(mopart.nCorrO), {1});
+      savFile.safeWriteData(prefix + "N_CORR_E", &(mopart.nCorrE), {1});
+      savFile.safeWriteData(prefix + "N_INACT", &(mopart.nInact), {1});
+      savFile.safeWriteData(prefix + "N_FVIRT", &(mopart.nFVirt), {1});
+      savFile.safeWriteData(prefix + "N_NEG_MO", &(mopart.nNegMO), {1});
+
+      if (mopart.scheme == GAS && !mopart.gasSpaces.empty()) {
+        size_t nG = mopart.gasSpaces.size();
+        std::vector<size_t> gOrb(nG), gMin(nG), gMax(nG);
+        for (size_t g = 0; g < nG; ++g) {
+          gOrb[g] = mopart.gasSpaces[g].nOrbitals;
+          gMin[g] = mopart.gasSpaces[g].minElec;
+          gMax[g] = mopart.gasSpaces[g].maxElec;
+        }
+        savFile.safeWriteData(prefix + "GAS_NSPACES", &nG, {1});
+        savFile.safeWriteData(prefix + "GAS_ORBITALS", gOrb.data(), {nG});
+        savFile.safeWriteData(prefix + "GAS_MIN_OCC", gMin.data(), {nG});
+        savFile.safeWriteData(prefix + "GAS_MAX_OCC", gMax.data(), {nG});
+      }
 
       // Save CI coefficients
       for (auto i = 0; i < NS; i++)
         savFile.safeWriteData(prefix + "CIVec_"+std::to_string(i+1), CIVecs[i], {this->NDet});
+
+      // Save root-resolved 1-RDMs and active 2-RDMs
+      const size_t nCorrO = mopart.nCorrO;
+      for (size_t i = 0; i < NS; i++) {
+        if (i < oneRDM.size() && nCorrO > 0)
+          savFile.safeWriteData(prefix + "ONERDM_" + std::to_string(i + 1),
+                                oneRDM[i].pointer(), {nCorrO, nCorrO});
+        if (i < twoRDMs.size() && twoRDMs[i] && nCorrO > 0)
+          savFile.safeWriteData(prefix + "TWORDM_" + std::to_string(i + 1),
+                                twoRDMs[i]->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+      }
+      if (this->StateAverage && SAWeight.size() == NS) {
+        savFile.safeWriteData(prefix + "SA_WEIGHTS", SAWeight.data(), {NS});
+        if (oneRDMSOI && nCorrO > 0)
+          savFile.safeWriteData(prefix + "ONERDM_SA", oneRDMSOI->pointer(), {nCorrO, nCorrO});
+        if (twoRDMSOI && nCorrO > 0)
+          savFile.safeWriteData(prefix + "TWORDM_SA", twoRDMSOI->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+      }
 
       // Save properties after SCF (only if spinAndAngularAnalysis() has populated the arrays)
       if( sProp && this->SExpectState.size() == NS ){

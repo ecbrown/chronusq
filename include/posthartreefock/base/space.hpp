@@ -40,6 +40,23 @@ namespace ChronusQ {
  *  'V' -> Frozen Virtual Orbitals 
  */
 
+// ActiveSpaceParameters only include space restrictions.
+// Electron occupations are defined as we build the determinant space
+struct ActiveSpaceParameters {
+  size_t MOOffset  = 0;   /// < orbital index offset
+  size_t nOrbitals = 0;   /// < number of active orbitals
+  size_t nElectrons= 0;   /// < this holds the reference electron occupation
+  size_t minOcc    = 0;   /// < minimum electron occupation
+  size_t maxOcc    = 0;   /// < maximum electron occupation
+  size_t iDASGroup = 0;   /// < DAS Group ID, used to identify group excitation restrictions
+  int    eLimit    = 0;   /// < max number of electrons excited into this DAS, restricted by group excitation.
+  int    hLimit    = 0;   /// < max number of electrons excited out of this DAS, restricted by group excitation.
+  std::string DASLabel = " ";    /// < a user defined label of the space
+  bool intContraction = false;    /// < is this part of an internal contraction?
+  SpinType spin = isAlpha;       /// < reserved for one-component case
+  std::pair<size_t, size_t> range() const { return {MOOffset, nOrbitals}; };
+}; // struct ActiveSpaceParameters
+
 struct CorrelatedMOSpace {
   
   size_t nMO = 0;     /// < Total Number of Molecular Orbitals
@@ -60,29 +77,15 @@ struct CorrelatedMOSpace {
   size_t nCorrEA = 0; /// < Number of Correlated Alpha Electrons
   size_t nCorrEB = 0; /// < Number of Correlated Beta  Electrons
 
+  // for GAS (N_GAS = 1..8)
+  std::vector<ActiveSpaceParameters> gasSpaces;
+
   CorrelatedMOSpace() = default;
   CorrelatedMOSpace(const CorrelatedMOSpace &) = default;
   CorrelatedMOSpace(CorrelatedMOSpace &&)      = default;
 
 }; // struct CorrelatedMOSpace
 
-// ActiveSpaceParameters only include space restrictions.
-// Electron occupations are defined as we build the determinant space
-struct ActiveSpaceParameters {
-  size_t MOOffset  = 0;   /// < orbital index offset
-  size_t nOrbitals = 0;   /// < number of active orbitals
-  size_t nElectrons= 0;   /// < this holds the reference electron occupation
-  size_t minOcc    = 0;   /// < minimum electron occupation
-  size_t maxOcc    = 0;   /// < maximum electron occupation
-  size_t iDASGroup = 0;   /// < DAS Group ID, used to identify group excitation restrictions
-  int    eLimit    = 0;   /// < max number of electrons excited into this DAS, restricted by group excitation.
-  int    hLimit    = 0;   /// < max number of electrons excited out of this DAS, restricted by group excitation.
-  std::string DASLabel = " ";    /// < a user defined label of the space
-  bool intContraction = false;    /// < is this part of an internal contraction?
-  SpinType spin = isAlpha;       /// < reserved for one-component case
-  std::pair<size_t, size_t> range() const { return {MOOffset, nOrbitals}; };
-}; // struct ActiveSpaceParameters
-  
 inline std::ostream& 
 operator <<(std::ostream& os, const std::vector<ActiveSpaceParameters>& actSpaces) {
   size_t counter = 1ul;

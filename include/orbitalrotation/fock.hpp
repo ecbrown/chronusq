@@ -81,7 +81,56 @@ namespace ChronusQ {
     // add to F1
     if (mcwfn_.reference().nC == 1) blas::scal(npqDim, MatsT(2.), F1, 1);
     blas::axpy(npqDim, MatsT(1.), SCR, 1, F1, 1);
-    
+
+    // Coupled inter-species Coulomb contribution from other NEO quantum subsystems
+    if (parentMP_) {
+      auto mpss = parentMP_->getMultiParticleSS();
+      const double fcSub = (mcwfn_.reference().nC == 1) ? 2.0 : 1.0;
+      const double qSub = mcwfn_.getParticleCharge();
+      for (const auto &otherLabel : parentMP_->getOrder()) {
+        if (otherLabel == subLabel_) continue;
+        auto otherWfn = parentMP_->getSubMCWaveFunction(otherLabel);
+        auto &otherSS = otherWfn->reference();
+        const double qOther = otherWfn->getParticleCharge();
+        const double fcOther = (otherSS.nC == 1) ? 2.0 : 1.0;
+        const size_t nAOOther = otherSS.nAlphaOrbital() * otherSS.nC;
+
+        cqmatrix::Matrix<MatsT> savedOtherDen(otherSS.onePDM->S());
+        cqmatrix::Matrix<MatsT> totOtherDen(nAOOther);
+        if (otherWfn->MOPartition.nInact > 0) {
+          auto coreDen = otherWfn->mointsTF->formInactDen('i');
+          totOtherDen = MatsT(fcOther) * (*coreDen);
+        } else {
+          totOtherDen.clear();
+        }
+        if (otherWfn->MOPartition.nCorrO > 0 && otherWfn->oneRDMSOI) {
+          auto oTSize = otherWfn->mointsTF->parseMOType("t");
+          const size_t oOff = oTSize[0].first;
+          const size_t oNt = oTSize[0].second;
+          MatsT *oTMO = otherSS.mo[0].pointer() + oOff * nAOOther;
+          std::vector<MatsT> actSCR(nAOOther * oNt);
+          cqmatrix::Matrix<MatsT> actDen(nAOOther);
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
+                     nAOOther, oNt, oNt, MatsT(1.), oTMO, nAOOther,
+                     otherWfn->oneRDMSOI->pointer(), oNt, MatsT(0.), actSCR.data(), nAOOther);
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
+                     nAOOther, nAOOther, oNt, MatsT(1.), actSCR.data(), nAOOther,
+                     oTMO, nAOOther, MatsT(0.), actDen.pointer(), nAOOther);
+          totOtherDen += actDen;
+        }
+        otherSS.onePDM->S() = totOtherDen;
+        auto interFock = mpss->getInterFockBuilder(otherLabel, subLabel_);
+        interFock->formInterParticleCoulomb(mcwfn_.reference(), false);
+        otherSS.onePDM->S() = savedOtherDen;
+
+        auto jMat = interFock->getOutMat();
+        OnePInts<MatsT> AOJ(jMat->nRows());
+        AOJ.matrix() = *jMat;
+        mcwfn_.mointsTF->subsetTransformOPI(pq_sizes, AOJ, SCR, deltaPQ);
+        blas::axpy(npqDim, MatsT(fcSub * qSub * qOther), SCR, 1, F1, 1);
+      }
+    }
+
     CQMemManager::get().free(SCR);
 
   }; // OrbitalRotation<MatsT>::formGeneralizedFock1
@@ -119,8 +168,76 @@ namespace ChronusQ {
     blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans, 
       nCorrO, nq, nCorrO3, MatsT(1.), twoRDM.pointer(), nCorrO,
       SCR, nq, MatsT(1.), F2, nCorrO);
-    
+
     CQMemManager::get().free(SCR);
+
+    // Coupled inter-species Generalized Fock 2 contributions from other NEO subsystems
+    if (parentMP_) {
+      auto mpss = parentMP_->getMultiParticleSS();
+      const double qSub = mcwfn_.getParticleCharge();
+      for (const auto &otherLabel : parentMP_->getOrder()) {
+        if (otherLabel == subLabel_) continue;
+        auto otherWfn = parentMP_->getSubMCWaveFunction(otherLabel);
+        auto &otherSS = otherWfn->reference();
+        const double qOther = otherWfn->getParticleCharge();
+        const double scale = qSub * qOther;
+
+        // 1. Inactive core Coulomb of other species folded onto active sub orbitals
+        if (otherWfn->MOPartition.nInact > 0) {
+          const double fcOther = (otherSS.nC == 1) ? 2.0 : 1.0;
+          cqmatrix::Matrix<MatsT> savedOtherDen(otherSS.onePDM->S());
+          auto coreDen = otherWfn->mointsTF->formInactDen('i');
+          otherSS.onePDM->S() = MatsT(fcOther) * (*coreDen);
+          auto interFock = mpss->getInterFockBuilder(otherLabel, subLabel_);
+          interFock->formInterParticleCoulomb(mcwfn_.reference(), false);
+          otherSS.onePDM->S() = savedOtherDen;
+
+          auto jMat = interFock->getOutMat();
+          OnePInts<MatsT> AOJ(jMat->nRows());
+          AOJ.matrix() = *jMat;
+          std::vector<MatsT> jMO(nq * nCorrO, MatsT(0.));
+          mcwfn_.mointsTF->subsetTransformOPI(
+              mcwfn_.mointsTF->parseMOType(moType + "u"), AOJ, jMO.data(), false);
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
+                     nCorrO, nq, nCorrO, MatsT(scale), oneRDM.pointer(), nCorrO,
+                     jMO.data(), nq, MatsT(1.), F2, nCorrO);
+        }
+
+        // 2. Active-active cross-species pair 2-RDM coupling
+        const size_t nActOther = otherWfn->MOPartition.nCorrO;
+        if (nActOther == 0 || nCorrO == 0) continue;
+        if (auto tfFwd = parentMP_->getInterparticleMOTransformer(subLabel_, otherLabel)) {
+          auto gamma12 = parentMP_->getCrossTwoRDMSOI(subLabel_, otherLabel);
+          if (!gamma12) continue;
+          std::vector<MatsT> motpi(nq * nCorrO * nActOther * nActOther, MatsT(0.));
+          tfFwd->transformAsymmTPI(pert, motpi.data(), mcwfn_.mointsTF, otherWfn->mointsTF,
+                                   moType + "uxx", "xxtu");
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
+                     nCorrO, nq, nCorrO * nActOther * nActOther, MatsT(scale),
+                     gamma12->pointer(), nCorrO, motpi.data(), nq, MatsT(1.), F2, nCorrO);
+        } else if (auto tfRev = parentMP_->getInterparticleMOTransformer(otherLabel, subLabel_)) {
+          auto gamma21 = parentMP_->getCrossTwoRDMSOI(otherLabel, subLabel_);
+          if (!gamma21) continue;
+          std::vector<MatsT> motpi(nActOther * nActOther * nq * nCorrO, MatsT(0.));
+          tfRev->transformAsymmTPI(pert, motpi.data(), otherWfn->mointsTF, mcwfn_.mointsTF,
+                                   "tuxx", "xx" + moType + "u");
+          for (size_t u = 0; u < nCorrO; ++u) {
+            for (size_t t = 0; t < nCorrO; ++t) {
+              for (size_t q = 0; q < nq; ++q) {
+                MatsT acc(0.);
+                for (size_t v = 0; v < nActOther; ++v) {
+                  for (size_t r = 0; r < nActOther; ++r) {
+                    const size_t mIdx = r + nActOther * (v + nActOther * (q + nq * u));
+                    acc += (*gamma21)(r, v, t, u) * motpi[mIdx];
+                  }
+                }
+                F2[t + q * nCorrO] += MatsT(scale) * acc;
+              }
+            }
+          }
+        }
+      }
+    }
     
   }; // OrbitalRotation<MatsT>::formGeneralizedFock2
 

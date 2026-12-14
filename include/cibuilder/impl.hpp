@@ -26,6 +26,7 @@
 #include <cibuilder.hpp>
 #include <cibuilder/casci/impl.hpp>
 #include <cibuilder/rasci/impl.hpp>
+#include <cibuilder/gasci/impl.hpp>
 #include <cibuilder/multiparticle/impl.hpp>
 
 // #define _DEBUG_CIBuilder_IMPL
@@ -61,6 +62,11 @@ namespace ChronusQ {
       output_ptr = std::dynamic_pointer_cast<CIBuilder<MatsU, IntsT>>(
                      std::make_shared<RASCI<MatsU,IntsT>>(
                        *std::dynamic_pointer_cast<RASCI<MatsT,IntsT>>(ci)));
+
+    } else if (tID == typeid(GASCI<MatsT,IntsT>)) {
+      output_ptr = std::dynamic_pointer_cast<CIBuilder<MatsU, IntsT>>(
+                     std::make_shared<GASCI<MatsU,IntsT>>(
+                       *std::dynamic_pointer_cast<GASCI<MatsT,IntsT>>(ci)));
     }
 
     return output_ptr;

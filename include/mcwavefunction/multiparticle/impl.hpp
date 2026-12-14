@@ -107,114 +107,134 @@ namespace ChronusQ {
             this->CIVecs[i] = CQMemManager::get().template malloc<MatsT>(this->NDet);
         }
         if(this->readCI) this->ReadGuessCIVector();
-        ApplyToEach([&](SubMCWfnPtr & mcwfn){mcwfn->alloc(false);});
 
-        // Build the structure for which the CIBuilder will iterate
-        for(size_t i = 0; i < order_.size(); i++)
-        {
-            std::string istring = order_[i];
-            std::string istringA = istring;
-            std::shared_ptr<MCWaveFunction<MatsT,IntsT>> isubwfn = subsystems.at(istring);
-            // Even if both alpha and beta, they will share strings here!
-            // Although this should allow unrestricted in the future if that would
-            // be interesting (I wouldn't want to do it though)
-            std::string ioneBodyIntsStr = istring + "hCoreP_Correlated_Space";
-            std::string itwoBodyIntsStr = istring + "ERI_Correlated_Space";
+        usesGAS_ = false;
+        ApplyToEach([&](SubMCWfnPtr & mcwfn){
+            if (mcwfn->MOPartition.scheme != CAS) usesGAS_ = true;
+            mcwfn->alloc(false);
+            if (mcwfn->MOPartition.scheme == GAS)
+              mcwfn->ciBuilder = std::make_shared<GASCI<MatsT,IntsT>>();
+            else if (mcwfn->MOPartition.scheme == RAS)
+              mcwfn->ciBuilder = std::make_shared<RASCI<MatsT,IntsT>>();
+            else
+              mcwfn->ciBuilder = std::make_shared<CASCI<MatsT,IntsT>>();
+        });
 
-            // For Beta on i
-            std::string istringB;
-            std::shared_ptr<const ExcitationList> iexList_b;
-            size_t iNDetB;
-            size_t inCorrA, inCorrB;
-            size_t jnCorrA, jnCorrB;
+        crossTwoRDMs.assign(this->NStates, {});
+        crossTwoRDMSOI.clear();
 
-            // SMG 08/03/26
-            // Assumes CASStringManager, will break if not!
-            std::shared_ptr<const ExcitationList> iexList_a = std::dynamic_pointer_cast<CASStringManager>(isubwfn->detStr)->excitationList();
-            if(!iexList_a) CErr("Error in grabbing Excitation List!");
-            size_t iNDetA = iexList_a->nString();
-
-            bool ihasBeta = isubwfn->detStrBeta ? true : false;
-            // Register the alpha part
-            istringA += ihasBeta ? "A" : "";
-            inCorrA = isubwfn->MOPartition.nCorrEA;
-            OneParticleCIBuilderHelper icibuildera(istringA,iNDetA,ioneBodyIntsStr,itwoBodyIntsStr,iexList_a,isubwfn);
-            oneparticlebuilders.insert({istringA,icibuildera});
-            //oneparticlebuilders.emplace(istringA,istringA,iNDetA,ioneBodyIntsStr,itwoBodyIntsStr,iexList_a,isubwfn);
-            twoparticlebuilders.try_emplace(istringA);
-            ciBuilderorder_.push_back(istringA);
-            rdmorder_.insert({istringA,i});
-
-            if(ihasBeta)
+        if (!usesGAS_) {
+            // Legacy CAS helper layout for all-CAS subsystems
+            for(size_t i = 0; i < order_.size(); i++)
             {
-                istringB = istring + "B";
-                iexList_b = std::dynamic_pointer_cast<CASStringManager>(isubwfn->detStrBeta)->excitationList();
-                iNDetB = iexList_b->nString();
-                inCorrB = isubwfn->MOPartition.nCorrEB;
-                OneParticleCIBuilderHelper icibuilderb(istringB,iNDetB,ioneBodyIntsStr,itwoBodyIntsStr,iexList_b,isubwfn);
-                oneparticlebuilders.insert({istringB,icibuilderb});
-                // Add the two body contribution to the front of the vector so it's done first
-                TwoParticleCIBuilderHelper twoparticlehelper(iNDetA,iNDetB,inCorrA,inCorrB,istringA,istringB,itwoBodyIntsStr,iexList_a,iexList_b,isubwfn,isubwfn);
-                twoparticlebuilders.at(istringA).push_back(twoparticlehelper);
-                twoparticlebuilders.try_emplace(istringB);
-                ciBuilderorder_.push_back(istringB);
-                rdmorder_.insert({istringB,i});
+                std::string istring = order_[i];
+                std::string istringA = istring;
+                std::shared_ptr<MCWaveFunction<MatsT,IntsT>> isubwfn = subsystems.at(istring);
+                std::string ioneBodyIntsStr = istring + "hCoreP_Correlated_Space";
+                std::string itwoBodyIntsStr = istring + "ERI_Correlated_Space";
 
-            }
+                std::string istringB;
+                std::shared_ptr<const ExcitationList> iexList_b;
+                size_t iNDetB;
+                size_t inCorrA, inCorrB;
+                size_t jnCorrA, jnCorrB;
 
+                std::shared_ptr<const ExcitationList> iexList_a = std::dynamic_pointer_cast<CASStringManager>(isubwfn->detStr)->excitationList();
+                if(!iexList_a) CErr("Error in grabbing Excitation List!");
+                size_t iNDetA = iexList_a->nString();
 
+                bool ihasBeta = isubwfn->detStrBeta ? true : false;
+                istringA += ihasBeta ? "A" : "";
+                inCorrA = isubwfn->MOPartition.nCorrEA;
+                OneParticleCIBuilderHelper icibuildera(istringA,iNDetA,ioneBodyIntsStr,itwoBodyIntsStr,iexList_a,isubwfn);
+                oneparticlebuilders.insert({istringA,icibuildera});
+                twoparticlebuilders.try_emplace(istringA);
+                ciBuilderorder_.push_back(istringA);
+                rdmorder_.insert({istringA,i});
 
-            // Loop through other particles adding the pairwise interactions
-            for(size_t j = i+1; j < order_.size(); j++)
-            {
-                std::string jstring = order_[j];
-                std::string jstringA = jstring;
-                std::shared_ptr<MCWaveFunction<MatsT,IntsT>> jsubwfn = subsystems.at(jstring);
-                jnCorrA = jsubwfn->MOPartition.nCorrEA;
-                jnCorrB = jsubwfn->MOPartition.nCorrEB;
-                std::string twoParticleTwoBodyIntsStr = istring + jstring + "ERI_Correlated_Space";
-                std::shared_ptr<const ExcitationList> jexList_a = std::dynamic_pointer_cast<CASStringManager>(jsubwfn->detStr)->excitationList();
-                if(!jexList_a) CErr("Error in grabbing Excitation List!");
-
-                // For Beta on j
-                std::string jstringB;
-                std::shared_ptr<const ExcitationList> jexList_b;
-                size_t jNDetB;
-
-                bool jhasBeta = jsubwfn->detStrBeta ? true : false;
-
-                size_t jNDetA = jexList_a->nString();
-                TwoParticleCIBuilderHelper ijaatwoparticlehelper(iNDetA,jNDetA,inCorrA,jnCorrA,istringA,jstringA,twoParticleTwoBodyIntsStr,iexList_a,jexList_a,isubwfn,jsubwfn);
-                twoparticlebuilders.at(istringA).push_back(ijaatwoparticlehelper);
-
-                if(jhasBeta)
-                {
-                    jstringB = jstring + "B";
-                    jexList_b = std::dynamic_pointer_cast<CASStringManager>(jsubwfn->detStrBeta)->excitationList();
-                    jNDetB = jexList_b->nString();
-                    TwoParticleCIBuilderHelper ijabtwoparticlehelper(iNDetA,jNDetB,inCorrA,jnCorrB,istringA,jstringB,twoParticleTwoBodyIntsStr,iexList_a,jexList_b,isubwfn,jsubwfn);
-
-                }
                 if(ihasBeta)
                 {
-                    TwoParticleCIBuilderHelper ijbatwoparticlehelper(iNDetB,jNDetA,inCorrB,jnCorrA,istringB,jstringA,twoParticleTwoBodyIntsStr,iexList_b,jexList_a,isubwfn,jsubwfn);
-                    twoparticlebuilders.at(istringB).push_back(ijbatwoparticlehelper);
+                    istringB = istring + "B";
+                    iexList_b = std::dynamic_pointer_cast<CASStringManager>(isubwfn->detStrBeta)->excitationList();
+                    iNDetB = iexList_b->nString();
+                    inCorrB = isubwfn->MOPartition.nCorrEB;
+                    OneParticleCIBuilderHelper icibuilderb(istringB,iNDetB,ioneBodyIntsStr,itwoBodyIntsStr,iexList_b,isubwfn);
+                    oneparticlebuilders.insert({istringB,icibuilderb});
+                    TwoParticleCIBuilderHelper twoparticlehelper(iNDetA,iNDetB,inCorrA,inCorrB,istringA,istringB,itwoBodyIntsStr,iexList_a,iexList_b,isubwfn,isubwfn);
+                    twoparticlebuilders.at(istringA).push_back(twoparticlehelper);
+                    twoparticlebuilders.try_emplace(istringB);
+                    ciBuilderorder_.push_back(istringB);
+                    rdmorder_.insert({istringB,i});
+                }
+
+                for(size_t j = i+1; j < order_.size(); j++)
+                {
+                    std::string jstring = order_[j];
+                    std::string jstringA = jstring;
+                    std::shared_ptr<MCWaveFunction<MatsT,IntsT>> jsubwfn = subsystems.at(jstring);
+                    jnCorrA = jsubwfn->MOPartition.nCorrEA;
+                    jnCorrB = jsubwfn->MOPartition.nCorrEB;
+                    std::string twoParticleTwoBodyIntsStr = istring + jstring + "ERI_Correlated_Space";
+                    std::shared_ptr<const ExcitationList> jexList_a = std::dynamic_pointer_cast<CASStringManager>(jsubwfn->detStr)->excitationList();
+                    if(!jexList_a) CErr("Error in grabbing Excitation List!");
+
+                    std::string jstringB;
+                    std::shared_ptr<const ExcitationList> jexList_b;
+                    size_t jNDetB;
+
+                    bool jhasBeta = jsubwfn->detStrBeta ? true : false;
+
+                    size_t jNDetA = jexList_a->nString();
+                    TwoParticleCIBuilderHelper ijaatwoparticlehelper(iNDetA,jNDetA,inCorrA,jnCorrA,istringA,jstringA,twoParticleTwoBodyIntsStr,iexList_a,jexList_a,isubwfn,jsubwfn);
+                    twoparticlebuilders.at(istringA).push_back(ijaatwoparticlehelper);
+
                     if(jhasBeta)
                     {
-                        TwoParticleCIBuilderHelper ijbbtwoparticlehelper(iNDetB,jNDetB,inCorrB,jnCorrB,istringB,jstringB,twoParticleTwoBodyIntsStr,iexList_b,jexList_b,isubwfn,jsubwfn);
-                        twoparticlebuilders.at(istringB).push_back(ijbbtwoparticlehelper);
+                        jstringB = jstring + "B";
+                        jexList_b = std::dynamic_pointer_cast<CASStringManager>(jsubwfn->detStrBeta)->excitationList();
+                        jNDetB = jexList_b->nString();
+                        TwoParticleCIBuilderHelper ijabtwoparticlehelper(iNDetA,jNDetB,inCorrA,jnCorrB,istringA,jstringB,twoParticleTwoBodyIntsStr,iexList_a,jexList_b,isubwfn,jsubwfn);
+                        twoparticlebuilders.at(istringA).push_back(ijabtwoparticlehelper);
+                    }
+                    if(ihasBeta)
+                    {
+                        TwoParticleCIBuilderHelper ijbatwoparticlehelper(iNDetB,jNDetA,inCorrB,jnCorrA,istringB,jstringA,twoParticleTwoBodyIntsStr,iexList_b,jexList_a,isubwfn,jsubwfn);
+                        twoparticlebuilders.at(istringB).push_back(ijbatwoparticlehelper);
+                        if(jhasBeta)
+                        {
+                            TwoParticleCIBuilderHelper ijbbtwoparticlehelper(iNDetB,jNDetB,inCorrB,jnCorrB,istringB,jstringB,twoParticleTwoBodyIntsStr,iexList_b,jexList_b,isubwfn,jsubwfn);
+                            twoparticlebuilders.at(istringB).push_back(ijbbtwoparticlehelper);
+                        }
                     }
                 }
+            }
+        } else {
+            // Unified subsystem-level CI plan for GAS / mixed-scheme NEO
+            for(size_t i = 0; i < order_.size(); i++) {
+                std::string label = order_[i];
+                rdmorder_.insert({label, i});
+                ciBuilderorder_.push_back(label);
             }
         }
         std::cout << BannerTop << std::endl;
         std::cout << "MultiComponent CI Builder Plan: " << std::endl;
-        for(const auto & label : ciBuilderorder_)
-        {
-            oneparticlebuilders.at(label).print(std::cout);
-            for(const auto & twobody : twoparticlebuilders.at(label))
+        if (!usesGAS_) {
+            for(const auto & label : ciBuilderorder_)
             {
-                twobody.print(std::cout);
+                oneparticlebuilders.at(label).print(std::cout);
+                for(const auto & twobody : twoparticlebuilders.at(label))
+                {
+                    twobody.print(std::cout);
+                }
+            }
+        } else {
+            for(const auto & label : order_) {
+                auto sub = subsystems.at(label);
+                std::cout << "  Subsystem " << label << ": NDet=" << sub->NDet
+                          << " nCorrO=" << sub->MOPartition.nCorrO
+                          << " nCorrE=" << sub->MOPartition.nCorrE
+                          << " scheme=" << (sub->MOPartition.scheme == GAS ? "GAS" : "CAS")
+                          << std::endl;
             }
         }
         std::cout << std::endl;
@@ -225,6 +245,20 @@ namespace ChronusQ {
         }
         std::cout << std::endl;
         std::cout << BannerEnd << std::endl;
+    }
+
+    template <typename MatsT, typename IntsT>
+    void MultiParticleMCWaveFunction<MatsT,IntsT>::clearIntegralCaches()
+    {
+        if (this->moints) this->moints->clear();
+        ApplyToEach([](SubMCWfnPtr & mcwfn){
+            if (mcwfn->mointsTF) mcwfn->mointsTF->clearAllCache();
+        });
+        for (auto & kv1 : interparticleMOTransformers) {
+            for (auto & kv2 : kv1.second) {
+                if (kv2.second) kv2.second->clearAllCache();
+            }
+        }
     }
 
     void OneParticleCIBuilderHelper::print(std::ostream & out) const
@@ -333,6 +367,91 @@ namespace ChronusQ {
           }
         }
 
+    }
+
+    template <typename MatsT, typename IntsT>
+    void MultiParticleMCWaveFunction<MatsT,IntsT>::saveCurrentStates(bool)
+    {
+      ROOT_ONLY(this->comm);
+      if (!this->savFile.exists()) return;
+
+      std::string prefix = "MCWFN/";
+      size_t t_hash = std::is_same<MatsT, double>::value ? 1 : 2;
+      size_t NS = this->NStates;
+      this->savFile.safeWriteData(prefix + "FIELD_TYPE", &t_hash, {1});
+      this->savFile.safeWriteData(prefix + "NSTATES", &NS, {1});
+      this->savFile.safeWriteData(prefix + "INACT_ENERGY", &(this->InactEnergy), {1});
+      this->savFile.safeWriteData(prefix + "STATE_ENERGY", this->StateEnergy->data(), {NS});
+
+      for (size_t i = 0; i < NS; i++)
+        this->savFile.safeWriteData(prefix + "CIVec_" + std::to_string(i + 1), this->CIVecs[i], {this->NDet});
+
+      for (const auto &label : order_) {
+        auto sub = subsystems.at(label);
+        std::string spPrefix = prefix + label + "/";
+        const auto &mopart = sub->MOPartition;
+        size_t nCorrO = mopart.nCorrO;
+        size_t nCorrE = mopart.nCorrE;
+        size_t nInact = mopart.nInact;
+        this->savFile.safeWriteData(spPrefix + "N_CORR_O", &nCorrO, {1});
+        this->savFile.safeWriteData(spPrefix + "N_CORR_E", &nCorrE, {1});
+        this->savFile.safeWriteData(spPrefix + "N_INACT", &nInact, {1});
+        if (mopart.scheme == GAS && !mopart.gasSpaces.empty()) {
+          size_t nG = mopart.gasSpaces.size();
+          std::vector<size_t> gOrb(nG), gMin(nG), gMax(nG);
+          for (size_t g = 0; g < nG; ++g) {
+            gOrb[g] = mopart.gasSpaces[g].nOrbitals;
+            gMin[g] = mopart.gasSpaces[g].minElec;
+            gMax[g] = mopart.gasSpaces[g].maxElec;
+          }
+          this->savFile.safeWriteData(spPrefix + "GAS_NSPACES", &nG, {1});
+          this->savFile.safeWriteData(spPrefix + "GAS_ORBITALS", gOrb.data(), {nG});
+          this->savFile.safeWriteData(spPrefix + "GAS_MIN_OCC", gMin.data(), {nG});
+          this->savFile.safeWriteData(spPrefix + "GAS_MAX_OCC", gMax.data(), {nG});
+        }
+        for (size_t i = 0; i < NS; i++) {
+          if (i < sub->oneRDM.size() && nCorrO > 0)
+            this->savFile.safeWriteData(spPrefix + "ONERDM_" + std::to_string(i + 1),
+                                        sub->oneRDM[i].pointer(), {nCorrO, nCorrO});
+          if (i < sub->twoRDMs.size() && sub->twoRDMs[i] && nCorrO > 0)
+            this->savFile.safeWriteData(spPrefix + "TWORDM_" + std::to_string(i + 1),
+                                        sub->twoRDMs[i]->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+        }
+        if (this->StateAverage && nCorrO > 0) {
+          if (sub->oneRDMSOI)
+            this->savFile.safeWriteData(spPrefix + "ONERDM_SA", sub->oneRDMSOI->pointer(), {nCorrO, nCorrO});
+          if (sub->twoRDMSOI)
+            this->savFile.safeWriteData(spPrefix + "TWORDM_SA", sub->twoRDMSOI->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+        }
+      }
+
+      if (this->StateAverage && this->SAWeight.size() == NS)
+        this->savFile.safeWriteData(prefix + "SA_WEIGHTS", this->SAWeight.data(), {NS});
+
+      for (size_t i = 0; i < order_.size(); ++i) {
+        for (size_t j = i + 1; j < order_.size(); ++j) {
+          const auto &l1 = order_[i];
+          const auto &l2 = order_[j];
+          const size_t n1 = subsystems.at(l1)->MOPartition.nCorrO;
+          const size_t n2 = subsystems.at(l2)->MOPartition.nCorrO;
+          for (size_t st = 0; st < NS; ++st) {
+            auto cr = getCrossTwoRDM(st, l1, l2);
+            if (cr && n1 > 0 && n2 > 0) {
+              this->savFile.safeWriteData(
+                  prefix + "EA_TWORDM_" + l1 + "_" + l2 + "_" + std::to_string(st + 1),
+                  cr->pointer(), {n1, n1, n2, n2});
+            }
+          }
+          if (this->StateAverage) {
+            auto crSA = getCrossTwoRDMSOI(l1, l2);
+            if (crSA && n1 > 0 && n2 > 0) {
+              this->savFile.safeWriteData(
+                  prefix + "EA_TWORDM_" + l1 + "_" + l2 + "_SA",
+                  crSA->pointer(), {n1, n1, n2, n2});
+            }
+          }
+        }
+      }
     }
 
 }; // namespace ChronusQ

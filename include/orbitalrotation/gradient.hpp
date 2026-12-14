@@ -70,6 +70,13 @@ namespace ChronusQ {
     // CO-CO block
     if (settings.rotate_within_correlated) {
       CErr("rotate MOs within correlated orbitals not implemented");
+    }
+    if (settings.rotate_inter_gas && mopart.scheme == GAS && mopart.gasSpaces.size() >= 2) {
+      this->formGeneralizedFock2(pert, oneRDM, twoRDM, SCR, "t");
+      std::vector<size_t> subOrbs;
+      subOrbs.reserve(mopart.gasSpaces.size());
+      for (const auto &sp : mopart.gasSpaces) subOrbs.push_back(sp.nOrbitals);
+      fillInterGASGradientBlocks(G, nTOrb, nInact, nCorrO, subOrbs, SCR);
     } 
     
     // IN-CO block

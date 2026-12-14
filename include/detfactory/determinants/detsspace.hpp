@@ -193,6 +193,33 @@ public:
     nDeterminants_ = NDeterminants;
 
   }
+
+  // Enumerate all GAS occupation tuples (n_1..n_{N_GAS}) for N_GAS = 1..8
+  // satisfying ActiveSpaceParameters::minOcc..maxOcc and sum == nTotalCorrE.
+  void addGASCategories(size_t nTotalCorrE) {
+    const size_t nG = activeSpaces_.size();
+    if (nG == 0 || nG > 8)
+      CErr("CategoricalSpace::addGASCategories requires 1 <= N_GAS <= 8");
+
+    std::vector<size_t> spaceOcc(nG, 0);
+    std::function<void(size_t, size_t)> enumerate = [&](size_t g, size_t remE) {
+      size_t lo = activeSpaces_[g].minOcc;
+      size_t hi = std::min(activeSpaces_[g].maxOcc, activeSpaces_[g].nOrbitals);
+      if (g + 1 == nG) {
+        if (remE >= lo && remE <= hi) {
+          spaceOcc[g] = remE;
+          addReferenceCategory(spaceOcc);
+        }
+        return;
+      }
+      size_t upper = std::min(hi, remE);
+      for (size_t occ = lo; occ <= upper; ++occ) {
+        spaceOcc[g] = occ;
+        enumerate(g + 1, remE - occ);
+      }
+    };
+    enumerate(0, nTotalCorrE);
+  }
   
 
   // Build and add user-defined reference categories.

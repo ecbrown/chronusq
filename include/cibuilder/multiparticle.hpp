@@ -63,13 +63,15 @@ namespace ChronusQ {
         void shiftSecondIndexFullH(size_t,size_t,size_t,size_t,MatsT*);
         void shiftSecondIndex(size_t,size_t,size_t,size_t,MatsT*);
         //void shiftFrontLRIndicesToBack(size_t, size_t, MatsT *);
-        void computeOneRDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, cqmatrix::Matrix<MatsT> &){CErr("Wrong OneRDM Called for MultiParticleCASCI!");};
-        void computeTwoRDM(MCWaveFunction<MatsT,IntsT>&, MatsT*, InCore4indexTPI<MatsT>){CErr("Wrong TwoRDM Called in MultiParticleCASCI!");};
-        void computeTDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, MatsT *, cqmatrix::Matrix<MatsT> &){CErr("Wrong TDM Called in MultiParticleCASCI!");};
+        void computeOneRDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, cqmatrix::Matrix<MatsT> &) override {CErr("Wrong OneRDM Called for MultiParticleCASCI!");};
+        void computeTwoRDM(MCWaveFunction<MatsT,IntsT>&, MatsT*, InCore4indexTPI<MatsT> &) override {CErr("Wrong TwoRDM Called in MultiParticleCASCI!");};
+        void computeTDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, MatsT *, cqmatrix::Matrix<MatsT> &) override {CErr("Wrong TDM Called in MultiParticleCASCI!");};
 
         void computeOneRDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, std::vector<std::reference_wrapper<cqmatrix::Matrix<MatsT>>>);
         void computeTDM(MCWaveFunction<MatsT, IntsT> &, MatsT *, MatsT *, std::vector<std::reference_wrapper<cqmatrix::Matrix<MatsT>>>);
-        void computeTwoRDM(MCWaveFunction<MatsT,IntsT>&, MatsT*,std::unordered_map<std::string,std::unordered_map<std::string,InCore4indexTPI<MatsT>>>);
+        void computeTwoRDM(MCWaveFunction<MatsT,IntsT>&, MatsT*,
+                           std::vector<std::shared_ptr<InCore4indexTPI<MatsT>>> &,
+                           std::unordered_map<std::string,std::unordered_map<std::string,std::shared_ptr<InCore4indexTPI<MatsT>>>> &);
 
 
     }; // MultiParticleCASCI

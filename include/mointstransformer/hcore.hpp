@@ -262,56 +262,67 @@ namespace ChronusQ {
     auto getnCorrO = [&](std::shared_ptr<MOIntsTransformer<MatsT,IntsT>> tf)
     {
       std::vector<std::pair<size_t,size_t>> off_sizes = tf->parseMOType("t");
-      return off_sizes[0].second - off_sizes[0].first;
+      return off_sizes[0].second;
     };
 
-    // All field perturbations are taken care of by the substituent transformers, 
-    // so just need a dummy perturbation here
     EMPerturbation pert;
+    const double factor = p1_->particle.charge * p2_->particle.charge;
 
-    // At this point we assume that all SingleSlater objects have appropriately had their
-    // internal densities overwritten to contain the core densities
-    if(label1_hasCore)
-    {
-      // Build the J matrix using the core density from particle 2
-      interfockp2p1->formInterParticleCoulomb(*p2_,false);
-      // The outmat is the raw P_i,j (i,j|K,L) -> J_K,L contraction with no additional factors of charge
-      auto mat = interfockp2p1->getOutMat();
+    auto applyCrossCore = [&](
+        SingleSlater<MatsT,IntsT> &coreSS,
+        std::shared_ptr<MOIntsTransformer<MatsT,IntsT>> coreTF,
+        SingleSlater<MatsT,IntsT> &actSS,
+        std::shared_ptr<MOIntsTransformer<MatsT,IntsT>> actTF,
+        const std::string &actLabel,
+        std::shared_ptr<InterParticleFockBuilder<MatsT,IntsT>> interFock) {
+      const double fcCore = (coreSS.nC == 1) ? 2.0 : 1.0;
+      auto coreDen = coreTF->formInactDen('i');
+      cqmatrix::Matrix<MatsT> savedDen(coreSS.onePDM->S());
+      coreSS.onePDM->S() = MatsT(fcCore) * (*coreDen);
+
+      interFock->formInterParticleCoulomb(actSS, false);
+      coreSS.onePDM->S() = savedDen;
+
+      auto mat = interFock->getOutMat();
       OnePInts<MatsT> AOCrossCore(mat->nRows());
       AOCrossCore.matrix() = *mat;
-      
-      // Preparing to transform J_K,L into the MO basis
-      size_t p2nCorrO = getnCorrO(p2tf);
-      OnePInts<MatsT> CrossCoreInts(p2nCorrO);
-      // Do the transformation
-      p2tf->subsetTransformOPI(p2tf->parseMOType("tu"),AOCrossCore,CrossCoreInts.pointer(),false);
 
-      // CrossCoreInts now contains the appropriately sized matrix in the MO basis
-      // Grab the respective MOInts from the moints cache
-      std::string existingMOIntsString = label2 + "hCoreP_Correlated_Space";
-      std::shared_ptr<OnePInts<MatsT>> existingMOInts = intscache->template getIntegral<OnePInts, MatsT>(existingMOIntsString);
-      if(!existingMOInts) CErr("Error in grabbing the proper integrals for handling cross core particles!");
+      size_t actNCorrO = getnCorrO(actTF);
+      OnePInts<MatsT> CrossCoreInts(actNCorrO);
+      actTF->subsetTransformOPI(actTF->parseMOType("tu"), AOCrossCore, CrossCoreInts.pointer(), false);
 
-      double factor = p1_->particle.charge * p2_->particle.charge;
-      existingMOInts->matrix() += factor * CrossCoreInts.matrix();
-      intscache->addIntegral(existingMOIntsString,existingMOInts);
+      for (const std::string &suffix : {"hCoreP_Correlated_Space", "hCore_Correlated_Space"}) {
+        std::string key = actLabel + suffix;
+        auto existing = intscache->template getIntegral<OnePInts, MatsT>(key);
+        if (existing) {
+          existing->matrix() += factor * CrossCoreInts.matrix();
+          intscache->addIntegral(key, existing);
+        }
+      }
+    };
 
-    }
-
-    if(label2_hasCore)
-    {
-      CErr("Currently we assume only core electrons, which will always be label1!");
-      // SMG 08/17/26
-      // This logic can directly follow the above logic, in fact it probably should
-      // be extracted to a lambda or something of the sort to handle both cases
-    }
+    if (label1_hasCore)
+      applyCrossCore(*p1_, p1tf, *p2_, p2tf, label2, interfockp2p1);
+    if (label2_hasCore)
+      applyCrossCore(*p2_, p2tf, *p1_, p1tf, label1, interfockp1p2);
 
     double coreEnergy = 0.0;
-    // If they both have core integrals, we need to add that energy to the inactive
-    // energy total (which is what this function ultimately returns)
-    if(label1_hasCore && label2_hasCore)
-    {
-      CErr("Currently multiple core particles not supported!");      
+    if (label1_hasCore && label2_hasCore) {
+      const double fc1 = (p1_->nC == 1) ? 2.0 : 1.0;
+      const double fc2 = (p2_->nC == 1) ? 2.0 : 1.0;
+      auto coreDen1 = p1tf->formInactDen('i');
+      auto coreDen2 = p2tf->formInactDen('i');
+      cqmatrix::Matrix<MatsT> savedDen1(p1_->onePDM->S());
+      p1_->onePDM->S() = MatsT(fc1) * (*coreDen1);
+      interfockp2p1->formInterParticleCoulomb(*p2_, false);
+      p1_->onePDM->S() = savedDen1;
+      auto j2 = interfockp2p1->getOutMat();
+      size_t nAO2 = coreDen2->nRows();
+      MatsT eCross(0.);
+      for (size_t q = 0; q < nAO2; ++q)
+        for (size_t p = 0; p < nAO2; ++p)
+          eCross += MatsT(fc2) * (*coreDen2)(p, q) * (*j2)(p, q);
+      coreEnergy = std::real(factor * eCross);
     }
     return coreEnergy;
 

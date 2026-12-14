@@ -48,16 +48,21 @@ namespace ChronusQ {
  *
  */
 template <typename MatsT, typename IntsT>
+class MultiParticleMCWaveFunction;
+
+template <typename MatsT, typename IntsT>
 class OrbitalRotation { 
   
 protected:
   
   MCWaveFunction<MatsT,IntsT> & mcwfn_;
   std::shared_ptr<cqmatrix::Matrix<MatsT>> orbitalGradient_ = nullptr;
+  MultiParticleMCWaveFunction<MatsT,IntsT> *parentMP_ = nullptr;
+  std::string subLabel_;
 
 public:
   
-  OrbitalRotationSettings & settings;
+  OrbitalRotationSettings settings;
 
   // delete default Constructor
   OrbitalRotation() = delete;
@@ -85,6 +90,12 @@ public:
 
   
   }; // constructor
+
+  void setMultiParticleContext(
+      MultiParticleMCWaveFunction<MatsT,IntsT> *mp, std::string label) {
+    parentMP_ = mp;
+    subLabel_ = std::move(label);
+  }
   
   // use default copy and move constructor
   OrbitalRotation(const OrbitalRotation<MatsT,IntsT> &) = default;

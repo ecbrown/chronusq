@@ -59,6 +59,9 @@ public:
   
   // Reduced density Matrices (RDMs) only span over correlated space
   std::vector<std::shared_ptr<cqmatrix::Matrix<MatsT>>> oneRDM;
+  std::vector<std::shared_ptr<InCore4indexTPI<MatsT>>> twoRDMs;
+  std::shared_ptr<cqmatrix::Matrix<MatsT>> saOneRDM = nullptr;
+  std::shared_ptr<InCore4indexTPI<MatsT>> saTwoRDM = nullptr;
   // TODO: Save vectors 
   //oper_t_coll DOSav;
   //oper_t_coll UH;

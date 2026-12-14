@@ -66,6 +66,19 @@ namespace ChronusQ {
       "RAS1ORBITAL",
       "RAS2ORBITAL",
       "RAS3ORBITAL",
+      "NGAS",
+      "GASMIN",
+      "GASMAX",
+      "ROTATEINTERGAS",
+      "GASORBITAL",
+      "GAS1ORBITAL",
+      "GAS2ORBITAL",
+      "GAS3ORBITAL",
+      "GAS4ORBITAL",
+      "GAS5ORBITAL",
+      "GAS6ORBITAL",
+      "GAS7ORBITAL",
+      "GAS8ORBITAL",
       "SWAPMO",
       "INORBITAL",
       "FVORBITAL",
@@ -525,6 +538,7 @@ namespace ChronusQ {
     std::string jobType;
     bool isCASJob;
     bool isRASJob;
+    bool isGASJob;
     bool isDMRGJob;
 
     bool isCI;
@@ -552,19 +566,21 @@ namespace ChronusQ {
       trim(jobType);
 
       // Construct valid job types 
-      std::vector<std::string> CASJobs, RASJobs, DMRGJobs;
+      std::vector<std::string> CASJobs, RASJobs, GASJobs, DMRGJobs;
       for (auto &m: MCMethods) {
         CASJobs.emplace_back("CAS" + m);
         RASJobs.emplace_back("RAS" + m);
+        GASJobs.emplace_back("GAS" + m);
         DMRGJobs.emplace_back("DMRG" + m);
       }
 
       // Determine Scheme    
-      isCASJob = std::find(CASJobs.begin(),CASJobs.end(),jobType) != CASJobs.end();
-      isRASJob = std::find(RASJobs.begin(),RASJobs.end(),jobType) != RASJobs.end();
+      isCASJob  = std::find(CASJobs.begin(),CASJobs.end(),jobType) != CASJobs.end();
+      isRASJob  = std::find(RASJobs.begin(),RASJobs.end(),jobType) != RASJobs.end();
+      isGASJob  = std::find(GASJobs.begin(),GASJobs.end(),jobType) != GASJobs.end();
       isDMRGJob = std::find(DMRGJobs.begin(),DMRGJobs.end(),jobType) != DMRGJobs.end();
 
-      if(!isCASJob and !isRASJob and !isDMRGJob) 
+      if(!isCASJob and !isRASJob and !isGASJob and !isDMRGJob) 
         CErr(jobType + " is not a valid MCSCF/JOBTYPE",out);
       
         // erase scheme and get methods
@@ -750,17 +766,38 @@ namespace ChronusQ {
      
     } // CI Options
     
-    // Parse Orbital Rotation Options
-    if (mcscfjob->isSCF) {
-
+    // Parse Orbital Rotation & StateAverage Options
+    if (mcscfjob->isCI or mcscfjob->isSCF) {
       bool StateAverage = (mcscfSettings->NStates > 1);
-      OPTOPT( StateAverage = input.getData<bool>("MCSCF/STATEAVERAGE");)
+      OPTOPT( StateAverage = input.getData<bool>(prefix+"MCSCF/STATEAVERAGE");)
       if(StateAverage) {
         std::vector<double> SAWeights = HandleSAWeightsInput(input, mcscfSettings->NStates);
         mcscf->turnOnStateAverage(SAWeights);
       }
+    }
 
-      if (mcwfn->getnC() == 4) {
+    if (mcscfjob->isSCF) {
+      auto mpBase = std::dynamic_pointer_cast<MultiParticleMCWaveFunctionBase>(mcwfn);
+      bool anyMultiGAS = false;
+      size_t elecNC = mcwfn->getnC();
+      if (mpBase) {
+        for (const auto &lbl : mpBase->getLabels()) {
+          auto sub = mpBase->getSubMCWaveFunctionBase(lbl);
+          if (sub && sub->MOPartition.scheme == GAS && sub->MOPartition.nGAS >= 2)
+            anyMultiGAS = true;
+          if (lbl == "E" && sub) elecNC = sub->getnC();
+        }
+      } else {
+        anyMultiGAS = (mcscfjob->isGASJob and mcwfn->MOPartition.nGAS >= 2);
+      }
+
+      if (anyMultiGAS) {
+        mcscfSettings->ORSettings.rotate_inter_gas = true;
+      }
+      OPTOPT(mcscfSettings->ORSettings.rotate_inter_gas
+        = input.getData<bool>(prefix+"MCSCF/ROTATEINTERGAS"); )
+
+      if (elecNC == 4) {
         // default as true
         mcscfSettings->ORSettings.rotate_negative_positive = true;
         OPTOPT(mcscfSettings->ORSettings.rotate_negative_positive
@@ -775,10 +812,18 @@ namespace ChronusQ {
    handleField(fieldStr, parsedField, scfPert);
    mcscf->mcscfPert.addField(parsedField);
 
+   size_t chkNC = mcwfn->getnC();
+   auto chkBasisType = mcwfn->getBasisType();
+   if (auto mpBase = std::dynamic_pointer_cast<MultiParticleMCWaveFunctionBase>(mcwfn)) {
+     if (auto subE = mpBase->getSubMCWaveFunctionBase("E")) {
+       chkNC = subE->getnC();
+       chkBasisType = subE->getBasisType();
+     }
+   }
    if( pert_has_type(mcscf->mcscfPert,Magnetic) ) {
-      if (mcwfn->getBasisType() != COMPLEX_GIAO) 
+      if (chkBasisType != COMPLEX_GIAO) 
         CErr("NYI - MCSCF with magnetic field only works with GIAO!");
-   } else if (pert_has_type(mcscf->mcscfPert, Electric) && mcwfn->getnC() == 4) {
+   } else if (pert_has_type(mcscf->mcscfPert, Electric) && chkNC == 4) {
        CErr("NYI - 4C MCSCF with electric field might work, but unverified.");
    }
 
@@ -852,6 +897,7 @@ namespace ChronusQ {
     // set up scheme
     if      (mcscfjob->isCASJob) mcwfn->MOPartition.scheme = CAS;
     else if (mcscfjob->isRASJob) mcwfn->MOPartition.scheme = RAS;
+    else if (mcscfjob->isGASJob) mcwfn->MOPartition.scheme = GAS;
 
     // Parse space partition
     std::string sActO;
@@ -874,7 +920,38 @@ namespace ChronusQ {
     for (auto & nacto_i: nactoTokens)
       nActO.push_back(std::stoul(nacto_i));
 
-    if(not mcscfjob->isRASJob) {
+    if (mcscfjob->isGASJob) {
+      size_t nGAS = nActO.size();
+      OPTOPT( nGAS = input.getData<size_t>(prefix+"MCSCF/NGAS"); )
+      if (nGAS < 1 || nGAS > 8)
+        CErr("MCSCF/NGAS must be in 1..8", out);
+      if (nActO.size() != nGAS)
+        CErr("Size of MCSCF/NACTO must match MCSCF/NGAS", out);
+
+      std::vector<size_t> gasMin(nGAS, 0), gasMax(nGAS, 0);
+      const bool highSpinSub = (ss->particle.charge > 0);
+      for (size_t g = 0; g < nGAS; ++g)
+        gasMax[g] = (ss->nC == 1 && !highSpinSub) ? 2 * nActO[g] : nActO[g];
+
+      std::string sGasMin, sGasMax;
+      OPTOPT( sGasMin = input.getData<std::string>(prefix+"MCSCF/GASMIN"); )
+      OPTOPT( sGasMax = input.getData<std::string>(prefix+"MCSCF/GASMAX"); )
+      if (!sGasMin.empty()) {
+        std::vector<std::string> toks;
+        split(toks, sGasMin, " ,;");
+        if (toks.size() != nGAS) CErr("MCSCF/GASMIN length must match NGAS", out);
+        for (size_t g = 0; g < nGAS; ++g) gasMin[g] = std::stoul(toks[g]);
+      }
+      if (!sGasMax.empty()) {
+        std::vector<std::string> toks;
+        split(toks, sGasMax, " ,;");
+        if (toks.size() != nGAS) CErr("MCSCF/GASMAX length must match NGAS", out);
+        for (size_t g = 0; g < nGAS; ++g) gasMax[g] = std::stoul(toks[g]);
+      }
+      mcwfn->MOPartition.nGAS = nGAS;
+      mcwfn->MOPartition.gasMinOcc = gasMin;
+      mcwfn->MOPartition.gasMaxOcc = gasMax;
+    } else if (not mcscfjob->isRASJob) {
       if (nActO.size() != 1) CErr("Wrong input of MCSCF/NACTO for" + mcscfjob->jobType);
     } else if (mcscfjob->isRASJob) {
       if (nActO.size() != 3) CErr("Wrong input of MCSCF/NACTO for" + mcscfjob->jobType);
@@ -894,10 +971,26 @@ namespace ChronusQ {
     // MO Selections or Swaps
     std::string casMOStrings, fcMOStrings, fvMOStrings;
     std::vector<std::string> rasMOStrings(3);
+    std::vector<std::string> gasMOStrings(mcscfjob->isGASJob ? std::max<size_t>(mcwfn->MOPartition.nGAS, 1) : 0);
     OPTOPT( casMOStrings    = input.getData<std::string>(prefix+"MCSCF/CASORBITAL"));
     OPTOPT( rasMOStrings[0] = input.getData<std::string>(prefix+"MCSCF/RAS1ORBITAL"));
     OPTOPT( rasMOStrings[1] = input.getData<std::string>(prefix+"MCSCF/RAS2ORBITAL"));
     OPTOPT( rasMOStrings[2] = input.getData<std::string>(prefix+"MCSCF/RAS3ORBITAL"));
+    if (mcscfjob->isGASJob) {
+      std::string allGasOrbs;
+      OPTOPT( allGasOrbs = input.getData<std::string>(prefix+"MCSCF/GASORBITAL"); )
+      if (!allGasOrbs.empty()) {
+        std::vector<std::string> gLines;
+        split(gLines, allGasOrbs, ";\n");
+        for (size_t g = 0; g < std::min(gLines.size(), gasMOStrings.size()); ++g) {
+          trim(gLines[g]);
+          gasMOStrings[g] = gLines[g];
+        }
+      }
+      for (size_t g = 0; g < gasMOStrings.size(); ++g) {
+        OPTOPT( gasMOStrings[g] = input.getData<std::string>(prefix+"MCSCF/GAS" + std::to_string(g + 1) + "ORBITAL"); )
+      }
+    }
     OPTOPT( fcMOStrings     = input.getData<std::string>(prefix+"MCSCF/INORBITAL"));
     OPTOPT( fvMOStrings     = input.getData<std::string>(prefix+"MCSCF/FVORBITAL"));
 
@@ -908,6 +1001,8 @@ namespace ChronusQ {
     else if (mcscfjob->isRASJob)
       selectMO = selectMO or not rasMOStrings[0].empty() or 
                  not rasMOStrings[1].empty() or not rasMOStrings[2].empty();
+    else if (mcscfjob->isGASJob)
+      for (const auto &s : gasMOStrings) selectMO = selectMO or not s.empty();
 
     if (selectMO) {
 
@@ -927,6 +1022,11 @@ namespace ChronusQ {
         for (auto i = 0; i < 3; i++) {
           char i_char = '1' + i;
           set_orbital_index(inputOrbIndices, rasMOStrings[i], i_char);
+        }
+      } else if (mcscfjob->isGASJob) {
+        for (size_t g = 0; g < mcwfn->MOPartition.nGAS; ++g) {
+          char g_char = static_cast<char>('1' + g);
+          set_orbital_index(inputOrbIndices, gasMOStrings[g], g_char);
         }
       }
       
@@ -948,6 +1048,13 @@ namespace ChronusQ {
           size_t n_char = mcwfn->MOPartition.nActOs[i];
           if (rasMOStrings[i].empty())
             fill_default_index(inputOrbIndices, mo_iter, i_char, n_char);
+        }
+      } else if (mcscfjob->isGASJob) {
+        for (size_t g = 0; g < mcwfn->MOPartition.nGAS; ++g) {
+          char g_char = static_cast<char>('1' + g);
+          size_t n_char = mcwfn->MOPartition.nActOs[g];
+          if (gasMOStrings[g].empty())
+            fill_default_index(inputOrbIndices, mo_iter, g_char, n_char);
         }
       }
       if (fvMOStrings.empty()) 

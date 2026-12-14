@@ -77,6 +77,7 @@ namespace ChronusQ {
 // Include declaration for specialization of CIBuilder
 #include <cibuilder/casci.hpp>
 #include <cibuilder/rasci.hpp>
+#include <cibuilder/gasci.hpp>
 #include <cibuilder/multiparticle.hpp>
 
 

@@ -30,7 +30,15 @@ namespace ChronusQ {
   template <typename MatsT, typename IntsT>
   void MCSCF<MatsT, IntsT>::computeOneRDM(size_t i) {
     mcwfn_->computeOneRDM(i);
-    if (this->settings->doSCF) *oneRDMSOI = mcwfn_->oneRDM[i];
+    if (isMultiParticle_) {
+      auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+      for (const auto &label : mpwfn->getOrder()) {
+        auto sub = mpwfn->getSubMCWaveFunction(label);
+        if (sub->oneRDMSOI && i < sub->oneRDM.size()) *sub->oneRDMSOI = sub->oneRDM[i];
+      }
+    } else if (this->settings->doSCF && oneRDMSOI) {
+      *oneRDMSOI = mcwfn_->oneRDM[i];
+    }
   }; // MCSCF::computeOneRDM(i)
   
   template <typename MatsT, typename IntsT>
@@ -38,7 +46,7 @@ namespace ChronusQ {
 
     mcwfn_->computeOneRDM();
     
-    if (this->StateAverage) {
+    if (this->StateAverage && !isMultiParticle_) {
       
       size_t nCorrO  = mcwfn_->MOPartition.nCorrO;
       auto & weights = this->SAWeight;
@@ -53,6 +61,24 @@ namespace ChronusQ {
 
   template <typename MatsT, typename IntsT>
   void MCSCF<MatsT, IntsT>::computeTwoRDM(size_t i) {
+    if (isMultiParticle_) {
+      auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+      mpwfn->computeCrossTwoRDM(i);
+      for (const auto &label : mpwfn->getOrder()) {
+        auto sub = mpwfn->getSubMCWaveFunction(label);
+        if (sub->twoRDMSOI && i < sub->twoRDMs.size() && sub->twoRDMs[i])
+          *sub->twoRDMSOI = *sub->twoRDMs[i];
+      }
+      auto &crSA = mpwfn->getCrossTwoRDMSOIStorage();
+      crSA.clear();
+      for (const auto &l1 : mpwfn->getOrder()) {
+        for (const auto &l2 : mpwfn->getOrder()) {
+          if (auto cr = mpwfn->getCrossTwoRDM(i, l1, l2))
+            crSA[l1][l2] = cr;
+        }
+      }
+      return;
+    }
     mcwfn_->ciBuilder->computeTwoRDM(*mcwfn_, mcwfn_->CIVecs[i], *twoRDMSOI);
     
     size_t nCorrO  = mcwfn_->MOPartition.nCorrO;
@@ -65,11 +91,18 @@ namespace ChronusQ {
       for (auto t = 0ul; t < nCorrO; t++)
         RDM2(t, u, u, w) -= RDM1(t, w);
     }
+    if (mcwfn_->twoRDMs.size() != this->NStates) mcwfn_->twoRDMs.resize(this->NStates, nullptr);
+    if (!mcwfn_->twoRDMs[i]) mcwfn_->twoRDMs[i] = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+    *(mcwfn_->twoRDMs[i]) = *twoRDMSOI;
   }; // MCSCF::computeTwoRDM(i)
   
   // compute state-average two RDM
   template <typename MatsT, typename IntsT>
   void MCSCF<MatsT,IntsT>::computeTwoRDM() {
+    if (isMultiParticle_) {
+      mcwfn_->computeTwoRDM();
+      return;
+    }
     
     size_t nCorrO  = mcwfn_->MOPartition.nCorrO;
     size_t nCorrO2 = nCorrO * nCorrO; 

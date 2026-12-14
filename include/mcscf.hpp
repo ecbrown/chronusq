@@ -113,6 +113,8 @@ namespace ChronusQ {
 
       std::shared_ptr<CISolver<MatsT,IntsT>>        ciSolver  = nullptr;
       std::shared_ptr<OrbitalRotation<MatsT,IntsT>> moRotator = nullptr;  
+      std::unordered_map<std::string, std::shared_ptr<OrbitalRotation<MatsT,IntsT>>> subMoRotators;
+      bool isMultiParticle_ = false;
       std::shared_ptr<cqmatrix::Matrix<MatsT>>    oneRDMSOI = nullptr;
       std::shared_ptr<InCore4indexTPI<MatsT>> twoRDMSOI = nullptr;
 

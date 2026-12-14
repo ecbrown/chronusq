@@ -45,6 +45,7 @@ struct CISettings {
    std::vector<ActiveSpaceParameters> activeSpaces;
    std::vector<std::vector<size_t>> refOcc;
    int maxInterSpaceEx = -1;
+   bool isGAS = false;
 
    // for davidson and gplhr
    size_t maxCIIter        = 128;        

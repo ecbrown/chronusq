@@ -72,6 +72,13 @@ double NewOrbitalRotation<MatsT, IntsT>::computeOrbGradient(EMPerturbation & per
   // CO-CO block
   if (settings.rotate_within_correlated) {
     CErr("rotate MOs within correlated orbitals not implemented");
+  }
+  if (settings.rotate_inter_gas && corrS.gasSpaces.size() >= 2) {
+    this->formGeneralizedFock2(pert, oneRDM, twoRDM, SCR, "t");
+    std::vector<size_t> subOrbs;
+    subOrbs.reserve(corrS.gasSpaces.size());
+    for (const auto &sp : corrS.gasSpaces) subOrbs.push_back(sp.nOrbitals);
+    fillInterGASGradientBlocks(G, nTOrb, nInact, nCorrO, subOrbs, SCR);
   } 
   
   // IN-CO block

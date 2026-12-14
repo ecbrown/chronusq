@@ -145,6 +145,12 @@ public:
     return std::make_shared<CategoricalSpace>(activeSpaces_);
   }
 
+  void buildGASCategories() {
+    if (!ketCategoricalSpace_) ketCategoricalSpace_ = buildEmptyDetsSpace();
+    ketCategoricalSpace_->addGASCategories(nTotalCorrE_);
+    useSameBraDetsAsKetDets();
+  }
+
   // establish connections between bra and ket categories
   // enforce no symmetry for 1e part and permutational symmetry for 2e part
   void generateComputingGraph(bool usingExRI = true);

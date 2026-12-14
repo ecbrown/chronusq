@@ -82,15 +82,30 @@ namespace ChronusQ {
      
     std::cout << std::left << std::setprecision(3) << std::scientific;
     
-    std::string job_title = "* Job:  " + std::to_string(ref.nC) + "C-";
-    
-    if (mopart.scheme == CAS) {
-      job_title += "CAS(" + std::to_string(mopart.nCorrE) + "," + std::to_string(mopart.nCorrO)
-                  +")-";
-    } else if (mopart.scheme == RAS) {
-      job_title += "RAS(" + std::to_string(mopart.nCorrE) + "," + std::to_string(mopart.nCorrO)+")-";
+    std::string job_title = "* Job:  ";
+    if (isMultiParticle_) {
+      auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+      auto eSub = mpwfn ? mpwfn->getSubMCWaveFunction("E") : nullptr;
+      size_t eNC = eSub ? eSub->getnC() : ref.nC;
+      job_title += "NEO-" + std::to_string(eNC) + "C-";
+      if (eSub && eSub->MOPartition.scheme == GAS) {
+        job_title += "GAS(" + std::to_string(eSub->MOPartition.nCorrE) + "," + std::to_string(eSub->MOPartition.nCorrO) + ")-";
+      } else if (eSub && eSub->MOPartition.scheme == CAS) {
+        job_title += "CAS(" + std::to_string(eSub->MOPartition.nCorrE) + "," + std::to_string(eSub->MOPartition.nCorrO) + ")-";
+      } else {
+        job_title += "MC-";
+      }
     } else {
-      CErr("Other than CAS has not been implemented yet "); 
+      job_title += std::to_string(ref.nC) + "C-";
+      if (mopart.scheme == CAS) {
+        job_title += "CAS(" + std::to_string(mopart.nCorrE) + "," + std::to_string(mopart.nCorrO) + ")-";
+      } else if (mopart.scheme == RAS) {
+        job_title += "RAS(" + std::to_string(mopart.nCorrE) + "," + std::to_string(mopart.nCorrO) + ")-";
+      } else if (mopart.scheme == GAS) {
+        job_title += "GAS(" + std::to_string(mopart.nCorrE) + "," + std::to_string(mopart.nCorrO) + ")-";
+      } else {
+        CErr("Unrecognized MCSCF scheme in printMCSCFHeader");
+      }
     }
     if (this->settings->doSCF) {
       job_title += "SCF";
@@ -100,14 +115,19 @@ namespace ChronusQ {
     FormattedLine(std::cout,job_title);
     
     std::cout << std::endl;
-    if (ref.nC == 4)  {
+    size_t printNC = ref.nC;
+    if (isMultiParticle_) {
+      auto mpwfn = std::dynamic_pointer_cast<MultiParticleMCWaveFunction<MatsT,IntsT>>(mcwfn_);
+      if (mpwfn && mpwfn->getSubMCWaveFunction("E")) printNC = mpwfn->getSubMCWaveFunction("E")->getnC();
+    }
+    if (printNC == 4)  {
       FormattedLine(std::cout,"* No-pair Approxmiation:", mcwfn_->FourCompNoPair);
     }
     
     std::cout << std::endl;
     mcwfn_->printMOSpacePartition();
 
-    settings->print(ref.nC == 4, this->NStates);
+    settings->print(printNC == 4, this->NStates);
  
     std::cout << std::endl;
     if(this->settings->doSCF and this->StateAverage) {

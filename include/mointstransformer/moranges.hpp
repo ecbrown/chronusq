@@ -94,14 +94,14 @@ namespace ChronusQ {
       // virtual indices
       addMORanges({'a','b','c','d'}, {corrOffset + nCorrO, nFVirt});
       
-      if (mopart.scheme == DetScheme::RAS) {
-        // '1', '2', '3' for RAS1 RAS2 RAS3 repectively 
-        char nRAS = '1';
-        size_t nRASOff = corrOffset;
+      if (mopart.scheme == DetScheme::RAS || mopart.scheme == DetScheme::GAS) {
+        // '1'..'8' for RAS1..RAS3 or GAS1..GAS8 respectively 
+        char nSub = '1';
+        size_t nSubOff = corrOffset;
         for (const auto &nActO: mopart.nActOs) {
-          addMORanges({nRAS}, {nRASOff, nActO}); 
-          nRAS++;
-          nRASOff += nActO;
+          addMORanges({nSub}, {nSubOff, nActO}); 
+          nSub++;
+          nSubOff += nActO;
         }
       }
 

@@ -93,6 +93,10 @@ namespace ChronusQ {
       "SPARSEDAVIDSON",
       "EPSSPARSE",
       "DAS",
+      "NGAS",
+      "GASMIN",
+      "GASMAX",
+      "ROTATEINTERGAS",
       "SAVEONEPDMS",
       "SAVEMOINTS"
     };
@@ -165,11 +169,12 @@ namespace ChronusQ {
     };
     
     // Construct valid job types 
-    std::vector<std::string> CASJobs, RASJobs, DASJobs, SelectedJobs;
+    std::vector<std::string> CASJobs, RASJobs, DASJobs, GASJobs, SelectedJobs;
     for (auto &m: MCMethods) {
       CASJobs.emplace_back("CAS" + m);
       RASJobs.emplace_back("RAS" + m);
       DASJobs.emplace_back("DAS" + m);
+      GASJobs.emplace_back("GAS" + m);
       SelectedJobs.emplace_back("SELECTED" + m);
     }
      
@@ -180,10 +185,12 @@ namespace ChronusQ {
       std::find(RASJobs.begin(),RASJobs.end(),jobType) != RASJobs.end();
     bool isDASJob =
       std::find(DASJobs.begin(),DASJobs.end(),jobType) != DASJobs.end();
+    bool isGASJob =
+      std::find(GASJobs.begin(),GASJobs.end(),jobType) != GASJobs.end();
     bool isSelectedJob = 
       std::find(SelectedJobs.begin(), SelectedJobs.end(), jobType) != SelectedJobs.end();
     
-    if(not isCASJob and not isRASJob and not isDASJob and not isSelectedJob) 
+    if(not isCASJob and not isRASJob and not isDASJob and not isGASJob and not isSelectedJob) 
       CErr(jobType + " is not a valid CI/JOBTYPE",out);
 
     if(isSelectedJob)
@@ -323,8 +330,47 @@ namespace ChronusQ {
     OPTOPT( ciSettings->maxInterSpaceEx = input.getData<int>("CI/MAXINTERSPACEEX"); )
     OPTOPT( ci->saveMOInts = input.getData<bool>("CI/SAVEMOINTS"); )
     ciSettings->nThreads_ = GetNumThreads();
-    ConstructActiveSpaces(out, input, nActOs, nActE, corrOOffset, ciSettings->maxInterSpaceEx,
-                          ciSettings->activeSpaces, ciSettings->refOcc, "CI");
+    if (isGASJob) {
+      size_t nGAS = nActOs.size();
+      OPTOPT( nGAS = input.getData<size_t>("CI/NGAS"); )
+      if (nGAS < 1 || nGAS > 8 || nGAS != nActOs.size())
+        CErr("CI/NGAS must be 1..8 and match NACTORB count", out);
+      std::vector<size_t> gasMin(nGAS, 0), gasMax(nGAS, 0);
+      for (size_t g = 0; g < nGAS; ++g) gasMax[g] = nActOs[g];
+      std::string sMin, sMax;
+      OPTOPT( sMin = input.getData<std::string>("CI/GASMIN"); )
+      OPTOPT( sMax = input.getData<std::string>("CI/GASMAX"); )
+      if (!sMin.empty()) {
+        std::vector<std::string> toks;
+        split(toks, sMin, " ,;");
+        if (toks.size() != nGAS) CErr("CI/GASMIN length must match NGAS", out);
+        for (size_t g = 0; g < nGAS; ++g) gasMin[g] = std::stoul(toks[g]);
+      }
+      if (!sMax.empty()) {
+        std::vector<std::string> toks;
+        split(toks, sMax, " ,;");
+        if (toks.size() != nGAS) CErr("CI/GASMAX length must match NGAS", out);
+        for (size_t g = 0; g < nGAS; ++g) gasMax[g] = std::stoul(toks[g]);
+      }
+      ciSettings->isGAS = true;
+      ciSettings->activeSpaces.clear();
+      size_t off = corrOOffset;
+      for (size_t g = 0; g < nGAS; ++g) {
+        ActiveSpaceParameters sp;
+        sp.MOOffset = off;
+        sp.nOrbitals = nActOs[g];
+        sp.minOcc = gasMin[g];
+        sp.maxOcc = gasMax[g];
+        sp.iDASGroup = g;
+        sp.DASLabel = "GAS" + std::to_string(g + 1);
+        ciSettings->activeSpaces.push_back(sp);
+        ci->corrSpace.gasSpaces.push_back(sp);
+        off += nActOs[g];
+      }
+    } else {
+      ConstructActiveSpaces(out, input, nActOs, nActE, corrOOffset, ciSettings->maxInterSpaceEx,
+                            ciSettings->activeSpaces, ciSettings->refOcc, "CI");
+    }
     //ReadReferenceOcc(out, input, ciSettings->refOcc, "CI");
 
 #if 0   
@@ -492,10 +538,24 @@ namespace ChronusQ {
       CErr("Sparse DAS only supports CISIGMA2EALG = Simple");
     }
 
-    // Parse Orbital Rotation Options
+    // Parse StateAverage + Orbital Rotation Options
+    if (isCI or isSCF) {
+      bool StateAverage = (nR > 1);
+      OPTOPT( StateAverage = input.getData<bool>("CI/STATEAVERAGE");)
+      if(StateAverage) {
+        std::vector<double> SAWeights = HandleSAWeightsInputDAS(input, nR);
+        ci->turnOnStateAverage(SAWeights);
+      }
+    }
+
     if (isSCF) {
       
       ciSettings->doSCF = true;
+
+      if (isGASJob and ciSettings->activeSpaces.size() >= 2)
+        ciSettings->ORSettings.rotate_inter_gas = true;
+      OPTOPT(ciSettings->ORSettings.rotate_inter_gas
+        = input.getData<bool>("CI/ROTATEINTERGAS"); )
       
       if (ss->nC == 4) {
         // default as true
@@ -505,13 +565,6 @@ namespace ChronusQ {
       }
 
       OPTOPT(ciSettings->doIVOs = input.getData<bool>("CI/GENIVO"); )
-
-      bool StateAverage = (nR > 1);
-      OPTOPT( StateAverage = input.getData<bool>("CI/STATEAVERAGE");)
-      if(StateAverage) {
-        std::vector<double> SAWeights = HandleSAWeightsInputDAS(input, nR);
-        ci->turnOnStateAverage(SAWeights);
-      }
       
       size_t maxSCFIter = 128; // default
       OPTOPT( maxSCFIter = input.getData<size_t>("CI/MAXSCFITER"); )

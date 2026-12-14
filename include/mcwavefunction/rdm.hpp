@@ -73,7 +73,35 @@ namespace ChronusQ {
         twoRDM(t, u, u, w) -= RDM1(t, w);
     }
 
+    if (twoRDMs.size() != NStates) twoRDMs.resize(NStates, nullptr);
+    if (!twoRDMs[i]) twoRDMs[i] = std::make_shared<InCore4indexTPI<MatsT>>(this->MOPartition.nCorrO);
+    *twoRDMs[i] = twoRDM;
+
   } // MCWaveFunction::computeTwoRDM
+
+  template <typename MatsT, typename IntsT>
+  void MCWaveFunction<MatsT,IntsT>::computeTwoRDM() {
+    const size_t nCorrO = this->MOPartition.nCorrO;
+    if (twoRDMs.size() != NStates) twoRDMs.resize(NStates, nullptr);
+    for (size_t i = 0; i < NStates; i++) {
+      if (!twoRDMs[i]) twoRDMs[i] = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      computeTwoRDM(i, *twoRDMs[i]);
+    }
+    if (this->StateAverage && SAWeight.size() == NStates && nCorrO > 0) {
+      if (!oneRDMSOI) oneRDMSOI = std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO);
+      if (!twoRDMSOI) twoRDMSOI = std::make_shared<InCore4indexTPI<MatsT>>(nCorrO);
+      oneRDMSOI->clear();
+      twoRDMSOI->clear();
+      const size_t nCorrO2 = nCorrO * nCorrO;
+      for (size_t i = 0; i < NStates; i++) {
+        *oneRDMSOI += SAWeight[i] * oneRDM[i];
+        MatAdd('N', 'N', nCorrO2, nCorrO2,
+               MatsT(SAWeight[i]), twoRDMs[i]->pointer(), nCorrO2,
+               MatsT(1.), twoRDMSOI->pointer(), nCorrO2,
+               twoRDMSOI->pointer(), nCorrO2);
+      }
+    }
+  }
 
   /*
    * 

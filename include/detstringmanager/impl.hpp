@@ -352,5 +352,6 @@ namespace ChronusQ {
 // Other headers
 #include <detstringmanager/casstringmanager.hpp>
 #include <detstringmanager/rasstringmanager.hpp>
+#include <detstringmanager/gasstringmanager.hpp>
 
 

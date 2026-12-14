@@ -124,6 +124,23 @@ class NewCIBuilder {
       , bool reduceOneTDM = true, bool reduceTwoTDM = true 
 #endif
       ) const;
+
+  void computeSpinorOneRDM(
+      const DistributedVectors<MatsT>& CIVecs,
+      size_t stateIdx,
+      cqmatrix::Matrix<MatsT>& oneRDM) const;
+
+  void computeSpinorTwoRDM(
+      const DistributedVectors<MatsT>& CIVecs,
+      size_t stateIdx,
+      cqmatrix::Matrix<MatsT>& oneRDM,
+      InCore4indexTPI<MatsT>& twoRDM) const;
+
+  void computeStateAveragedSpinorRDMs(
+      const DistributedVectors<MatsT>& CIVecs,
+      const std::vector<double>& weights,
+      cqmatrix::Matrix<MatsT>& avgOneRDM,
+      InCore4indexTPI<MatsT>& avgTwoRDM) const;
  
 #ifdef CQ_ENABLE_SPARSE 
    virtual void buildTDM(const DistributedSparseVectors<MatsT>& CBra,

@@ -36,6 +36,7 @@ namespace ChronusQ {
     CAS,
     RAS,
     DAS,
+    GAS,
     GENERIC_DET
   };
 
@@ -75,6 +76,12 @@ namespace ChronusQ {
     size_t mxHole=0;  /// < Maximum number of holes in RAS 1 space
     size_t mxElec=0;  /// < Maximum number of electrons in RAS 3 space
     std::vector<int> fCat;  /// < Category offset for RAS string
+
+    // for GAS (N_GAS = 1..8 subspaces)
+    size_t nGAS = 0;
+    std::vector<GASSubspace> gasSpaces;
+    std::vector<size_t> gasMinOcc;
+    std::vector<size_t> gasMaxOcc;
 
     MOSpacePartition() = default;
     MOSpacePartition(const MOSpacePartition &) = default;
@@ -203,6 +210,7 @@ namespace ChronusQ {
 
     // Post-processing functions
     virtual void runCube(std::vector<std::shared_ptr<CubeGen>>) = 0;
+    virtual void clearIntegralCaches() {}
 
     void alloc() {
       this->StateEnergy = std::make_shared<std::vector<double>>();

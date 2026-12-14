@@ -38,4 +38,22 @@ namespace ChronusQ {
         ApplyToEachLabeled([&](SubMCWfnPtr & mcwfn, std::string label){mcwfn->printMOSpacePartition(label);});
     }
 
+    template <typename MatsT, typename IntsT>
+    void MultiParticleMCWaveFunction<MatsT,IntsT>::print1RDMs()
+    {
+        ApplyToEachLabeled([](SubMCWfnPtr & mcwfn, std::string label){
+            std::cout << "\n--- Quantum Subsystem " << label << " ---" << std::endl;
+            mcwfn->print1RDMs();
+        });
+    }
+
+    template <typename MatsT, typename IntsT>
+    void MultiParticleMCWaveFunction<MatsT,IntsT>::printMOInfo(std::ostream &out, size_t printMOLevel)
+    {
+        ApplyToEachLabeled([&](SubMCWfnPtr & mcwfn, std::string label){
+            out << "\n--- Quantum Subsystem " << label << " MOs ---" << std::endl;
+            mcwfn->printMOInfo(out, printMOLevel);
+        });
+    }
+
 }; // namespace ChronusQ

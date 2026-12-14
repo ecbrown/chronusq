@@ -123,6 +123,7 @@ void PostHartreeFock<MatsT,IntsT>::alloc() {
   size_t nCorrO = this->corrSpace.nCorrO;
 
   oneRDM.reserve(NS);
+  twoRDMs.resize(NS, nullptr);
   for (auto i = 0ul; i < NS; i++) {
     oneRDM.emplace_back(std::make_shared<cqmatrix::Matrix<MatsT>>(nCorrO)); 
   }
@@ -140,6 +141,9 @@ void PostHartreeFock<MatsT,IntsT>::dealloc() {
 #endif
 
   oneRDM.clear();
+  twoRDMs.clear();
+  saOneRDM = nullptr;
+  saTwoRDM = nullptr;
 
 } // PostHartreeFock<T>::dealloc
 
@@ -158,6 +162,37 @@ void PostHartreeFock<MatsT,IntsT>::saveCurrentStates() {
 
     auto & corrS = this->corrSpace;
     savFile.safeWriteData("POSTHF/ORB_INDEX", & (corrS.orbIndices[0]),{corrS.nMO});
+    savFile.safeWriteData("POSTHF/N_CORR_O", &(corrS.nCorrO), {1});
+    savFile.safeWriteData("POSTHF/N_CORR_E", &(corrS.nCorrE), {1});
+    if (!corrS.gasSpaces.empty()) {
+      size_t nG = corrS.gasSpaces.size();
+      std::vector<size_t> gOrb(nG), gMin(nG), gMax(nG);
+      for (size_t g = 0; g < nG; ++g) {
+        gOrb[g] = corrS.gasSpaces[g].nOrbitals;
+        gMin[g] = corrS.gasSpaces[g].minOcc;
+        gMax[g] = corrS.gasSpaces[g].maxOcc;
+      }
+      savFile.safeWriteData("POSTHF/GAS_NSPACES", &nG, {1});
+      savFile.safeWriteData("POSTHF/GAS_ORBITALS", gOrb.data(), {nG});
+      savFile.safeWriteData("POSTHF/GAS_MIN_OCC", gMin.data(), {nG});
+      savFile.safeWriteData("POSTHF/GAS_MAX_OCC", gMax.data(), {nG});
+    }
+    const size_t nCorrO = corrS.nCorrO;
+    for (size_t i = 0; i < NS; ++i) {
+      if (i < oneRDM.size() && oneRDM[i] && nCorrO > 0)
+        savFile.safeWriteData("POSTHF/ONERDM_" + std::to_string(i + 1),
+                              oneRDM[i]->pointer(), {nCorrO, nCorrO});
+      if (i < twoRDMs.size() && twoRDMs[i] && nCorrO > 0)
+        savFile.safeWriteData("POSTHF/TWORDM_" + std::to_string(i + 1),
+                              twoRDMs[i]->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+    }
+    if (this->StateAverage && this->SAWeight.size() == NS) {
+      savFile.safeWriteData("POSTHF/SA_WEIGHTS", this->SAWeight.data(), {NS});
+      if (saOneRDM && nCorrO > 0)
+        savFile.safeWriteData("POSTHF/ONERDM_SA", saOneRDM->pointer(), {nCorrO, nCorrO});
+      if (saTwoRDM && nCorrO > 0)
+        savFile.safeWriteData("POSTHF/TWORDM_SA", saTwoRDM->pointer(), {nCorrO, nCorrO, nCorrO, nCorrO});
+    }
 
     // Spin/angular expectation values are only allocated if spinAndAngularAnalysis() has run
     if (this->SExpectState.size() == NS) {

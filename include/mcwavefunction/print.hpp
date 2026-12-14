@@ -57,6 +57,15 @@ namespace ChronusQ {
       FormattedLine(std::cout,"  Number of Orbitals in RAS 3:",      mopart.nActOs[2]);
       FormattedLine(std::cout,"  Maximum Number of Holes in RAS 1:",      mopart.mxHole);
       FormattedLine(std::cout,"  Maximum Number of Electrons in RAS 3:",  mopart.mxElec);
+    } else if (mopart.scheme == GAS) {
+      FormattedLine(std::cout,"  Number of GAS Subspaces:",               mopart.nGAS);
+      for (size_t g = 0; g < mopart.gasSpaces.size(); ++g) {
+        FormattedLine(std::cout,
+          "    GAS " + std::to_string(g + 1) + " (nOrb / minE / maxE):",
+          std::to_string(mopart.gasSpaces[g].nOrbitals) + " / " +
+          std::to_string(mopart.gasSpaces[g].minElec) + " / " +
+          std::to_string(mopart.gasSpaces[g].maxElec));
+      }
     }
 
     std::cout << std::endl;

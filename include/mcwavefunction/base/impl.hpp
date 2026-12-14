@@ -144,8 +144,55 @@ namespace ChronusQ {
         this->detStr = std::dynamic_pointer_cast<DetStringManager>(rasStr);
       }
       mopart.nActOs = nActO;  // Number of orbitals for each RAS space.
+    } else if (mopart.scheme == GAS) {
+      if (nActO.empty() || nActO.size() > 8)
+        CErr("GAS requires 1 <= N_GAS <= 8 subspaces");
+      mopart.nGAS = nActO.size();
+      mopart.nActOs = nActO;
+      if (mopart.gasSpaces.size() != nActO.size()) {
+        mopart.gasSpaces.resize(nActO.size());
+        for (size_t g = 0; g < nActO.size(); ++g) {
+          mopart.gasSpaces[g].nOrbitals = nActO[g];
+          mopart.gasSpaces[g].minElec = (g < mopart.gasMinOcc.size()) ? mopart.gasMinOcc[g] : 0;
+          size_t maxCap = (wfn.nC == 1 && !HighSpin) ? 2 * nActO[g] : nActO[g];
+          mopart.gasSpaces[g].maxElec = (g < mopart.gasMaxOcc.size()) ? std::min(mopart.gasMaxOcc[g], maxCap) : maxCap;
+        }
+      }
+      if (wfn.nC == 1 && !HighSpin) {
+        auto gasStrA = std::make_shared<GASStringManager>(mopart.gasSpaces, mopart.nCorrEA, false);
+        auto gasStrB = std::make_shared<GASStringManager>(mopart.gasSpaces, mopart.nCorrEB, false);
+        gasStrA->computeList();
+        gasStrB->computeList();
+        const auto &catsA = gasStrA->categories();
+        const auto &catsB = gasStrB->categories();
+        size_t totalDet = 0;
+        for (size_t cA = 0; cA < gasStrA->nValidCategories(); ++cA) {
+          for (size_t cB = 0; cB < gasStrB->nValidCategories(); ++cB) {
+            bool ok = true;
+            for (size_t g = 0; g < mopart.nGAS; ++g) {
+              size_t s = catsA[cA].occ[g] + catsB[cB].occ[g];
+              if (s < mopart.gasSpaces[g].minElec || s > mopart.gasSpaces[g].maxElec) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) totalDet += catsA[cA].nStrings * catsB[cB].nStrings;
+          }
+        }
+        if (totalDet == 0) CErr("GAS specification yields zero valid 1c determinants");
+        this->NDet = totalDet;
+        this->detStr = std::dynamic_pointer_cast<DetStringManager>(gasStrA);
+        this->detStrBeta = std::dynamic_pointer_cast<DetStringManager>(gasStrB);
+      } else {
+        auto gasStr = std::make_shared<GASStringManager>(mopart.gasSpaces, nCorrE, true);
+        gasStr->computeList();
+        if (gasStr->nString() == 0) CErr("GAS specification yields zero valid spinor determinants");
+        this->NDet = gasStr->nString();
+        this->detStr = std::dynamic_pointer_cast<DetStringManager>(gasStr);
+        this->detStrBeta = nullptr;
+      }
     } else
-      CErr("DetStringManager other than CAS or RAS is not implemented"); 
+      CErr("DetStringManager other than CAS, RAS, or GAS is not implemented"); 
     
     // initialize orbital index
     setActiveSpaceAndReOrder();   
@@ -222,16 +269,21 @@ namespace ChronusQ {
     nOrbs.push_back(MOPartition.nInact);
     orbIdentifiers.push_back('I');
 
-    if (MOPartition.scheme != RAS) { 
-      nOrbs.push_back(MOPartition.nCorrO);
-      orbIdentifiers.push_back('A');
-    } else {
+    if (MOPartition.scheme == RAS) {
       nOrbs.push_back(MOPartition.nActOs[0]);
       orbIdentifiers.push_back('1');
       nOrbs.push_back(MOPartition.nActOs[1]);
       orbIdentifiers.push_back('2');
       nOrbs.push_back(MOPartition.nActOs[2]);
       orbIdentifiers.push_back('3');
+    } else if (MOPartition.scheme == GAS) {
+      for (size_t g = 0; g < MOPartition.nActOs.size(); ++g) {
+        nOrbs.push_back(MOPartition.nActOs[g]);
+        orbIdentifiers.push_back(static_cast<char>('1' + g));
+      }
+    } else {
+      nOrbs.push_back(MOPartition.nCorrO);
+      orbIdentifiers.push_back('A');
     }
 
     nOrbs.push_back(MOPartition.nFVirt);
