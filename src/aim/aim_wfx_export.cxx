@@ -1019,6 +1019,33 @@ std::string sanitizeStem(const std::string &stem) {
   std::string s = p.stem().string();
   return s.empty() ? "chronusq" : s;
 }
+
+void maybeRunDirectExport(
+    const WavefunctionSnapshot &snap,
+    const std::string &wfxPath,
+    const std::string &h5Path,
+    const std::string &dir,
+    const std::string &stem) {
+#ifdef CQ_ENABLE_AIM_DIRECT
+  const char *envDirect = std::getenv("CHRONUSQ_AIM_DIRECT");
+  if (!envDirect || !*envDirect || std::string(envDirect) == "0") return;
+  if (!snap.quantumSpecies.empty()) {
+    runDirectMcAimAnalysis(snap, 0, nullptr, wfxPath);
+    return;
+  }
+  if (!h5Path.empty()) {
+    std::string outAimH5 = (std::filesystem::path(dir) / (stem + "_aim.h5")).string();
+    std::string outAimWfx = (std::filesystem::path(dir) / (stem + "_aim.wfx")).string();
+    runDirectAimAnalysis(h5Path, outAimH5, outAimWfx);
+  }
+#else
+  (void)snap;
+  (void)wfxPath;
+  (void)h5Path;
+  (void)dir;
+  (void)stem;
+#endif
+}
 } // namespace
 
 void autoExportSingleSlater(
@@ -1034,15 +1061,17 @@ void autoExportSingleSlater(
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
+  std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
-  std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
+  outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   if (isTDFrame) appendTdWfxFrame(outPath, snap);
   else writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
   writeH5File(outH5, snap);
 #endif
+  if (!isTDFrame) maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
 }
 
 void autoExportMCWaveFunction(
@@ -1056,14 +1085,16 @@ void autoExportMCWaveFunction(
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
+  std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
-  std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
+  outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
+  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".h5")).string();
   writeH5File(outH5, snap);
 #endif
+  maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
 }
 
 void autoExportPostHartreeFock(

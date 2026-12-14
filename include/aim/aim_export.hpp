@@ -201,6 +201,48 @@ namespace ChronusQ {
     bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap);
     bool appendTdWfxFrame(const std::string &path, const WavefunctionSnapshot &snap);
     bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap);
+    struct DirectMcSpeciesSummary {
+      std::string symbol;
+      double massMe = 0.0;
+      double charge = 0.0;
+      double nParticles = 0.0;
+      double integratedN = 0.0;
+      double integratedG = 0.0;
+      double integratedK = 0.0;
+      double integratedL = 0.0;
+    };
+
+    struct DirectMcBasinSummary {
+      int32_t attractorIndex = 0;
+      int32_t atomIndex = -1;
+      bool converged = false;
+      std::array<double, 3> attractorXYZ{0.0, 0.0, 0.0};
+      double gammaN = 0.0;
+      double volume = 0.0;
+      double gMc = 0.0;
+      double kMc = 0.0;
+      double lMc = 0.0;
+      std::vector<DirectMcSpeciesSummary> species;
+    };
+
+    struct DirectMcReport {
+      int32_t nBasins = 0;
+      int32_t nUnconvergedBasins = 0;
+      int32_t nSpecies = 0;
+      double sumGammaN = 0.0;
+      double refGammaN = 0.0;
+      double closureResidualGammaN = 0.0;
+      std::vector<DirectMcBasinSummary> basins;
+    };
+
+    bool runDirectAimAnalysis(const std::string &inH5Path, const std::string &outH5Path,
+                              const std::string &outWfxPath, int32_t iqaMode = 2,
+                              int32_t populateInts = 1, int32_t nThreads = 0);
+
+    bool runDirectMcAimAnalysis(const WavefunctionSnapshot &snap,
+                                int32_t nThreads = 0,
+                                DirectMcReport *reportOut = nullptr,
+                                const std::string &wfxPath4c = "");
 
     void autoExportSingleSlater(SingleSlaterBase &ss, const EMPerturbation &pert,
                                 const std::string &stem, bool isTDFrame = false,
