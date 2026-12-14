@@ -99,13 +99,19 @@ namespace ChronusQ {
     const shell_set& shells = basis.shells;
 
     // Determine the number of basis functions for the passed shell set
-    size_t NB = std::accumulate(shells.cbegin(),shells.cend(),0,
+    size_t NB = std::accumulate(shells.cbegin(),shells.cend(),size_t{0},
       [](size_t init, const libint2::Shell &sh) -> size_t {
         return init + sh.size();
       }
     );
 
     size_t NBSQ = NB*NB;
+
+    // With every nucleus quantized the classical attraction and its derivatives vanish.
+    if (op == libint2::Operator::nuclear && mol.atomsC.empty()) {
+      for (auto mat : mats) std::fill_n(mat, NBSQ, 0.0);
+      return;
+    }
 
 
     // Determine the maximum angular momentum of the passed shell set
@@ -350,8 +356,14 @@ namespace ChronusQ {
         return init + sh.size();
     };
 
-    const size_t NB_A = std::accumulate(shells_A.cbegin(),shells_A.cend(), 0, shell_counter);
-    const size_t NB_B = std::accumulate(shells_B.cbegin(),shells_B.cend(), 0, shell_counter);
+    const size_t NB_A = std::accumulate(shells_A.cbegin(),shells_A.cend(), size_t{0}, shell_counter);
+    const size_t NB_B = std::accumulate(shells_B.cbegin(),shells_B.cend(), size_t{0}, shell_counter);
+
+    // With every nucleus quantized the classical attraction and its derivatives vanish.
+    if (op == libint2::Operator::nuclear && mol.atomsC.empty()) {
+      for (auto mat : mats) std::fill_n(mat, NB_A * NB_B, 0.0);
+      return;
+    }
 
 
     // Determine the maximum angular momentum of the passed shell set

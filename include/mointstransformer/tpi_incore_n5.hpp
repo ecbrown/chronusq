@@ -189,29 +189,28 @@ namespace ChronusQ {
                                                                             TPI_TRANS_DELTA_TYPE delta)
   {
 
-    // Cast the ep ints to an InCore4IndexTPI object since this is what actually calls the transform
-    std::shared_ptr<InCore4indexTPI<MatsT>> AOTPI = std::make_shared<InCore4indexTPI<MatsT>>(*std::dynamic_pointer_cast<InCore4indexTPI<IntsT>>(epaoints_));
-
-    // Grab the number of atomic orbitals
-    size_t nAO_p1 = p1_->mo[0].nRows();
-    size_t nAO_p2 = p2_->mo[0].nRows();
-    
-    // Grab the pointer to the MO objects
-    auto MO_p1 = p1_->mo[0].pointer();
-    auto MO_p2 = p2_->mo[0].pointer();
-
-    // Memory in which the result will be stored
-    MatsT * SCR = nullptr;
-
-    if (delta != NO_KRONECKER_DELTA){
+    if (delta != NO_KRONECKER_DELTA)
       CErr("Non-NO_KRONECKER_DELTA in AsymmTPIInCoreN5 NYI");
-    } else {
-      SCR = MOTPI;
-    }
 
-    // Call the transformation from the InCore4IndexTPI object
-    AOTPI->subsetAsymmTransform('N',MO_p1,nAO_p1,'N',MO_p2,nAO_p2,off_sizes,SCR);
-    
+    const auto eri = std::dynamic_pointer_cast<InCore4indexTPI<IntsT>>(epaoints_);
+    if (!eri) CErr("Mixed in-core transformation requires in-core four-index integrals");
+
+    const size_t nb1 = eri->nBasis(), nb2 = eri->snBasis();
+    const size_t ld1 = p1_->mo[0].nRows(), ld2 = p2_->mo[0].nRows();
+    if ((p1_->nC != 1 && p1_->nC != 2) || (p2_->nC != 1 && p2_->nC != 2))
+      CErr("Mixed Coulomb MO transformation supports one- and two-component subsystems");
+    if (ld1 != nb1 * p1_->nC || ld2 != nb2 * p2_->nC)
+      CErr("Mixed Coulomb AO dimensions disagree with the subsystem MO dimensions");
+
+    // A scalar Coulomb operator preserves each particle's spin independently.
+    // Sum the alpha and beta diagonal blocks of every two-component subsystem.
+    for (size_t a = 0; a < p1_->nC; ++a) {
+      for (size_t b = 0; b < p2_->nC; ++b) {
+        eri->subsetAsymmTransform('N', p1_->mo[0].pointer() + a * nb1, ld1,
+                                 'N', p2_->mo[0].pointer() + b * nb2, ld2,
+                                 off_sizes, MOTPI, a != 0 || b != 0);
+      }
+    }
 
     return;
   }

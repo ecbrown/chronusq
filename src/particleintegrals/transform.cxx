@@ -204,14 +204,15 @@ namespace ChronusQ {
 
     size_t NB_p1 = this->nBasis();
     size_t NB_p2 = this->snBasis();
-    size_t NB_p12 = NB_p1*NB_p1;
     size_t NB_p22 = NB_p2*NB_p2;
     size_t np = off_sizes[0].second;
     size_t nq = off_sizes[1].second;
     size_t nr = off_sizes[2].second;
     size_t ns = off_sizes[3].second;
 
-    ResultsT * SCR = CQMemManager::get().malloc<ResultsT>(NB_p12*NB_p22);
+    // A spinor MO space can have more columns than a single spatial AO block.
+    ResultsT * SCR = CQMemManager::get().malloc<ResultsT>(
+        std::max(NB_p1 * NB_p22 * np, NB_p2 * np * nq * nr));
     ResultsT * SCR2 = CQMemManager::get().malloc<ResultsT>(NB_p22*np*nq);
     IntsT * intsTdummy = nullptr;
     ResultsT * resultsTdummy = nullptr;

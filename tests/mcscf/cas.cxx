@@ -333,6 +333,21 @@ TEST(FourC_CASSCF_READCI, PAR_Water_STO3G_READCI_RESTART_SCR ) {
 #endif
 
 // NEO Tests
+// Compare both spin partners with the independent finite-basis openLOWDIN FCI.
+TEST(NEO_CASCI, HD_PLUS_SPINOR_CASCI) {
+  const std::string in = "mcscf/serial/cas/hdp_neo_spinor_fci";
+  const auto bin = CQTestOut(in, ".bin");
+  RunChronusQ(TEST_ROOT + in + ".inp", "STDOUT", bin, "", false);
+  SafeFile file(bin, true);
+  const std::string path = "MCWFN/STATE_ENERGY";
+  const auto dims = file.getDims(path);
+  ASSERT_EQ(dims.size(), 1u);
+  ASSERT_EQ(dims[0], 2u);
+  double energies[2];
+  file.readData(path, energies);
+  for (double energy : energies) EXPECT_NEAR(energy, -0.557082730749, 1e-8);
+}
+
 TEST(NEO_CASCI, HCN_NEO_FULLMATRIX) {
   CQMCSCFTEST( "mcscf/serial/cas/hcn_multiparticleCI_ccpvdz_protsp_fullmatrix", "hcn_multiparticleCI_ccpvdz_protsp.bin.ref", false, "", 1e-6);
 };
