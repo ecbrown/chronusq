@@ -761,8 +761,8 @@ namespace ChronusQ {
       const size_t nAct1 = sub1->MOPartition.nCorrO;
 
       // 1. Intra-species active 2-RDM (traced over all other subsystems)
+      if (s1 < intraRDMs.size() && intraRDMs[s1]) intraRDMs[s1]->clear();
       if (s1 < intraRDMs.size() && intraRDMs[s1] && sub1->MOPartition.nCorrE >= 2 && nAct1 > 0) {
-        intraRDMs[s1]->clear();
         InCore4indexTPI<MatsT> slice2RDM(nAct1);
         const size_t n4 = nAct1 * nAct1 * nAct1 * nAct1;
         for (size_t a = 0; a < nAux1; ++a) {

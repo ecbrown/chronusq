@@ -78,7 +78,8 @@ namespace ChronusQ {
 
     // Initial 1RDM construction
     this->computeOneRDM();
-    if (!this->settings->doSCF) mcwfn_->computeTwoRDM();
+    if (!this->settings->doSCF && mcwfn_->MOPartition.scheme != RAS)
+      mcwfn_->computeTwoRDM();
     // MCSCF Cycles 
     
     if(this->settings->doSCF) {

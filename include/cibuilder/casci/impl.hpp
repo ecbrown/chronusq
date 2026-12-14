@@ -45,7 +45,7 @@
     std::dynamic_pointer_cast<CASStringManager>( \
       mcwfn.detStr)->excitationList(); \
   std::shared_ptr<const ExcitationList> exList_b = \
-    (nC == 1) ?  std::dynamic_pointer_cast<CASStringManager>( \
+    (nC == 1 && mcwfn.detStrBeta) ? std::dynamic_pointer_cast<CASStringManager>( \
       mcwfn.detStrBeta)->excitationList() : nullptr; \
   size_t nStr_a  = exList_a->nString(); \
   size_t nStr_b = (exList_b) ? exList_b->nString(): 1; \
@@ -70,7 +70,7 @@ namespace ChronusQ {
     // Alpha Part for 1C or the whole build for 2C and 4C
     CASHelper<MatsT,IntsT>::buildFullHOneParticle(mcwfn,fullH,exList_a,"hCoreP_Correlated_Space","ERI_Correlated_Space");
 
-    if (nC != 1) {
+    if (nC != 1 || !exList_b) {
        
 #ifdef _DEBUG_CIBUILDER_CASCI_IMPL
     prettyPrintSmart(std::cout,"HH full CASCI Hamiltonian",fullH, NDet, NDet, NDet);
@@ -154,7 +154,7 @@ namespace ChronusQ {
     // Alpha Part for 1C or the whole build for 2C and 4C
     CASHelper<MatsT,IntsT>::buildDiagHOneParticle(mcwfn,diagH,exList_a,"hCoreP_Correlated_Space","ERI_Correlated_Space");
   
-    if (nC != 1) { 
+    if (nC != 1 || !exList_b) {
 #ifdef _DEBUG_CIENGINE_CASCI_IMPL
       prettyPrintSmart(std::cout,"HH full CASCI Hamiltonian",diagH, NDet, 1, NDet);
 #endif
@@ -209,7 +209,7 @@ namespace ChronusQ {
     // Alpha Part
     CASHelper<MatsT,IntsT>::buildSigmaOneParticle(mcwfn,C,Sigma,nVec,nStr_b,exList_a,"hCoreP_Correlated_Space","ERI_Correlated_Space");
 
-    if (nC != 1) {
+    if (nC != 1 || !exList_b) {
        
 #ifdef DEBUG_CI_SIGMA
     prettyPrintSmart(std::cout,"HH CASCI Sigma Build -- Sigma", Sigma, NDet, nVec, NDet);
@@ -353,7 +353,7 @@ namespace ChronusQ {
       }  // La
     }
 
-    if (nC != 1) {
+    if (nC != 1 || !exList_b) {
        
 #ifdef DEBUG_CI_SIGMA
     prettyPrintSmart(std::cout,"SU Mu Build -- Mu", Mu, NDet, nVec, NDet);
@@ -482,7 +482,7 @@ namespace ChronusQ {
     }
 
 
-    if (nC == 1) {
+    if (nC == 1 && exList_b) {
     
 #pragma omp parallel default(shared) private(i, j, k, l, Lb, Kb, Jb, La, Ka, \
   signij, signkl)
@@ -543,7 +543,7 @@ namespace ChronusQ {
 
     CASHelper<MatsT,IntsT>::computeTDM(mcwfn,Cm,Cn,nStr_b,exList_a,TDM);
 
-    if(nC != 1) return;
+    if(nC != 1 || !exList_b) return;
 
     // Need to avoid transposing the same vector twice since Cm == Cn for RDM calculation
     if(Cm != Cn) CASHelper<MatsT,IntsT>::transposeVectors(1,nStr_a,nStr_b,Cm,Cn);

@@ -119,7 +119,7 @@ namespace ChronusQ {
           totOtherDen += actDen;
         }
         otherSS.onePDM->S() = totOtherDen;
-        auto interFock = mpss->getInterFockBuilder(otherLabel, subLabel_);
+        auto interFock = mpss->getInterFockBuilder(subLabel_, otherLabel);
         interFock->formInterParticleCoulomb(mcwfn_.reference(), false);
         otherSS.onePDM->S() = savedOtherDen;
 
@@ -188,7 +188,7 @@ namespace ChronusQ {
           cqmatrix::Matrix<MatsT> savedOtherDen(otherSS.onePDM->S());
           auto coreDen = otherWfn->mointsTF->formInactDen('i');
           otherSS.onePDM->S() = MatsT(fcOther) * (*coreDen);
-          auto interFock = mpss->getInterFockBuilder(otherLabel, subLabel_);
+          auto interFock = mpss->getInterFockBuilder(subLabel_, otherLabel);
           interFock->formInterParticleCoulomb(mcwfn_.reference(), false);
           otherSS.onePDM->S() = savedOtherDen;
 
@@ -211,7 +211,7 @@ namespace ChronusQ {
           if (!gamma12) continue;
           std::vector<MatsT> motpi(nq * nCorrO * nActOther * nActOther, MatsT(0.));
           tfFwd->transformAsymmTPI(pert, motpi.data(), mcwfn_.mointsTF, otherWfn->mointsTF,
-                                   moType + "uxx", "xxtu");
+                                   moType + "utt", "ttvw");
           blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
                      nCorrO, nq, nCorrO * nActOther * nActOther, MatsT(scale),
                      gamma12->pointer(), nCorrO, motpi.data(), nq, MatsT(1.), F2, nCorrO);
@@ -220,7 +220,7 @@ namespace ChronusQ {
           if (!gamma21) continue;
           std::vector<MatsT> motpi(nActOther * nActOther * nq * nCorrO, MatsT(0.));
           tfRev->transformAsymmTPI(pert, motpi.data(), otherWfn->mointsTF, mcwfn_.mointsTF,
-                                   "tuxx", "xx" + moType + "u");
+                                   "tutt", "tt" + moType + "u");
           for (size_t u = 0; u < nCorrO; ++u) {
             for (size_t t = 0; t < nCorrO; ++t) {
               for (size_t q = 0; q < nq; ++q) {
