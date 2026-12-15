@@ -43,6 +43,7 @@
 #include <cctype>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1183,13 +1184,23 @@ void maybeRunDirectExport(
   const char *envDirect = std::getenv("CHRONUSQ_AIM_DIRECT");
   if (!envDirect || !*envDirect || std::string(envDirect) == "0") return;
   if (!snap.quantumSpecies.empty()) {
-    runDirectMcAimAnalysis(snap, 0, nullptr, wfxPath);
+    DirectMcReport report;
+    if (!runDirectMcAimAnalysis(snap, 0, &report, wfxPath)) {
+      std::fprintf(stderr, "[AIM-DIRECT] ChronusQ multicomponent analysis failed\n");
+    } else {
+      std::fprintf(stderr,
+                   "[AIM-DIRECT] ChronusQ basins=%d species=%d sum_Gamma_N=%.12g "
+                   "closure=%.3e unconverged=%d\n",
+                   report.nBasins, report.nSpecies, report.sumGammaN,
+                   report.closureResidualGammaN, report.nUnconvergedBasins);
+    }
     return;
   }
   if (!h5Path.empty()) {
     std::string outAimH5 = (std::filesystem::path(dir) / (stem + "_aim.aimh5")).string();
     std::string outAimWfx = (std::filesystem::path(dir) / (stem + "_aim.wfx")).string();
-    runDirectAimAnalysis(h5Path, outAimH5, outAimWfx);
+    if (!runDirectAimAnalysis(h5Path, outAimH5, outAimWfx))
+      std::fprintf(stderr, "[AIM-DIRECT] ChronusQ AIM-H5 analysis failed\n");
   }
 #else
   (void)snap;

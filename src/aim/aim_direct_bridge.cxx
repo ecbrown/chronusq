@@ -29,9 +29,14 @@
 #include "aim.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #endif
 
 namespace ChronusQ {
@@ -52,7 +57,11 @@ bool runDirectAimAnalysis(
     if (ec) return false;
   }
 
-  aim_ctx *ctx = aim_ctx_create(AIM_EXEC_OSTHREAD, nThreads);
+  int32_t requestedThreads = nThreads;
+#ifdef _OPENMP
+  if (requestedThreads <= 0) requestedThreads = omp_get_max_threads();
+#endif
+  aim_ctx *ctx = aim_ctx_create(AIM_EXEC_OSTHREAD, requestedThreads);
   if (!ctx) return false;
 
   int32_t nCps = 0, nAtoms = 0;
@@ -85,7 +94,11 @@ bool runDirectMcAimAnalysis(
 #ifdef CQ_ENABLE_AIM_DIRECT
   if (snap.quantumSpecies.empty() && snap.nElectrons <= 0) return false;
 
-  aim_ctx *ctx = aim_ctx_create(AIM_EXEC_OSTHREAD, nThreads);
+  int32_t requestedThreads = nThreads;
+#ifdef _OPENMP
+  if (requestedThreads <= 0) requestedThreads = omp_get_max_threads();
+#endif
+  aim_ctx *ctx = aim_ctx_create(AIM_EXEC_OSTHREAD, requestedThreads);
   if (!ctx) return false;
 
   const char *frame =
@@ -122,9 +135,30 @@ bool runDirectMcAimAnalysis(
   } else if (!snap.isFourComp && snap.nElectrons > 0 &&
              snap.nMO > 0 && snap.largePrims.nPrimitives > 0) {
     const double *rdm1Opt = nullptr;
-    if (!snap.oneRDMs.empty() && snap.oneRDMs[0].dimension == snap.nMO &&
-        static_cast<int32_t>(snap.oneRDMs[0].re.size()) == snap.nMO * snap.nMO) {
-      rdm1Opt = snap.oneRDMs[0].re.data();
+    size_t nMO2 = 0;
+    if (static_cast<size_t>(snap.nMO) <= std::numeric_limits<size_t>::max() /
+                                         static_cast<size_t>(snap.nMO)) {
+      nMO2 = static_cast<size_t>(snap.nMO) * static_cast<size_t>(snap.nMO);
+      const auto r1It = std::find_if(
+          snap.oneRDMs.begin(), snap.oneRDMs.end(),
+          [](const RDM1Block &block) { return block.stateIndex0 == 0; });
+      if (r1It != snap.oneRDMs.end() && r1It->dimension == snap.nMO &&
+          r1It->re.size() == nMO2) {
+        bool validRdm1 = r1It->im.empty() || r1It->im.size() == nMO2;
+        for (double x : r1It->re) {
+          if (!std::isfinite(x)) {
+            validRdm1 = false;
+            break;
+          }
+        }
+        for (double x : r1It->im) {
+          if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
+            validRdm1 = false;
+            break;
+          }
+        }
+        if (validRdm1) rdm1Opt = r1It->re.data();
+      }
     }
     double orthoErr = 0.0;
     int32_t permRepaired = 0;
@@ -148,41 +182,84 @@ bool runDirectMcAimAnalysis(
     if (!ewfn || status != AIM_OK) {
       ok = false;
     } else {
-      if (!snap.twoRDMs.empty() && !snap.activeIndices0.empty()) {
-        int32_t nAct = static_cast<int32_t>(snap.activeIndices0.size());
-        std::vector<int32_t> inactIdx;
-        for (int32_t p = 0; p < snap.nMO; ++p) {
-          bool isAct = std::find(snap.activeIndices0.begin(), snap.activeIndices0.end(), p) !=
-                       snap.activeIndices0.end();
-          if (!isAct && p < static_cast<int32_t>(snap.moOcc.size()) && snap.moOcc[p] > 1.5)
-            inactIdx.push_back(p);
-        }
-        std::vector<double> rdm1Act(static_cast<size_t>(nAct) * nAct, 0.0);
-        if (rdm1Opt) {
-          for (int32_t i = 0; i < nAct; ++i)
-            for (int32_t j = 0; j < nAct; ++j)
-              rdm1Act[i * nAct + j] = rdm1Opt[snap.activeIndices0[i] * snap.nMO + snap.activeIndices0[j]];
-        } else {
-          for (int32_t i = 0; i < nAct; ++i) {
-            int32_t mo = snap.activeIndices0[i];
-            rdm1Act[i * nAct + i] =
-                (mo < static_cast<int32_t>(snap.moOcc.size())) ? snap.moOcc[mo] : 0.0;
+      if (!snap.twoRDMs.empty()) {
+        const size_t nActSize = snap.activeIndices0.size();
+        const auto r2It = std::find_if(
+            snap.twoRDMs.begin(), snap.twoRDMs.end(),
+            [](const RDM2Block &block) { return block.stateIndex0 == 0; });
+        size_t nAct2 = 0;
+        size_t nAct4 = 0;
+        bool rdm2ImagIsZero = true;
+        if (r2It != snap.twoRDMs.end()) {
+          for (double x : r2It->im) {
+            if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
+              rdm2ImagIsZero = false;
+              break;
+            }
           }
         }
-        if (static_cast<int32_t>(snap.twoRDMs[0].re.size()) == nAct * nAct * nAct * nAct) {
-          /* Best-effort attachment of active electron 2-RDM when electron count matches */
-          (void)aim_wfn_set_active_2rdm(
-              ewfn,
-              static_cast<int32_t>(inactIdx.size()),
-              inactIdx.empty() ? nullptr : inactIdx.data(),
-              nAct,
-              snap.activeIndices0.data(),
-              nullptr,
-              rdm1Act.data(),
-              snap.twoRDMs[0].re.data());
+        bool validActive = nActSize > 0 &&
+                           nActSize <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+                           nActSize == static_cast<size_t>(snap.nActive) &&
+                           nActSize <= std::numeric_limits<size_t>::max() / nActSize;
+        if (validActive) {
+          nAct2 = nActSize * nActSize;
+          validActive = nAct2 <= std::numeric_limits<size_t>::max() / nAct2;
+        }
+        if (validActive) nAct4 = nAct2 * nAct2;
+        if (!validActive || r2It == snap.twoRDMs.end() ||
+            r2It->nActive != static_cast<int32_t>(nActSize) ||
+            r2It->re.size() != nAct4 ||
+            (!r2It->im.empty() && r2It->im.size() != nAct4) ||
+            !rdm2ImagIsZero || !rdm1Opt || nMO2 == 0) {
+          ok = false;
+        } else {
+          const int32_t nAct = static_cast<int32_t>(nActSize);
+          std::vector<int32_t> inactIdx;
+          std::vector<uint8_t> seen(static_cast<size_t>(snap.nMO), 0u);
+          for (int32_t mo : snap.activeIndices0) {
+            if (mo < 0 || mo >= snap.nMO || seen[static_cast<size_t>(mo)] != 0u) {
+              ok = false;
+              break;
+            }
+            seen[static_cast<size_t>(mo)] = 1u;
+          }
+          for (int32_t p = 0; ok && p < snap.nMO; ++p) {
+            if (seen[static_cast<size_t>(p)] == 0u &&
+                p < static_cast<int32_t>(snap.moOcc.size()) && snap.moOcc[p] > 1.5)
+              inactIdx.push_back(p);
+          }
+          std::vector<double> rdm1Act(nAct2, 0.0);
+          if (ok) {
+            for (int32_t i = 0; i < nAct; ++i) {
+              for (int32_t j = 0; j < nAct; ++j) {
+                const size_t row = static_cast<size_t>(snap.activeIndices0[i]);
+                const size_t col = static_cast<size_t>(snap.activeIndices0[j]);
+                rdm1Act[static_cast<size_t>(i) * nAct + j] = rdm1Opt[row * snap.nMO + col];
+              }
+            }
+            for (double x : r2It->re) {
+              if (!std::isfinite(x)) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            const int32_t rdmRc = aim_wfn_set_active_2rdm(
+                ewfn,
+                static_cast<int32_t>(inactIdx.size()),
+                inactIdx.empty() ? nullptr : inactIdx.data(),
+                nAct,
+                snap.activeIndices0.data(),
+                snap.moPrimRe.data(),
+                rdm1Act.data(),
+                r2It->re.data());
+            if (rdmRc != AIM_OK) ok = false;
+          }
         }
       }
-      if (aim_mc_state_attach_electrons_wfn(mc, ewfn) != AIM_OK) ok = false;
+      if (ok && aim_mc_state_attach_electrons_wfn(mc, ewfn) != AIM_OK) ok = false;
     }
   }
 
