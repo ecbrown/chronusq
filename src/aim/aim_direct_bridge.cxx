@@ -132,141 +132,177 @@ bool runDirectMcAimAnalysis(
         ok = false;
       }
     }
-  } else if (!snap.isFourComp && snap.nElectrons > 0 &&
-             snap.nMO > 0 && snap.largePrims.nPrimitives > 0) {
-    const double *rdm1Opt = nullptr;
-    size_t nMO2 = 0;
-    if (static_cast<size_t>(snap.nMO) <= std::numeric_limits<size_t>::max() /
-                                         static_cast<size_t>(snap.nMO)) {
-      nMO2 = static_cast<size_t>(snap.nMO) * static_cast<size_t>(snap.nMO);
-      const auto r1It = std::find_if(
-          snap.oneRDMs.begin(), snap.oneRDMs.end(),
-          [](const RDM1Block &block) { return block.stateIndex0 == 0; });
-      if (r1It != snap.oneRDMs.end() && r1It->dimension == snap.nMO &&
-          r1It->re.size() == nMO2) {
-        bool validRdm1 = r1It->im.empty() || r1It->im.size() == nMO2;
-        for (double x : r1It->re) {
-          if (!std::isfinite(x)) {
-            validRdm1 = false;
-            break;
-          }
-        }
-        for (double x : r1It->im) {
-          if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
-            validRdm1 = false;
-            break;
-          }
-        }
-        if (validRdm1) rdm1Opt = r1It->re.data();
+  } else if (!snap.isFourComp && snap.nElectrons > 0 && snap.nMO > 0 &&
+             snap.largePrims.nPrimitives > 0) {
+    const bool hasDeterminantPair = !snap.isSpinor && !snap.isKSDFT &&
+                                    !snap.pairUnavailable &&
+                                    snap.twoRDMs.empty();
+    const bool loadDeterminantFromWfx =
+        hasDeterminantPair && !wfxPath4c.empty();
+    bool closedShellDeterminant = hasDeterminantPair && !snap.moOcc.empty();
+    for (double occ : snap.moOcc) {
+      if (!std::isfinite(occ) ||
+          (std::abs(occ) > 1.0e-6 && std::abs(occ - 2.0) > 1.0e-6)) {
+        closedShellDeterminant = false;
+        break;
       }
     }
-    double orthoErr = 0.0;
-    int32_t permRepaired = 0;
-    ewfn = aim_wfn_create_raw_prims(
-        snap.nAtoms,
-        snap.nuclearCharges.empty() ? nullptr : snap.nuclearCharges.data(),
-        snap.coordsBohr.empty() ? nullptr : snap.coordsBohr.data(),
-        snap.largePrims.nPrimitives,
-        snap.largePrims.centerIndex0.data(),
-        nullptr,
-        snap.largePrims.lxyz.data(),
-        snap.largePrims.exponents.data(),
-        snap.nMO,
-        snap.moOcc.empty() ? nullptr : snap.moOcc.data(),
-        snap.moPrimRe.empty() ? nullptr : snap.moPrimRe.data(),
-        rdm1Opt,
-        0,
-        &orthoErr,
-        &permRepaired,
-        &status);
-    if (!ewfn || status != AIM_OK) {
-      ok = false;
+
+    if (loadDeterminantFromWfx) {
+      /* The WFX carries Alpha/Beta orbital labels that the raw-primitive
+       * constructor does not. Its loader builds exact RHF and UHF determinant
+       * pairs. */
+      ewfn = aim_wfn_load_wfx(wfxPath4c.c_str(), &status);
+      int32_t xcTier = AIM_XC_UNAVAILABLE;
+      if (!ewfn || status != AIM_OK ||
+          aim_wfn_xc_info(ewfn, &xcTier, nullptr, nullptr) != AIM_OK ||
+          xcTier != AIM_XC_HF_EXCHANGE) {
+        ok = false;
+      }
     } else {
-      if (!snap.twoRDMs.empty()) {
-        const size_t nActSize = snap.activeIndices0.size();
-        const auto r2It = std::find_if(
-            snap.twoRDMs.begin(), snap.twoRDMs.end(),
-            [](const RDM2Block &block) { return block.stateIndex0 == 0; });
-        size_t nAct2 = 0;
-        size_t nAct4 = 0;
-        bool rdm2ImagIsZero = true;
-        if (r2It != snap.twoRDMs.end()) {
-          for (double x : r2It->im) {
+      const double *rdm1Opt = nullptr;
+      size_t nMO2 = 0;
+      if (static_cast<size_t>(snap.nMO) <=
+          std::numeric_limits<size_t>::max() / static_cast<size_t>(snap.nMO)) {
+        nMO2 = static_cast<size_t>(snap.nMO) * static_cast<size_t>(snap.nMO);
+        const auto r1It = std::find_if(
+            snap.oneRDMs.begin(), snap.oneRDMs.end(),
+            [](const RDM1Block &block) { return block.stateIndex0 == 0; });
+        if (r1It != snap.oneRDMs.end() && r1It->dimension == snap.nMO &&
+            r1It->re.size() == nMO2) {
+          bool validRdm1 = r1It->im.empty() || r1It->im.size() == nMO2;
+          for (double x : r1It->re) {
+            if (!std::isfinite(x)) {
+              validRdm1 = false;
+              break;
+            }
+          }
+          for (double x : r1It->im) {
             if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
-              rdm2ImagIsZero = false;
+              validRdm1 = false;
               break;
             }
           }
+          if (validRdm1)
+            rdm1Opt = r1It->re.data();
         }
-        bool validActive = nActSize > 0 &&
-                           nActSize <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
-                           nActSize == static_cast<size_t>(snap.nActive) &&
-                           nActSize <= std::numeric_limits<size_t>::max() / nActSize;
-        if (validActive) {
-          nAct2 = nActSize * nActSize;
-          validActive = nAct2 <= std::numeric_limits<size_t>::max() / nAct2;
-        }
-        if (validActive) nAct4 = nAct2 * nAct2;
-        if (!validActive || r2It == snap.twoRDMs.end() ||
-            r2It->nActive != static_cast<int32_t>(nActSize) ||
-            r2It->re.size() != nAct4 ||
-            (!r2It->im.empty() && r2It->im.size() != nAct4) ||
-            !rdm2ImagIsZero || !rdm1Opt || nMO2 == 0) {
-          ok = false;
-        } else {
-          const int32_t nAct = static_cast<int32_t>(nActSize);
-          std::vector<int32_t> inactIdx;
-          std::vector<uint8_t> seen(static_cast<size_t>(snap.nMO), 0u);
-          for (int32_t mo : snap.activeIndices0) {
-            if (mo < 0 || mo >= snap.nMO || seen[static_cast<size_t>(mo)] != 0u) {
-              ok = false;
-              break;
-            }
-            seen[static_cast<size_t>(mo)] = 1u;
-          }
-          for (int32_t p = 0; ok && p < snap.nMO; ++p) {
-            if (seen[static_cast<size_t>(p)] == 0u &&
-                p < static_cast<int32_t>(snap.moOcc.size()) && snap.moOcc[p] > 1.5)
-              inactIdx.push_back(p);
-          }
-          std::vector<double> rdm1Act(nAct2, 0.0);
-          if (ok) {
-            for (int32_t i = 0; i < nAct; ++i) {
-              for (int32_t j = 0; j < nAct; ++j) {
-                const size_t row = static_cast<size_t>(snap.activeIndices0[i]);
-                const size_t col = static_cast<size_t>(snap.activeIndices0[j]);
-                rdm1Act[static_cast<size_t>(i) * nAct + j] = rdm1Opt[row * snap.nMO + col];
-              }
-            }
-            for (double x : r2It->re) {
-              if (!std::isfinite(x)) {
-                ok = false;
+      }
+      double orthoErr = 0.0;
+      int32_t permRepaired = 0;
+      ewfn = aim_wfn_create_raw_prims(
+          snap.nAtoms,
+          snap.nuclearCharges.empty() ? nullptr : snap.nuclearCharges.data(),
+          snap.coordsBohr.empty() ? nullptr : snap.coordsBohr.data(),
+          snap.largePrims.nPrimitives, snap.largePrims.centerIndex0.data(),
+          nullptr, snap.largePrims.lxyz.data(),
+          snap.largePrims.exponents.data(), snap.nMO,
+          snap.moOcc.empty() ? nullptr : snap.moOcc.data(),
+          snap.moPrimRe.empty() ? nullptr : snap.moPrimRe.data(), rdm1Opt,
+          closedShellDeterminant ? 1 : 0, &orthoErr, &permRepaired, &status);
+      if (!ewfn || status != AIM_OK) {
+        ok = false;
+      } else {
+        if (!snap.twoRDMs.empty()) {
+          const size_t nActSize = snap.activeIndices0.size();
+          const auto r2It = std::find_if(
+              snap.twoRDMs.begin(), snap.twoRDMs.end(),
+              [](const RDM2Block &block) { return block.stateIndex0 == 0; });
+          size_t nAct2 = 0;
+          size_t nAct4 = 0;
+          bool rdm2ImagIsZero = true;
+          if (r2It != snap.twoRDMs.end()) {
+            for (double x : r2It->im) {
+              if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
+                rdm2ImagIsZero = false;
                 break;
               }
             }
           }
-          if (ok) {
-            const int32_t rdmRc = aim_wfn_set_active_2rdm(
-                ewfn,
-                static_cast<int32_t>(inactIdx.size()),
-                inactIdx.empty() ? nullptr : inactIdx.data(),
-                nAct,
-                snap.activeIndices0.data(),
-                snap.moPrimRe.data(),
-                rdm1Act.data(),
-                r2It->re.data());
-            if (rdmRc != AIM_OK) ok = false;
+          bool validActive =
+              nActSize > 0 &&
+              nActSize <=
+                  static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+              nActSize == static_cast<size_t>(snap.nActive) &&
+              nActSize <= std::numeric_limits<size_t>::max() / nActSize;
+          if (validActive) {
+            nAct2 = nActSize * nActSize;
+            validActive = nAct2 <= std::numeric_limits<size_t>::max() / nAct2;
+          }
+          if (validActive)
+            nAct4 = nAct2 * nAct2;
+          if (!validActive || r2It == snap.twoRDMs.end() ||
+              r2It->nActive != static_cast<int32_t>(nActSize) ||
+              r2It->re.size() != nAct4 ||
+              (!r2It->im.empty() && r2It->im.size() != nAct4) ||
+              !rdm2ImagIsZero || !rdm1Opt || nMO2 == 0) {
+            ok = false;
+          } else {
+            const int32_t nAct = static_cast<int32_t>(nActSize);
+            std::vector<int32_t> inactIdx;
+            std::vector<uint8_t> seen(static_cast<size_t>(snap.nMO), 0u);
+            for (int32_t mo : snap.activeIndices0) {
+              if (mo < 0 || mo >= snap.nMO ||
+                  seen[static_cast<size_t>(mo)] != 0u) {
+                ok = false;
+                break;
+              }
+              seen[static_cast<size_t>(mo)] = 1u;
+            }
+            for (int32_t p = 0; ok && p < snap.nMO; ++p) {
+              if (seen[static_cast<size_t>(p)] == 0u &&
+                  p < static_cast<int32_t>(snap.moOcc.size()) &&
+                  snap.moOcc[p] > 1.5)
+                inactIdx.push_back(p);
+            }
+            std::vector<double> rdm1Act(nAct2, 0.0);
+            if (ok) {
+              for (int32_t i = 0; i < nAct; ++i) {
+                for (int32_t j = 0; j < nAct; ++j) {
+                  const size_t row =
+                      static_cast<size_t>(snap.activeIndices0[i]);
+                  const size_t col =
+                      static_cast<size_t>(snap.activeIndices0[j]);
+                  rdm1Act[static_cast<size_t>(i) * nAct + j] =
+                      rdm1Opt[row * snap.nMO + col];
+                }
+              }
+              for (double x : r2It->re) {
+                if (!std::isfinite(x)) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (ok) {
+              const int32_t rdmRc = aim_wfn_set_active_2rdm(
+                  ewfn, static_cast<int32_t>(inactIdx.size()),
+                  inactIdx.empty() ? nullptr : inactIdx.data(), nAct,
+                  snap.activeIndices0.data(), snap.moPrimRe.data(),
+                  rdm1Act.data(), r2It->re.data());
+              if (rdmRc != AIM_OK)
+                ok = false;
+            }
           }
         }
       }
-      if (ok && aim_mc_state_attach_electrons_wfn(mc, ewfn) != AIM_OK) ok = false;
     }
+    if (ok && ewfn && hasDeterminantPair && !loadDeterminantFromWfx) {
+      int32_t xcTier = AIM_XC_UNAVAILABLE;
+      if (!closedShellDeterminant ||
+          aim_wfn_xc_info(ewfn, &xcTier, nullptr, nullptr) != AIM_OK ||
+          xcTier != AIM_XC_HF_EXCHANGE) {
+        ok = false;
+      }
+    }
+    if (ok && ewfn && aim_mc_state_attach_electrons_wfn(mc, ewfn) != AIM_OK)
+      ok = false;
   }
 
   for (size_t sIdx = 0; ok && sIdx < snap.quantumSpecies.size(); ++sIdx) {
     const auto &sp = snap.quantumSpecies[sIdx];
     int32_t stats = AIM_MC_FERMION;
-    if (sp.statistics == "BOSON") stats = AIM_MC_BOSON;
+    if (sp.statistics == "BOSON")
+      stats = AIM_MC_BOSON;
     else if (sp.statistics == "DISTINGUISHABLE") stats = AIM_MC_DISTINGUISHABLE;
 
     std::vector<int32_t> primTypes(static_cast<size_t>(sp.prims.nPrimitives), 1);
