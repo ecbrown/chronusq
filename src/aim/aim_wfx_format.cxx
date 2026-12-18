@@ -114,9 +114,9 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
     os << "<AIM State Identity Record>\n"
        << "<AIM State ID>\n " << record.stateId << "\n</AIM State ID>\n";
     if (!record.producer.empty())
-      os << "<AIM Producer>\n " << record.producer << "\n</AIM Producer>\n";
+      os << "<AIM Producer>\n " << boundedStateText(record.producer) << "\n</AIM Producer>\n";
     if (!record.method.empty())
-      os << "<AIM Method>\n " << record.method << "\n</AIM Method>\n";
+      os << "<AIM Method>\n " << boundedStateText(record.method) << "\n</AIM Method>\n";
     os << "<AIM State Solved>\n " << (record.solved ? 1 : 0) << "\n</AIM State Solved>\n"
        << "<AIM State Converged>\n " << (record.converged ? 1 : 0) << "\n</AIM State Converged>\n"
        << "<AIM State Selected>\n " << (record.selected ? 1 : 0) << "\n</AIM State Selected>\n"
@@ -129,9 +129,9 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
          << "\n</AIM Native Root Resolved>\n";
     }
     if (!record.symmetry.empty())
-      os << "<AIM State Symmetry>\n " << record.symmetry << "\n</AIM State Symmetry>\n";
+      os << "<AIM State Symmetry>\n " << boundedStateText(record.symmetry) << "\n</AIM State Symmetry>\n";
     if (!record.spinSector.empty())
-      os << "<AIM State Spin Sector>\n " << record.spinSector << "\n</AIM State Spin Sector>\n";
+      os << "<AIM State Spin Sector>\n " << boundedStateText(record.spinSector) << "\n</AIM State Spin Sector>\n";
     os << "<AIM Has State Multiplicity>\n " << (record.hasMultiplicity ? 1 : 0)
        << "\n</AIM Has State Multiplicity>\n";
     if (record.hasMultiplicity)
@@ -142,7 +142,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
       os << "<AIM State Spin Projection>\n " << std::setprecision(17) << std::scientific
          << record.spinProjection << "\n</AIM State Spin Projection>\n";
     if (!record.label.empty())
-      os << "<AIM State Label>\n " << record.label << "\n</AIM State Label>\n";
+      os << "<AIM State Label>\n " << boundedStateText(record.label) << "\n</AIM State Label>\n";
     os << "<AIM Has State Energy>\n " << (record.hasEnergy ? 1 : 0)
        << "\n</AIM Has State Energy>\n";
     if (record.hasEnergy)
@@ -153,7 +153,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
     if (record.hasEnsembleId)
       os << "<AIM Ensemble ID>\n " << record.ensembleId << "\n</AIM Ensemble ID>\n";
     if (!record.ensembleLabel.empty())
-      os << "<AIM Ensemble Label>\n " << record.ensembleLabel << "\n</AIM Ensemble Label>\n";
+      os << "<AIM Ensemble Label>\n " << boundedStateText(record.ensembleLabel) << "\n</AIM Ensemble Label>\n";
     os << "<AIM Has Ensemble Member>\n " << (record.hasEnsembleMember ? 1 : 0)
        << "\n</AIM Has Ensemble Member>\n";
     if (record.hasEnsembleMember)
@@ -165,7 +165,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
       os << "<AIM Ensemble Weight>\n " << std::setprecision(17) << std::scientific
          << record.ensembleWeight << "\n</AIM Ensemble Weight>\n";
     if (!record.dataStatus.empty())
-      os << "<AIM State Data Status>\n " << record.dataStatus << "\n</AIM State Data Status>\n";
+      os << "<AIM State Data Status>\n " << boundedStateText(record.dataStatus) << "\n</AIM State Data Status>\n";
     for (const auto &link : record.links) {
       os << "<AIM RDM Block Link>\n"
          << "<AIM RDM Record ID>\n " << link.recordId << "\n</AIM RDM Record ID>\n"

@@ -93,10 +93,36 @@ std::string stateSpinSector(const WavefunctionSnapshot &snap) {
   return "N_alpha=" + std::to_string(snap.nAlpha) + ";N_beta=" + std::to_string(snap.nBeta);
 }
 
+/* Longest state-identity text AIM accepts (kStateTextCap includes the terminator). */
+constexpr size_t kStateTextMax = kStateTextCap - 1u;
+
+void boundStateText(std::string &text) {
+  if (text.size() > kStateTextMax) text.resize(kStateTextMax);
+}
+
+/* Append a note to a state's free-text status, never past kStateTextMax bytes: a longer text makes
+ * AIM reject the file. When a note does not fit, the status ends with an explicit omission marker. */
 void appendDataStatus(StateIdentityRecord &record, const std::string &status) {
   if (status.empty()) return;
-  if (!record.dataStatus.empty()) record.dataStatus += "; ";
-  record.dataStatus += status;
+  const std::string omitted = "additional state details omitted";
+  if (record.dataStatus.find(omitted) != std::string::npos) return;
+  if (record.dataStatus.size() > kStateTextMax) {
+    record.dataStatus = omitted;
+    return;
+  }
+  const size_t separatorLength = record.dataStatus.empty() ? 0u : 2u;
+  if (record.dataStatus.size() + separatorLength <= kStateTextMax &&
+      status.size() <= kStateTextMax - record.dataStatus.size() - separatorLength) {
+    if (separatorLength != 0u) record.dataStatus += "; ";
+    record.dataStatus += status;
+    return;
+  }
+  if (record.dataStatus.empty() ||
+      record.dataStatus.size() + 2u + omitted.size() > kStateTextMax) {
+    record.dataStatus = omitted;
+  } else {
+    record.dataStatus += "; " + omitted;
+  }
 }
 
 std::string correlatedDensityKind(const ExportMetadata &meta) {
@@ -168,6 +194,13 @@ bool validateStateTwoRDM(RDM2Block &block, double activeElectrons) {
 
 void appendStateIdentity(WavefunctionSnapshot &snap, StateIdentityRecord record) {
   if (record.stateId < 0) return;
+  boundStateText(record.producer);
+  boundStateText(record.method);
+  boundStateText(record.symmetry);
+  boundStateText(record.spinSector);
+  boundStateText(record.label);
+  boundStateText(record.ensembleLabel);
+  boundStateText(record.dataStatus);
   const auto existing = std::find_if(
       snap.stateIdentities.begin(), snap.stateIdentities.end(),
       [&record](const StateIdentityRecord &candidate) {

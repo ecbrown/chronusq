@@ -26,7 +26,9 @@
 #include <aim/aim_h5_writer.h>
 #include "aim_pair_reconstruction.hpp"
 
+#include <array>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace ChronusQ {
@@ -187,6 +189,8 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
 
   std::vector<std::vector<cq_aimh5_rdm_link>> stateLinks(snap.stateIdentities.size());
   std::vector<cq_aimh5_state_identity> stateIdentities(snap.stateIdentities.size());
+  /* AIM refuses a state record whose free text exceeds its field capacity; write bounded copies. */
+  std::vector<std::array<std::string, 7>> stateText(snap.stateIdentities.size());
   for (size_t i = 0; i < snap.stateIdentities.size(); ++i) {
     const auto &src = snap.stateIdentities[i];
     auto &dst = stateIdentities[i];
@@ -201,13 +205,17 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
       link.storage = sourceLink.storage.c_str();
     }
     dst.state_id = src.stateId;
-    dst.producer = src.producer.c_str();
-    dst.method = src.method.c_str();
-    dst.symmetry = src.symmetry.c_str();
-    dst.spin_sector = src.spinSector.c_str();
-    dst.label = src.label.c_str();
-    dst.ensemble_label = src.ensembleLabel.c_str();
-    dst.data_status = src.dataStatus.c_str();
+    stateText[i] = {boundedStateText(src.producer), boundedStateText(src.method),
+                    boundedStateText(src.symmetry), boundedStateText(src.spinSector),
+                    boundedStateText(src.label), boundedStateText(src.ensembleLabel),
+                    boundedStateText(src.dataStatus)};
+    dst.producer = stateText[i][0].c_str();
+    dst.method = stateText[i][1].c_str();
+    dst.symmetry = stateText[i][2].c_str();
+    dst.spin_sector = stateText[i][3].c_str();
+    dst.label = stateText[i][4].c_str();
+    dst.ensemble_label = stateText[i][5].c_str();
+    dst.data_status = stateText[i][6].c_str();
     dst.has_native_root = src.hasNativeRoot ? 1 : 0;
     dst.native_root = src.nativeRoot;
     dst.native_root_index_base = src.nativeRootIndexBase;

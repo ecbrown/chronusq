@@ -38,6 +38,8 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+static_assert(ChronusQ::aim::kStateTextCap == AIM_WFX_STATE_TEXT_CAP,
+              "state identity text bound must match the vendored AIM header");
 #endif
 
 namespace ChronusQ {

@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -306,6 +307,27 @@ TEST(AIM_EXPORT_STATE_CATALOG, preserves_sparse_root_ids_weights_and_rank_local_
   EXPECT_EQ(root1.find("<AIM State Symmetry>"), std::string::npos);
   EXPECT_NE(root1.find("symmetry/irrep unresolved"), std::string::npos);
 }
+TEST(AIM_EXPORT_STATE_CATALOG, bounds_state_text_to_the_aim_field_capacity_in_wfx) {
+  auto snap = makeSparseStateSnapshot();
+  ASSERT_FALSE(snap.stateIdentities.empty());
+  const int64_t id = snap.stateIdentities.front().stateId;
+  const std::string tooLong(300, 'x');
+  snap.stateIdentities.front().dataStatus = tooLong;
+  snap.stateIdentities.front().label = tooLong;
+  snap.stateIdentities.front().spinSector = tooLong;
+  const std::string record = stateRecord(formatWfxString(snap), id);
+  ASSERT_FALSE(record.empty());
+  for (const char *tag : {"AIM State Data Status", "AIM State Label", "AIM State Spin Sector"}) {
+    const std::string open = std::string("<") + tag + ">\n ";
+    const size_t begin = record.find(open);
+    ASSERT_NE(begin, std::string::npos) << tag;
+    const size_t value = begin + open.size();
+    const size_t end = record.find('\n', value);
+    ASSERT_NE(end, std::string::npos) << tag;
+    EXPECT_EQ(end - value, kStateTextCap - 1u) << tag;
+  }
+}
+
 #endif
 
 #if defined(CQ_ENABLE_AIM_H5)
@@ -388,5 +410,37 @@ TEST(AIM_EXPORT_STATE_CATALOG, writes_matching_state_and_tensor_links_to_aimh5) 
   std::string basisId;
   ASSERT_TRUE(readH5String(axis.id, "basis_id", basisId));
   EXPECT_EQ(basisId, "chronusq_electron_active_orbitals");
+}
+
+TEST(AIM_EXPORT_STATE_CATALOG, bounds_state_text_to_the_aim_field_capacity_in_aimh5) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_state_text_bound.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  struct RemoveFile {
+    std::string path;
+    ~RemoveFile() {
+      std::error_code ignored;
+      std::filesystem::remove(path, ignored);
+    }
+  } cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  ASSERT_FALSE(snap.stateIdentities.empty());
+  const int64_t id = snap.stateIdentities.front().stateId;
+  snap.stateIdentities.front().dataStatus = std::string(300, 'x');
+  snap.stateIdentities.front().label = std::string(300, 'y');
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  char name[96];
+  std::snprintf(name, sizeof(name), "/rdm/state_catalog/state_%020lld", static_cast<long long>(id));
+  H5Handle state(H5Gopen2(file.id, name, H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(state.id, 0);
+  std::string status, label;
+  ASSERT_TRUE(readH5String(state.id, "data_status", status));
+  ASSERT_TRUE(readH5String(state.id, "label", label));
+  EXPECT_EQ(status.size(), kStateTextCap - 1u);
+  EXPECT_EQ(label.size(), kStateTextCap - 1u);
 }
 #endif

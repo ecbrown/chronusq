@@ -24,6 +24,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -37,6 +38,17 @@ namespace ChronusQ {
   struct EMPerturbation;
 
   namespace aim {
+
+    /* Capacity, including the terminator, of each free-text field of an AIM state identity
+     * (AIM_WFX_STATE_TEXT_CAP). AIM refuses the whole file when one field is longer, so every
+     * such field is bounded to kStateTextCap - 1 bytes. aim_direct_bridge.cxx checks the value
+     * against the vendored AIM header. */
+    inline constexpr std::size_t kStateTextCap = 128;
+
+    /* The text as AIM will accept it: truncated to kStateTextCap - 1 bytes. */
+    inline std::string boundedStateText(const std::string &text) {
+      return text.size() < kStateTextCap ? text : text.substr(0, kStateTextCap - 1u);
+    }
 
     struct UnrolledPrimitives {
       int32_t nPrimitives = 0;
