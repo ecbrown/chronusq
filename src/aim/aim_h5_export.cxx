@@ -92,6 +92,26 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   std::vector<int32_t> llx, lly, llz, slx, sly, slz;
   d.small_basis_provenance = snap.smallBasisProvenance.empty()
       ? nullptr : snap.smallBasisProvenance.c_str();
+
+  // Native two-electron operator and energy manifest
+  if (snap.nativeOperator.present && snap.isFourComp) {
+    d.has_two_electron_integral_classes = 1;
+    for (size_t k = 0; k < 4; ++k) d.two_electron_integral_classes[k] = snap.nativeOperator.classes[k];
+    d.small_small_model = snap.nativeOperator.smallSmallModel.c_str();
+  }
+  std::vector<const char *> nativeTermNames;
+  std::vector<double> nativeTermValues;
+  if (snap.nativeEnergy.present && !snap.nativeEnergy.terms.empty()) {
+    for (const auto &term : snap.nativeEnergy.terms) {
+      nativeTermNames.push_back(term.name.c_str());
+      nativeTermValues.push_back(term.value);
+    }
+    d.n_native_energy_terms = static_cast<int32_t>(nativeTermNames.size());
+    d.native_energy_state = snap.nativeEnergy.state.c_str();
+    d.native_energy_identity = snap.nativeEnergy.identity.c_str();
+    d.native_energy_term_names = nativeTermNames.data();
+    d.native_energy_term_values = nativeTermValues.data();
+  }
   splitLxyz(snap.largePrims, llx, lly, llz);
   d.n_prim_l = snap.largePrims.nPrimitives;
   d.l_center0 = snap.largePrims.centerIndex0.empty() ? nullptr : snap.largePrims.centerIndex0.data();

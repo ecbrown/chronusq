@@ -1,0 +1,192 @@
+/*
+ *  This file is part of the Chronus Quantum (ChronusQ) software package
+ *
+ *  Copyright (C) 2014-2026 Li Research Group (University of Washington)
+ *  Copyright (C) 2026 Eric Brown
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+#pragma once
+
+/*
+ * Description of the native two-electron operator and of the native energy of an exported state,
+ * in the terms AIM-WFX-3.0 uses (<AIM Two-Electron Integral Classes>, <AIM Small-Small Model>,
+ * <AIM Native Energy Terms>). A consumer that evaluates "the same operator" needs both: which
+ * integral classes the SCF kept, and how the reported total splits into terms.
+ */
+
+#include <aim/aim_export.hpp>
+#include <basisset/basisset_def.hpp>
+#include <hamiltonianoptions.hpp>
+#include <particleintegrals/twopints.hpp>
+#include <particleintegrals/twopints/incore4indexreleri.hpp>
+#include <particleintegrals/twopints/incoreritpi.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace ChronusQ::aim {
+
+/* Label written to <Relativistic Hamiltonian>, and the integral-class record that goes with it. */
+struct FourComponentOperator {
+  std::string label;
+  NativeOperatorRecord record;
+};
+
+/* The label ChronusQ has always written: it looks at the Gaunt and gauge terms only. */
+inline std::string legacyFourComponentLabel(const HamiltonianOptions &h) {
+  if (h.SpinFree && !h.BareCoulomb &&
+      (h.DiracCoulomb || h.DiracCoulombSSSS || h.Gaunt || h.Gauge))
+    return "SF-DYALL";
+  if (h.Gaunt && h.Gauge) return "4C-DCB";
+  if (h.Gaunt) return "4C-DCG";
+  return "4C-DC";
+}
+
+/* Classify the two-electron operator of a four-component SCF.
+ *
+ * The record is exported only when the operator is exactly a union of the four classes AIM can
+ * evaluate: (LL|LL) bare Coulomb always, (LL|SS) when Dirac-Coulomb is on, (SS|SS) when SSSS is on,
+ * Gaunt when Gaunt is on (with the gauge term, Breit: label 4C-DCB), each in full (type All, no
+ * three/two/one-center or atomic-mean-field approximation, unit scale). Any other choice (a spin-free
+ * or spin-dependent part only, an approximation, a scaled Gaunt or gauge term, a gauge term without
+ * Gaunt, no bare (LL|LL) term, a non-default kinetic balance, one-center exchange) is not expressible
+ * in the four flags, so no record is written and the label becomes 4C-OTHER (SF-DYALL for the
+ * spin-free Dyall form): a consumer must not evaluate it as Dirac-Coulomb. Kohn-Sham states keep the
+ * legacy label and carry no record because the exchange-correlation functional is not an integral class. */
+inline FourComponentOperator describeFourComponentOperator(const HamiltonianOptions &h) {
+  FourComponentOperator op;
+  op.label = legacyFourComponentLabel(h);
+
+  if (h.dksType != DKS_TYPE::OFF) {
+    op.record.withheldReason = "Kohn-Sham state: the exchange-correlation functional is not an integral class";
+    return op;
+  }
+
+  std::vector<std::string> inexact;
+  auto partial = [](bool on, TYPE_4C type, APPROXIMATION_TYPE_4C approx, double scale) {
+    return on && (type != TYPE_4C::All || approx != APPROXIMATION_TYPE_4C::None || scale != 1.0);
+  };
+  // ChronusQ derives SpinFree from the terms (all active two-electron terms are spin-free); with only
+  // the bare Coulomb term it is true and the operator is still exact. A spin-free flag next to terms
+  // that were not reduced to their spin-free part cannot come from an input deck and is not trusted.
+  if (h.SpinFree && (h.DiracCoulomb || h.DiracCoulombSSSS || h.Gaunt || h.Gauge))
+    inexact.push_back("spin-free option");
+  if (!h.BareCoulomb) inexact.push_back("no bare (LL|LL) term");
+  if (partial(h.DiracCoulomb, h.DiracCoulombType, h.DiracCoulombApproximationType, 1.0))
+    inexact.push_back("partial or approximated (LL|SS)");
+  if (partial(h.DiracCoulombSSSS, h.SSSSType, h.SSSSApproximationType, 1.0))
+    inexact.push_back("partial or approximated (SS|SS)");
+  if (partial(h.Gaunt, h.GauntType, h.GauntApproximationType, h.GauntScale))
+    inexact.push_back("partial, approximated or scaled Gaunt");
+  if (partial(h.Gauge, h.GaugeType, h.GaugeApproximationType, h.GaugeScale))
+    inexact.push_back("partial, approximated or scaled gauge");
+  if (h.Gauge && !h.Gaunt) inexact.push_back("gauge term without Gaunt");
+  if (h.kineticBalance != RKBPauli) inexact.push_back("kinetic balance other than RKB-Pauli");
+  if (h.oneCenterK) inexact.push_back("one-center exchange");
+
+  if (!inexact.empty()) {
+    if (op.label != "SF-DYALL") op.label = "4C-OTHER";
+    for (size_t i = 0; i < inexact.size(); ++i) {
+      if (i) op.record.withheldReason += "; ";
+      op.record.withheldReason += inexact[i];
+    }
+    return op;
+  }
+
+  op.record.present = true;
+  op.record.classes = {1, h.DiracCoulomb ? 1 : 0, h.DiracCoulombSSSS ? 1 : 0, h.Gaunt ? 1 : 0};
+  op.record.smallSmallModel = "NONE";
+  return op;
+}
+
+/* True when the two-electron integrals the SCF contracted are resolution-of-identity or Cholesky
+ * approximations, so that an evaluation with exact integrals cannot reproduce the native energy.
+ * For the four-component integral set the (LL|LL), (LL|SS) and (SS|SS) classes are looked at
+ * separately. Complex integrals (GIAO) have no approximate form. */
+template <typename IntsT>
+bool usesApproximateTwoElectronIntegrals(const std::shared_ptr<TwoPInts<IntsT>> &tpi) {
+  if constexpr (std::is_same_v<IntsT, double>) {
+    if (!tpi) return false;
+    if (std::dynamic_pointer_cast<InCoreRITPI<double>>(tpi)) return true;
+    if (const auto rel = std::dynamic_pointer_cast<InCoreRelERI<double>>(tpi)) {
+      if (std::dynamic_pointer_cast<InCoreRITPI<double>>(rel->LLLL_term())) return true;
+      if (std::dynamic_pointer_cast<IncoreDCRITPIList<double>>(rel->DC_terms())) return true;
+      if (std::dynamic_pointer_cast<IncoreSSSSRITPIList<double>>(rel->SSSS_terms())) return true;
+    }
+  }
+  return false;
+}
+
+/* Why the one-electron operator of this SCF is not kinetic energy plus nuclear attraction (what a
+ * consumer evaluating the one-electron energy assumes), or an empty string when it is. */
+inline std::string nonStandardOneElectronOperator(const HamiltonianOptions &h) {
+  if (h.x2cType != X2C_TYPE::OFF) return "X2C one-electron operator";
+  if (h.PerturbativeScalarRelativity) return "perturbative scalar-relativistic one-electron correction";
+  if (h.PerturbativeSpinOrbit) return "perturbative spin-orbit one-electron correction";
+  return {};
+}
+
+/* Longest names and texts AIM-WFX-3.0 readers keep. */
+inline constexpr size_t kNativeTermNameMax = 31;
+inline constexpr size_t kNativeStateMax = 31;
+inline constexpr size_t kNativeIdentityMax = 255;
+inline constexpr size_t kNativeTermsMax = 32;
+
+/* Build the manifest of a state from its terms (everything but the total). The manifest is present
+ * only if the terms are finite, correctly named, fit AIM's limits and add up to the reported total;
+ * otherwise withheldReason says what failed, and nothing is written. */
+inline NativeEnergyManifest makeNativeEnergyManifest(
+    const std::string &state, const std::vector<NativeEnergyTerm> &parts, double reportedTotal) {
+  NativeEnergyManifest m;
+  auto fail = [&m](const std::string &why) { m.present = false; m.withheldReason = why; return m; };
+
+  if (state.empty() || state.size() > kNativeStateMax ||
+      std::any_of(state.begin(), state.end(), [](unsigned char c) { return std::isspace(c); }))
+    return fail("invalid state label");
+  if (!std::isfinite(reportedTotal)) return fail("reported total energy is not finite");
+  if (parts.empty() || parts.size() + 1u > kNativeTermsMax) return fail("unsupported number of energy terms");
+
+  double sum = 0.0;
+  std::string identity = "total = ";
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const auto &t = parts[i];
+    if (t.name.empty() || t.name.size() > kNativeTermNameMax || t.name == "total" ||
+        t.name == "STATE" || t.name == "IDENTITY" ||
+        std::any_of(t.name.begin(), t.name.end(), [](unsigned char c) { return std::isspace(c); }))
+      return fail("invalid energy term name '" + t.name + "'");
+    if (!std::isfinite(t.value)) return fail("energy term " + t.name + " is not finite");
+    sum += t.value;
+    if (i) identity += " + ";
+    identity += t.name;
+  }
+  if (identity.size() > kNativeIdentityMax) return fail("energy identity is too long");
+  if (std::abs(sum - reportedTotal) > 1.0e-10 * std::max(1.0, std::abs(reportedTotal)))
+    return fail("the energy terms do not add up to the reported total energy");
+
+  m.present = true;
+  m.state = state;
+  m.identity = identity;
+  m.terms.push_back({"total", reportedTotal});
+  for (const auto &t : parts) m.terms.push_back(t);
+  return m;
+}
+
+} // namespace ChronusQ::aim

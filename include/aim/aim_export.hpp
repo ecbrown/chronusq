@@ -165,6 +165,33 @@ namespace ChronusQ {
       int32_t maxElec   = 0;
     };
 
+    /* Two-electron operator of a four-component SCF in the vocabulary of AIM-WFX-3.0
+     * <AIM Two-Electron Integral Classes> and <AIM Small-Small Model>. The classes are the
+     * integral classes the SCF kept: (LL|LL), the cross class (LL|SS) ("SL"), (SS|SS), and the
+     * Gaunt interaction. ChronusQ never replaces dropped (SS|SS) integrals by a model. */
+    struct NativeOperatorRecord {
+      bool present = false;                       // a description is exported
+      std::array<int32_t, 4> classes{1, 0, 0, 0}; // LL, SL, SS, Gaunt (each 0 or 1)
+      std::string smallSmallModel = "NONE";
+      std::string withheldReason;                 // why no description is exported (not written)
+    };
+
+    struct NativeEnergyTerm {
+      std::string name;   // at most 31 bytes, no blanks
+      double value = 0.0; // hartree
+    };
+
+    /* The host's own decomposition of the total energy of the exported state
+     * (<AIM Native Energy Terms>): total = sum of the other terms. Present only for the state the
+     * energy belongs to and only when the terms add up to the reported total. */
+    struct NativeEnergyManifest {
+      bool present = false;
+      std::string state;                   // one token of at most 31 bytes
+      std::string identity;                // "total = a + b + ...", at most 255 bytes
+      std::vector<NativeEnergyTerm> terms; // "total" first
+      std::string withheldReason;          // why no manifest is exported (not written)
+    };
+
     struct WavefunctionSnapshot {
       std::string title = "ChronusQ Calculation";
       std::string sourceFormat = "AIM-WFX-3.0";
@@ -244,6 +271,10 @@ namespace ChronusQ {
       bool fullPairReconstructionSupported = false;
       std::string rhfDeterminant1RdmUnavailableReason;
       std::string rhfDeterminant2RdmUnavailableReason;
+
+      // Native two-electron operator (four-component only) and native energy manifest
+      NativeOperatorRecord nativeOperator;
+      NativeEnergyManifest nativeEnergy;
 
       // GAS metadata
       std::vector<GASSubspaceExport> gasSpaces;

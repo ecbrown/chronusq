@@ -65,6 +65,7 @@ add_cq_test(FourC_CASSCF_READCI   mcscftest "FourC_CASSCF_READCI.*")
 add_cq_test(NEO_CASCI             mcscftest "NEO_CASCI.*")
 if(CQ_ENABLE_AIM_WFX OR CQ_ENABLE_AIM_H5)
   add_cq_test(AIM_EXPORT_STATE_CATALOG mcscftest "AIM_EXPORT_STATE_CATALOG.*")
+  add_cq_test(AIM_EXPORT_NATIVE_OPERATOR mcscftest "AIM_EXPORT_NATIVE_OPERATOR.*")
 endif()
 
 # RAS test

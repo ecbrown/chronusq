@@ -428,6 +428,29 @@ void emitEMBlocks(std::ostringstream &os, const WavefunctionSnapshot &snap) {
     writeRealArray(os, "Nuclear Velocities AU", snap.nuclearVelocitiesAU, 3);
 }
 
+/* <AIM Native Energy Terms>: the host's decomposition of the total energy of the exported state. */
+void writeNativeEnergyTerms(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  const NativeEnergyManifest &m = snap.nativeEnergy;
+  if (!m.present || m.terms.empty()) return;
+  os << "<AIM Native Energy Terms>\n STATE " << m.state << "\n IDENTITY " << m.identity << "\n";
+  for (const auto &term : m.terms) {
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.16e", term.value);
+    os << " " << term.name << " " << value << "\n";
+  }
+  os << "</AIM Native Energy Terms>\n";
+}
+
+/* <AIM Two-Electron Integral Classes> (LL SL SS Gaunt) and <AIM Small-Small Model> of a
+ * four-component SCF, written inside the relativistic block. */
+void writeNativeOperator(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  const NativeOperatorRecord &op = snap.nativeOperator;
+  if (!op.present) return;
+  os << "<AIM Two-Electron Integral Classes>\n " << op.classes[0] << " " << op.classes[1] << " "
+     << op.classes[2] << " " << op.classes[3] << "\n</AIM Two-Electron Integral Classes>\n"
+     << "<AIM Small-Small Model>\n " << op.smallSmallModel << "\n</AIM Small-Small Model>\n";
+}
+
 std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
   const bool pairDataExpected = snap.nActive > 0 || !snap.twoRDMs.empty();
   const bool selectedScalarPairCertified = snap.nC == 1 &&
@@ -550,9 +573,11 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
          << "\n</reconstruction>\n</AIM Active 2-RDM Provenance>\n";
     }
   }
+  writeNativeEnergyTerms(os, snap);
   if (snap.isSpinor) {
     os << "<Relativistic 4c and X2C Spinor Blocks>\n</Relativistic 4c and X2C Spinor Blocks>\n";
     os << "<Relativistic Hamiltonian>\n " << snap.relHamiltonian << "\n</Relativistic Hamiltonian>\n";
+    writeNativeOperator(os, snap);
     os << "<Speed of Light au>\n " << std::setprecision(16) << std::scientific
        << snap.speedOfLightAU << "\n</Speed of Light au>\n";
     os << "<Nuclear Charge Distribution>\n " << snap.nuclearChargeModel << "\n</Nuclear Charge Distribution>\n";

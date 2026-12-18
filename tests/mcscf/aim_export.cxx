@@ -16,11 +16,15 @@
 
 #include <aim/aim_export.hpp>
 #include <chronusq_config.hpp>
+#include "../../src/aim/aim_native_operator.hpp"
 #include "../../src/aim/aim_pair_reconstruction.hpp"
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -442,5 +446,347 @@ TEST(AIM_EXPORT_STATE_CATALOG, bounds_state_text_to_the_aim_field_capacity_in_ai
   ASSERT_TRUE(readH5String(state.id, "label", label));
   EXPECT_EQ(status.size(), kStateTextCap - 1u);
   EXPECT_EQ(label.size(), kStateTextCap - 1u);
+}
+#endif
+
+// ---------------------------------------------------------------------------------------
+// Native two-electron operator description and native energy manifest
+// ---------------------------------------------------------------------------------------
+
+namespace {
+
+using ChronusQ::APPROXIMATION_TYPE_4C;
+using ChronusQ::DKS_TYPE;
+using ChronusQ::HamiltonianOptions;
+using ChronusQ::TYPE_4C;
+
+// The options the input parser builds. Like the parser, derive SpinFree: it is true when no
+// two-electron term beyond the bare Coulomb one is active.
+HamiltonianOptions fourComponentDeck(bool dirac, bool ssss, bool gaunt, bool gauge) {
+  HamiltonianOptions h;
+  h.DiracCoulomb = dirac;
+  h.DiracCoulombSSSS = ssss;
+  h.Gaunt = gaunt;
+  h.Gauge = gauge;
+  h.SpinFree = !(dirac || ssss || gaunt || gauge);
+  return h;
+}
+
+using Classes = std::array<int32_t, 4>;
+
+void expectExactOperator(const HamiltonianOptions &h, const char *label, const Classes &classes,
+                         const char *what) {
+  const FourComponentOperator op = describeFourComponentOperator(h);
+  EXPECT_EQ(op.label, label) << what;
+  ASSERT_TRUE(op.record.present) << what << ": " << op.record.withheldReason;
+  EXPECT_EQ(op.record.classes, classes) << what;
+  EXPECT_EQ(op.record.smallSmallModel, "NONE") << what;
+}
+
+void expectWithheldOperator(const HamiltonianOptions &h, const char *label, const char *what) {
+  const FourComponentOperator op = describeFourComponentOperator(h);
+  EXPECT_EQ(op.label, label) << what;
+  EXPECT_FALSE(op.record.present) << what;
+  EXPECT_FALSE(op.record.withheldReason.empty()) << what;
+}
+
+std::string between(const std::string &text, const std::string &open, const std::string &close) {
+  const size_t begin = text.find(open);
+  if (begin == std::string::npos) return {};
+  const size_t end = text.find(close, begin + open.size());
+  if (end == std::string::npos) return {};
+  return text.substr(begin + open.size(), end - begin - open.size());
+}
+
+NativeEnergyManifest waterLikeManifest() {
+  return makeNativeEnergyManifest(
+      "SCF",
+      {{"nuclear_repulsion", 9.25}, {"one_electron", -123.5}, {"two_electron", 38.5},
+       {"exchange_correlation", 0.0}},
+      9.25 - 123.5 + 38.5);
+}
+
+} // namespace
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, describes_the_integral_classes_each_four_component_deck_keeps) {
+  expectExactOperator(fourComponentDeck(false, false, false, false), "4C-DC", {1, 0, 0, 0},
+                      "bare Coulomb (LL|LL) only, for which ChronusQ sets the derived spin-free flag");
+  expectExactOperator(fourComponentDeck(true, false, false, false), "4C-DC", {1, 1, 0, 0},
+                      "Dirac-Coulomb without (SS|SS)");
+  expectExactOperator(fourComponentDeck(true, true, false, false), "4C-DC", {1, 1, 1, 0},
+                      "Dirac-Coulomb with (SS|SS)");
+  expectExactOperator(fourComponentDeck(true, true, true, false), "4C-DCG", {1, 1, 1, 1},
+                      "Dirac-Coulomb-Gaunt");
+  expectExactOperator(fourComponentDeck(true, false, true, false), "4C-DCG", {1, 1, 0, 1},
+                      "Dirac-Coulomb-Gaunt without (SS|SS)");
+  expectExactOperator(fourComponentDeck(true, true, true, true), "4C-DCB", {1, 1, 1, 1},
+                      "Dirac-Coulomb-Breit");
+  expectExactOperator(fourComponentDeck(false, true, false, false), "4C-DC", {1, 0, 1, 0},
+                      "(SS|SS) without (LL|SS): described as it is");
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, withholds_the_description_of_operators_the_four_flags_cannot_express) {
+  expectWithheldOperator(fourComponentDeck(true, true, false, true), "4C-OTHER", "gauge term without Gaunt");
+
+  HamiltonianOptions spinFree = fourComponentDeck(true, true, false, false);
+  spinFree.SpinFree = true;
+  expectWithheldOperator(spinFree, "4C-OTHER", "spin-free option next to unreduced terms");
+  spinFree.BareCoulomb = false;
+  expectWithheldOperator(spinFree, "SF-DYALL", "spin-free Dyall form keeps its label");
+
+  HamiltonianOptions noBare = fourComponentDeck(true, true, false, false);
+  noBare.BareCoulomb = false;
+  expectWithheldOperator(noBare, "4C-OTHER", "no bare (LL|LL) term");
+
+  HamiltonianOptions part = fourComponentDeck(true, true, false, false);
+  part.DiracCoulombType = TYPE_4C::SpinFree;
+  expectWithheldOperator(part, "4C-OTHER", "spin-free part of (LL|SS)");
+
+  HamiltonianOptions approx = fourComponentDeck(true, true, false, false);
+  approx.DiracCoulombApproximationType = APPROXIMATION_TYPE_4C::AtomicMeanField;
+  expectWithheldOperator(approx, "4C-OTHER", "atomic-mean-field (LL|SS)");
+
+  HamiltonianOptions ssApprox = fourComponentDeck(true, true, false, false);
+  ssApprox.SSSSApproximationType = APPROXIMATION_TYPE_4C::TwoCenter;
+  expectWithheldOperator(ssApprox, "4C-OTHER", "two-center (SS|SS)");
+
+  HamiltonianOptions gauntApprox = fourComponentDeck(true, true, true, false);
+  gauntApprox.GauntApproximationType = APPROXIMATION_TYPE_4C::ThreeCenter;
+  expectWithheldOperator(gauntApprox, "4C-OTHER", "three-center Gaunt");
+
+  HamiltonianOptions scaled = fourComponentDeck(true, true, true, false);
+  scaled.GauntScale = 0.5;
+  expectWithheldOperator(scaled, "4C-OTHER", "scaled Gaunt");
+
+  HamiltonianOptions gaugeType = fourComponentDeck(true, true, true, true);
+  gaugeType.GaugeType = TYPE_4C::SpinDependent;
+  expectWithheldOperator(gaugeType, "4C-OTHER", "spin-dependent gauge term");
+
+  HamiltonianOptions oneCenterK = fourComponentDeck(true, true, false, false);
+  oneCenterK.oneCenterK = true;
+  expectWithheldOperator(oneCenterK, "4C-OTHER", "one-center exchange");
+
+  HamiltonianOptions dks = fourComponentDeck(true, true, true, false);
+  dks.dksType = DKS_TYPE::FULL;
+  expectWithheldOperator(dks, "4C-DCG", "Kohn-Sham keeps the legacy label and has no class description");
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, builds_the_energy_manifest_only_from_terms_that_add_up) {
+  const NativeEnergyManifest m = waterLikeManifest();
+  ASSERT_TRUE(m.present) << m.withheldReason;
+  EXPECT_EQ(m.state, "SCF");
+  EXPECT_EQ(m.identity,
+            "total = nuclear_repulsion + one_electron + two_electron + exchange_correlation");
+  ASSERT_EQ(m.terms.size(), 5u);
+  EXPECT_EQ(m.terms[0].name, "total");
+  EXPECT_DOUBLE_EQ(m.terms[0].value, 9.25 - 123.5 + 38.5);
+  EXPECT_EQ(m.terms[1].name, "nuclear_repulsion");
+  EXPECT_EQ(m.terms[4].name, "exchange_correlation");
+
+  const auto reject = [](const std::string &state, std::vector<NativeEnergyTerm> parts, double total,
+                         const char *what) {
+    const NativeEnergyManifest r = makeNativeEnergyManifest(state, parts, total);
+    EXPECT_FALSE(r.present) << what;
+    EXPECT_TRUE(r.terms.empty()) << what;
+    EXPECT_FALSE(r.withheldReason.empty()) << what;
+  };
+  reject("SCF", {{"a", 1.0}, {"b", 2.0}}, 3.1, "terms that do not add up to the total");
+  reject("SCF", {{"a", 1.0}, {"b", std::nan("")}}, 3.0, "a term that is not finite");
+  reject("SCF", {{"a", 1.0}, {"b", 2.0}}, std::nan(""), "a total that is not finite");
+  reject("SCF", {{"a b", 3.0}}, 3.0, "a name with a blank");
+  reject("SCF", {{"", 3.0}}, 3.0, "an empty name");
+  reject("SCF", {{"total", 3.0}}, 3.0, "a term called total");
+  reject("SCF", {{std::string(32, 'n'), 3.0}}, 3.0, "a name that does not fit AIM's 31 bytes");
+  reject("SCF", {}, 0.0, "no terms");
+  reject("", {{"a", 3.0}}, 3.0, "an empty state label");
+  reject("two words", {{"a", 3.0}}, 3.0, "a state label with a blank");
+  reject(std::string(32, 's'), {{"a", 3.0}}, 3.0, "a state label that does not fit AIM's 31 bytes");
+
+  std::vector<NativeEnergyTerm> tooMany(32, NativeEnergyTerm{"t", 0.0});
+  for (size_t i = 0; i < tooMany.size(); ++i) tooMany[i].name = "t" + std::to_string(i);
+  reject("SCF", tooMany, 0.0, "more terms than AIM keeps");
+
+  const NativeEnergyManifest tight = makeNativeEnergyManifest(
+      "SCF", {{"a", 1.0}, {"b", 2.0 + 5.0e-11}}, 3.0);
+  EXPECT_TRUE(tight.present) << "a 5e-11 hartree discrepancy is below the 1e-10 agreement";
+}
+
+#if defined(CQ_ENABLE_AIM_WFX)
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_in_the_wfx) {
+  auto snap = makeSparseStateSnapshot();
+  snap.isSpinor = true;
+  snap.isFourComp = true;
+  snap.relHamiltonian = "4C-DCG";
+  snap.nuclearChargeModel = "GAUSSIAN";
+  snap.nativeOperator.present = true;
+  snap.nativeOperator.classes = {1, 1, 0, 1};
+  snap.nativeEnergy = waterLikeManifest();
+  const std::string wfx = formatWfxString(snap);
+
+  EXPECT_EQ(countTag(wfx, "<AIM Two-Electron Integral Classes>"), 1u);
+  EXPECT_EQ(between(wfx, "<AIM Two-Electron Integral Classes>\n", "\n</AIM Two-Electron Integral Classes>"),
+            " 1 1 0 1");
+  EXPECT_EQ(between(wfx, "<AIM Small-Small Model>\n", "\n</AIM Small-Small Model>"), " NONE");
+
+  ASSERT_EQ(countTag(wfx, "<AIM Native Energy Terms>"), 1u);
+  const std::string terms = between(wfx, "<AIM Native Energy Terms>\n", "</AIM Native Energy Terms>");
+  EXPECT_EQ(terms.rfind(" STATE SCF\n IDENTITY total = nuclear_repulsion + one_electron + two_electron"
+                        " + exchange_correlation\n total ", 0), 0u) << terms;
+  double sum = 0.0, total = 0.0;
+  std::istringstream lines(terms);
+  std::string line;
+  while (std::getline(lines, line)) {
+    std::istringstream fields(line);
+    std::string name;
+    double value = 0.0;
+    if (!(fields >> name) || name == "STATE" || name == "IDENTITY") continue;
+    ASSERT_TRUE(static_cast<bool>(fields >> value)) << line;
+    if (name == "total") total = value;
+    else sum += value;
+  }
+  EXPECT_NEAR(total, sum, 1.0e-12);
+  EXPECT_NEAR(total, -75.75, 1.0e-12);
+
+  // The manifest precedes the relativistic block and the operator description follows the label.
+  EXPECT_LT(wfx.find("<AIM Native Energy Terms>"), wfx.find("<Relativistic Hamiltonian>"));
+  EXPECT_LT(wfx.find("</Relativistic Hamiltonian>"), wfx.find("<AIM Two-Electron Integral Classes>"));
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_where_no_description_or_manifest_exists) {
+  auto snap = makeSparseStateSnapshot();
+  snap.isSpinor = true;
+  snap.isFourComp = true;
+  snap.relHamiltonian = "4C-OTHER";
+  snap.nativeOperator.withheldReason = "partial or approximated (LL|SS)";
+  snap.nativeEnergy.withheldReason = "time-dependent frame";
+  const std::string wfx = formatWfxString(snap);
+  EXPECT_EQ(wfx.find("<AIM Two-Electron Integral Classes>"), std::string::npos);
+  EXPECT_EQ(wfx.find("<AIM Small-Small Model>"), std::string::npos);
+  EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
+  EXPECT_NE(wfx.find("<Relativistic Hamiltonian>\n 4C-OTHER\n"), std::string::npos);
+}
+#endif
+
+#if defined(CQ_ENABLE_AIM_H5)
+namespace {
+
+bool readH5Doubles(hid_t group, const char *name, std::vector<double> &values) {
+  H5Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  if (dataset.id < 0) return false;
+  H5Handle space(H5Dget_space(dataset.id), H5Sclose);
+  if (space.id < 0) return false;
+  const hssize_t count = H5Sget_simple_extent_npoints(space.id);
+  if (count < 0) return false;
+  values.assign(static_cast<size_t>(count), 0.0);
+  return H5Dread(dataset.id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0;
+}
+
+bool readH5Ints(hid_t group, const char *name, std::vector<int32_t> &values) {
+  H5Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  if (dataset.id < 0) return false;
+  H5Handle space(H5Dget_space(dataset.id), H5Sclose);
+  if (space.id < 0) return false;
+  const hssize_t count = H5Sget_simple_extent_npoints(space.id);
+  if (count < 0) return false;
+  values.assign(static_cast<size_t>(count), 0);
+  return H5Dread(dataset.id, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0;
+}
+
+bool readH5Strings(hid_t group, const char *name, std::vector<std::string> &values) {
+  H5Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  if (dataset.id < 0) return false;
+  H5Handle type(H5Dget_type(dataset.id), H5Tclose);
+  H5Handle space(H5Dget_space(dataset.id), H5Sclose);
+  if (type.id < 0 || space.id < 0 || H5Tget_class(type.id) != H5T_STRING) return false;
+  const size_t width = H5Tget_size(type.id);
+  const hssize_t count = H5Sget_simple_extent_npoints(space.id);
+  if (count < 0) return false;
+  std::vector<char> buffer(width * static_cast<size_t>(count) + 1u, '\0');
+  if (H5Dread(dataset.id, type.id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data()) < 0) return false;
+  values.clear();
+  for (hssize_t i = 0; i < count; ++i)
+    values.emplace_back(buffer.data() + static_cast<size_t>(i) * width,
+                        strnlen(buffer.data() + static_cast<size_t>(i) * width, width));
+  return true;
+}
+
+struct RemoveAtExit {
+  std::string path;
+  ~RemoveAtExit() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+  }
+};
+
+} // namespace
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_to_aimh5) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_native_operator.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.isFourComp = true; // scalar stand-in: only the /system description is under test
+  snap.relHamiltonian = "4C-DC";
+  snap.nativeOperator.present = true;
+  snap.nativeOperator.classes = {1, 1, 0, 0};
+  snap.nativeEnergy = waterLikeManifest();
+  ASSERT_TRUE(writeH5File(path, snap));
+
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(system.id, 0);
+
+  std::vector<int32_t> classes;
+  ASSERT_TRUE(readH5Ints(system.id, "two_electron_integral_classes", classes));
+  EXPECT_EQ(classes, (std::vector<int32_t>{1, 1, 0, 0}));
+  std::string model;
+  ASSERT_TRUE(readH5String(system.id, "small_small_model", model));
+  EXPECT_EQ(model, "NONE");
+
+  H5Handle manifest(H5Gopen2(system.id, "native_energy_terms", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(manifest.id, 0);
+  std::string state, identity;
+  ASSERT_TRUE(readH5String(manifest.id, "state", state));
+  ASSERT_TRUE(readH5String(manifest.id, "identity", identity));
+  EXPECT_EQ(state, "SCF");
+  EXPECT_EQ(identity, "total = nuclear_repulsion + one_electron + two_electron + exchange_correlation");
+  std::vector<std::string> names;
+  std::vector<double> values;
+  ASSERT_TRUE(readH5Strings(manifest.id, "names", names));
+  ASSERT_TRUE(readH5Doubles(manifest.id, "values_hartree", values));
+  ASSERT_EQ(names.size(), 5u);
+  ASSERT_EQ(values.size(), 5u);
+  EXPECT_EQ(names[0], "total");
+  EXPECT_EQ(names[1], "nuclear_repulsion");
+  EXPECT_EQ(names[2], "one_electron");
+  EXPECT_EQ(names[3], "two_electron");
+  EXPECT_EQ(names[4], "exchange_correlation");
+  EXPECT_NEAR(values[0], values[1] + values[2] + values[3] + values[4], 1.0e-12);
+  EXPECT_DOUBLE_EQ(values[1], 9.25);
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_to_aimh5_where_no_description_or_manifest_exists) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_native_operator_absent.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.isFourComp = true;
+  snap.relHamiltonian = "4C-OTHER";
+  snap.nativeOperator.withheldReason = "partial or approximated (LL|SS)";
+  snap.nativeEnergy.withheldReason = "time-dependent frame";
+  ASSERT_TRUE(writeH5File(path, snap));
+
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/two_electron_integral_classes", H5P_DEFAULT), 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/small_small_model", H5P_DEFAULT), 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/native_energy_terms", H5P_DEFAULT), 0);
 }
 #endif

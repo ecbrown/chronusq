@@ -24,6 +24,7 @@
 
 #include <aim/aim_export.hpp>
 #include <chronusq_config.hpp>
+#include "aim_native_operator.hpp"
 #include "aim_pair_reconstruction.hpp"
 
 #include <singleslater.hpp>
@@ -1046,6 +1047,105 @@ void populateTwoCompChargeNaturalOrbitals(
   }
 }
 
+/* Native energy terms of a single-determinant state, from the quantities ChronusQ adds up itself:
+ * SingleSlater::computeEnergy (one-body, many-body and nuclear-repulsion energies), the
+ * Kohn-Sham exchange-correlation energy, the applied-field dipole term of QuantumBase::computeEnergy
+ * and, when built in, the D3 dispersion energy. The manifest is withheld unless these terms add up
+ * to the total energy ChronusQ reports. */
+template <typename MatsT, typename IntsT>
+std::string nativeEnergyWithholdReason(
+    const SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+  if (meta.isTDFrame) return "time-dependent frame: the energy is not stationary";
+  if (!meta.sourceCalculationCompleted) return "source calculation was not asserted complete";
+  if (ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI))
+    return "RI/Cholesky two-electron integrals: an exact-integral evaluation cannot reproduce the energy";
+  if (ss.fockBuilder) {
+    const std::string oneElectron = nonStandardOneElectronOperator(ss.fockBuilder->hamiltonianOptions_);
+    if (!oneElectron.empty()) return oneElectron + ": not a kinetic plus nuclear-attraction operator";
+  }
+  if (snap.londonGIAO || snap.bFieldAU[0] != 0.0 || snap.bFieldAU[1] != 0.0 || snap.bFieldAU[2] != 0.0)
+    return "magnetic field or GIAO basis: the energy decomposition is not described";
+  return {};
+}
+
+template <typename MatsT, typename IntsT>
+NativeEnergyManifest scfEnergyManifest(
+    SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+  NativeEnergyManifest m;
+  m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta);
+  if (!m.withheldReason.empty()) return m;
+  double xc = 0.0;
+  if (auto *ks = dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss)) xc = ks->XCEnergy;
+  std::vector<NativeEnergyTerm> parts = {
+      {"nuclear_repulsion", ss.molecule().nucRepEnergy},
+      {"one_electron", ss.OBEnergy},
+      {"two_electron", ss.MBEnergy},
+      {"exchange_correlation", xc}};
+  if (ss.extraEnergy != 0.0) parts.push_back({"extra_energy", ss.extraEnergy});
+  double field = 0.0;
+  for (int k = 0; k < 3; ++k) field += snap.eFieldAU[k] * ss.elecDipole[k];
+  if (field != 0.0) parts.push_back({"electric_field_interaction", field});
+#ifdef CQ_HAS_D3
+  if (ss.d3Utils) parts.push_back({"dispersion_d3", ss.d3Utils->result().energy});
+#endif
+  return makeNativeEnergyManifest("SCF", parts, ss.getTotalEnergy());
+}
+
+/* One-electron energy of a correlated root: the trace of the root's AO density with the core
+ * Hamiltonian, evaluated as SingleSlater::computeEnergy does. MCWaveFunction::rdm2pdm writes the
+ * root's density into the reference determinant; the reference density is restored afterwards. */
+template <typename MatsT, typename IntsT>
+bool correlatedOneElectronEnergy(MCWaveFunction<MatsT, IntsT> &mcwfn, size_t root, double &e1) {
+  auto &ref = mcwfn.reference();
+  if (!ref.coreH || !ref.onePDM || root >= mcwfn.oneRDM.size()) return false;
+  const auto savedDensity = *ref.onePDM;
+  mcwfn.rdm2pdm(root, 1.0, false);
+  double ob = ref.template computeOBProperty<DENSITY_TYPE::SCALAR>(ref.coreH->S().pointer());
+  if (ref.coreH->hasZ())
+    ob += ref.template computeOBProperty<DENSITY_TYPE::MZ>(ref.coreH->Z().pointer());
+  if (ref.coreH->hasXY()) {
+    ob += ref.template computeOBProperty<DENSITY_TYPE::MY>(ref.coreH->Y().pointer());
+    ob += ref.template computeOBProperty<DENSITY_TYPE::MX>(ref.coreH->X().pointer());
+  }
+  *ref.onePDM = savedDensity;
+  ref.ao2orthoDen();
+  e1 = 0.5 * ob;
+  return std::isfinite(e1);
+}
+
+/* Native energy terms of the selected root of an MCSCF/CI calculation. The reference determinant's
+ * manifest does not describe a correlated root and is replaced. The one-electron energy is evaluated
+ * from the root's 1-RDM; the two-electron energy is the remainder of the root energy after the
+ * nuclear repulsion and the one-electron energy, so the terms add up to the reported total by
+ * construction. Withheld for applied fields and for states without a selected root. */
+template <typename MatsT, typename IntsT>
+void attachCorrelatedEnergyManifest(
+    WavefunctionSnapshot &snap, MCWaveFunction<MatsT, IntsT> &mcwfn, const ExportMetadata &meta,
+    const std::string &densityKind) {
+  snap.nativeEnergy = NativeEnergyManifest{};
+  auto withhold = [&snap](const std::string &why) { snap.nativeEnergy.withheldReason = why; };
+  if (const std::string why = nativeEnergyWithholdReason(mcwfn.reference(), snap, meta); !why.empty())
+    return withhold(why);
+  if (snap.selectedStateId < 0 || !mcwfn.StateEnergy ||
+      static_cast<size_t>(snap.selectedStateId) >= mcwfn.StateEnergy->size())
+    return withhold("no selected root with a reported energy");
+  if (snap.hasExtFieldFrame || mcwfn.EFieldNuc != 0.0)
+    return withhold("applied field: the energy decomposition is not exported");
+  const size_t root = static_cast<size_t>(snap.selectedStateId);
+  double e1 = 0.0;
+  if (!correlatedOneElectronEnergy(mcwfn, root, e1))
+    return withhold("the one-electron energy of the selected root could not be evaluated");
+  const double total = mcwfn.StateEnergy->at(root);
+  const double nuclear = mcwfn.reference().molecule().nucRepEnergy;
+  snap.nativeEnergy = makeNativeEnergyManifest(
+      densityKind + "_ROOT_" + std::to_string(root),
+      {{"nuclear_repulsion", nuclear},
+       {"one_electron", e1},
+       {"two_electron", total - nuclear - e1},
+       {"exchange_correlation", 0.0}},
+      total);
+}
+
 template <typename MatsT, typename IntsT>
 void populateSingleSlaterTyped(
     WavefunctionSnapshot &snap,
@@ -1066,16 +1166,21 @@ void populateSingleSlaterTyped(
   snap.isKSDFT = isKS;
   snap.pairUnavailable = isKS;
 
+  snap.nativeOperator = NativeOperatorRecord{};
   if (ss.nC == 4) {
-    if (hopts.SpinFree && !hopts.BareCoulomb &&
-        (hopts.DiracCoulomb || hopts.DiracCoulombSSSS || hopts.Gaunt || hopts.Gauge)) {
-      relHam = "SF-DYALL";
+    const FourComponentOperator op = describeFourComponentOperator(hopts);
+    relHam = op.label;
+    snap.nativeOperator = op.record;
+    if (op.record.present && ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI)) {
+      snap.nativeOperator = NativeOperatorRecord{};
+      snap.nativeOperator.withheldReason =
+          "RI/Cholesky two-electron integrals: the operator is not evaluated exactly";
     }
-    else if (hopts.Gaunt && hopts.Gauge) relHam = "4C-DCB";
-    else if (hopts.Gaunt) relHam = "4C-DCG";
-    else relHam = "4C-DC";
   } else if (ss.nC == 2) {
     relHam = (hopts.x2cType != X2C_TYPE::OFF) ? "2C-X2C" : "2C-GHF";
+    snap.nativeOperator.withheldReason = "two-component state: no integral-class description";
+  } else {
+    snap.nativeOperator.withheldReason = "nonrelativistic Coulomb operator";
   }
   snap.relHamiltonian = relHam;
   if (meta.methodName.empty()) {
@@ -1205,6 +1310,7 @@ void populateSingleSlaterTyped(
     }
     clearIfZero(snap.moPrimIm);
     appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
+    snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
     auto primaryState = std::find_if(
         snap.stateIdentities.begin(), snap.stateIdentities.end(),
         [](const StateIdentityRecord &entry) { return entry.stateId == 0; });
@@ -1476,6 +1582,7 @@ void populateSingleSlaterTyped(
   }
   snap.oneRDMs.push_back(std::move(rdm1));
   appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
+  snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
   if (projectCharge && ss.nC == 2) populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
 }
 
@@ -1640,6 +1747,7 @@ void populateMCWaveFunctionTyped(
   rebuildCorrelatedStateCatalog(snap, meta, kind, mcwfn.NStates, energies,
                                 mcwfn.SAWeight, mcwfn.StateAverage,
                                 mcwfn.SSqState, mcwfn.SExpectState);
+  attachCorrelatedEnergyManifest(snap, mcwfn, meta, kind);
   /* finalizeStateRdmLinks verifies the retained MO map and the exact
    * inactive-plus-active reconstruction before publishing pair availability. */
   if (mcwfn.getnC() == 2) {
@@ -1810,6 +1918,9 @@ void populatePostHFTyped(
   rebuildCorrelatedStateCatalog(snap, meta, kind, posthf.NStates, &posthf.StateEnergy,
                                 posthf.SAWeight, posthf.StateAverage,
                                 posthf.SSqState, posthf.SExpectState);
+  snap.nativeEnergy = NativeEnergyManifest{};
+  snap.nativeEnergy.withheldReason =
+      "[CI] root: the reference determinant's energy terms do not describe a correlated root";
   /* finalizeStateRdmLinks verifies the retained MO map and the exact
    * inactive-plus-active reconstruction before publishing pair availability. */
   if (posthf.reference() && posthf.reference()->nC == 2) {
@@ -1960,6 +2071,8 @@ void populateMultiParticleSingleSlaterTyped(
   ExportMetadata eMeta = meta;
   if (eMeta.methodName.empty()) eMeta.methodName = mpss.refShortName_;
   populateSingleSlaterTyped(snap, *eSS, pert, eMeta);
+  snap.nativeEnergy = NativeEnergyManifest{};
+  snap.nativeEnergy.withheldReason = "multicomponent (NEO) state: the electronic subsystem energy is not the state energy";
   if (mpss.hasInterXC()) {
     snap.isKSDFT = true;
     snap.pairUnavailable = true;
@@ -1999,6 +2112,8 @@ void populateMultiParticleMCWaveFunctionTyped(
     else eMeta.methodName = "NEO-CASSCF";
   }
   populateMCWaveFunctionTyped(snap, *eWfn, pert, eMeta);
+  snap.nativeEnergy = NativeEnergyManifest{};
+  snap.nativeEnergy.withheldReason = "multicomponent (NEO) state: the electronic subsystem energy is not the state energy";
   rebuildCorrelatedStateCatalog(snap, meta, correlatedDensityKind(eMeta),
                                 mpwfn.NStates, mpwfn.StateEnergy.get(), mpwfn.SAWeight,
                                 mpwfn.StateAverage, mpwfn.SSqState, mpwfn.SExpectState);
@@ -2098,6 +2213,19 @@ std::string sanitizeStem(const std::string &stem) {
   return s.empty() ? "chronusq" : s;
 }
 
+/* Say once per export what was left out of the native-operator description, so that a missing
+ * block is a stated decision and not a silent absence. Time-dependent frames repeat the same
+ * reasons and stay quiet. */
+void reportWithheldNativeData(const WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+  if (meta.isTDFrame) return;
+  if (snap.isFourComp && !snap.nativeOperator.present && !snap.nativeOperator.withheldReason.empty())
+    std::fprintf(stderr, "[AIM] four-component operator description not exported, label %s: %s\n",
+                 snap.relHamiltonian.c_str(), snap.nativeOperator.withheldReason.c_str());
+  if (!snap.nativeEnergy.present && !snap.nativeEnergy.withheldReason.empty())
+    std::fprintf(stderr, "[AIM] native energy manifest not exported: %s\n",
+                 snap.nativeEnergy.withheldReason.c_str());
+}
+
 void maybeRunDirectExport(
     const WavefunctionSnapshot &snap,
     const std::string &wfxPath,
@@ -2152,6 +2280,7 @@ void autoExportSingleSlater(
   meta.sourceCalculationCompleted = true;
   meta.sourceCalculationConverged = sourceCalculationConverged;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
+  reportWithheldNativeData(snap, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
   outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
@@ -2180,6 +2309,7 @@ void autoExportMCWaveFunction(
   // diagonalization is the part that can still be unconverged here.
   meta.sourceCalculationConverged = mcwfn.CIConverged;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
+  reportWithheldNativeData(snap, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
   outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
@@ -2205,6 +2335,7 @@ void autoExportPostHartreeFock(
   meta.sourceCalculationCompleted = true;
   meta.sourceCalculationConverged = posthf.CIConverged;
   auto snap = extractSnapshotFromPostHartreeFock(posthf, pert, meta);
+  reportWithheldNativeData(snap, meta);
 #ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   writeWfxFile(outPath, snap);

@@ -244,6 +244,20 @@ typedef struct cq_aimh5_data {
     const int64_t *sa_state_ids;
     const char *small_basis_provenance;
 
+    /* Native two-electron operator of a four-component SCF (/system): integral classes
+     * LL, SL, SS, Gaunt (each 0 or 1) and the small-small model; written only when set. */
+    int32_t has_two_electron_integral_classes;
+    int32_t two_electron_integral_classes[4];
+    const char *small_small_model; /* NONE for ChronusQ */
+
+    /* Native energy manifest (/system/native_energy_terms): STATE, IDENTITY and the terms,
+     * "total" first; written only when n_native_energy_terms > 0. */
+    int32_t n_native_energy_terms;
+    const char *native_energy_state;
+    const char *native_energy_identity;
+    const char *const *native_energy_term_names; /* [n_native_energy_terms], at most 31 bytes each */
+    const double *native_energy_term_values;     /* [n_native_energy_terms], hartree */
+
     /* GAS metadata */
     int32_t n_gas;
     const int32_t *gas_n_orb; /* [n_gas] */

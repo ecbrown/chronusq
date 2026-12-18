@@ -628,6 +628,31 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
     return ok;
 }
 
+/* /system/native_energy_terms: the host's decomposition of the exported state's total energy. */
+static int write_native_energy_terms(hid_t g_sys, const cq_aimh5_data *d) {
+    enum { NAME_WIDTH = 32, MAX_TERMS = 32 };
+    const int32_t n = d->n_native_energy_terms;
+    if (n <= 0 || n > MAX_TERMS || !d->native_energy_term_names || !d->native_energy_term_values ||
+        !d->native_energy_state || !d->native_energy_identity) return 0;
+    char names[MAX_TERMS * NAME_WIDTH];
+    memset(names, 0, sizeof(names));
+    for (int32_t k = 0; k < n; ++k) {
+        const char *name = d->native_energy_term_names[k];
+        const size_t len = name ? strlen(name) : 0u;
+        if (len == 0u || len >= NAME_WIDTH) return 0;
+        memcpy(names + (size_t)k * NAME_WIDTH, name, len);
+    }
+    hid_t g = H5Gcreate2(g_sys, "native_energy_terms", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (g < 0) return 0;
+    hsize_t dn[1] = {(hsize_t)n};
+    const int ok = h5_put_str_scalar(g, "state", d->native_energy_state) &&
+                   h5_put_str_scalar(g, "identity", d->native_energy_identity) &&
+                   h5_put_str_arr(g, "names", (size_t)n, NAME_WIDTH, names) &&
+                   h5_put_f64_arr(g, "values_hartree", 1, dn, d->native_energy_term_values);
+    H5Gclose(g);
+    return ok;
+}
+
 static int write_unrolled_prims(
     hid_t g_basis, const char *space_name, int32_t n_prim,
     const int32_t *ctr0, const int32_t *lx, const int32_t *ly, const int32_t *lz,
@@ -774,6 +799,14 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                  h5_put_i32_scalar(g_sys, "n_beta_electrons", d->n_beta);
         if (ok && d->rel_hamiltonian && d->rel_hamiltonian[0] && strcmp(d->rel_hamiltonian, "NONE") != 0)
             ok = h5_put_str_scalar(g_sys, "relativistic_hamiltonian", d->rel_hamiltonian);
+        if (ok && d->has_two_electron_integral_classes) {
+            hsize_t d4[1] = {4};
+            ok = h5_put_i32_arr(g_sys, "two_electron_integral_classes", 1, d4,
+                                d->two_electron_integral_classes) &&
+                 h5_put_str_scalar(g_sys, "small_small_model",
+                                   d->small_small_model && d->small_small_model[0] ? d->small_small_model : "NONE");
+        }
+        if (ok && d->n_native_energy_terms > 0) ok = write_native_energy_terms(g_sys, d);
         if (ok && d->is_spinor)
             ok = h5_put_str_scalar(g_sys, "pga_extended_wfx_version", "PGA-WFX-2.0  ChronusQ");
         else if (ok)
