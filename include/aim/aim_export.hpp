@@ -242,6 +242,8 @@ namespace ChronusQ {
       std::vector<double> saWeights;
       int32_t nFixedInactiveOrbitals = -1;
       bool fullPairReconstructionSupported = false;
+      std::string rhfDeterminant1RdmUnavailableReason;
+      std::string rhfDeterminant2RdmUnavailableReason;
 
       // GAS metadata
       std::vector<GASSubspaceExport> gasSpaces;
@@ -361,7 +363,8 @@ namespace ChronusQ {
 
     void autoExportSingleSlater(SingleSlaterBase &ss, const EMPerturbation &pert,
                                 const std::string &stem, bool isTDFrame = false,
-                                double timeAU = 0.0, int32_t timeStepIndex = 0);
+                                double timeAU = 0.0, int32_t timeStepIndex = 0,
+                                bool sourceCalculationConverged = false);
 
     void autoExportMCWaveFunction(MCWaveFunctionBase &mcwfn, const EMPerturbation &pert,
                                   const std::string &stem, const std::string &densityKind = "");

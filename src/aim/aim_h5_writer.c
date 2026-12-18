@@ -513,9 +513,30 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
             }
         int32_t hasExpectedTrace = 0, traceVerified = 0;
         double expectedTraceReal = 0.0;
-        if (d->active_indices0 && d->rdm1_blocks && d->n_rdm1_blocks > 0 &&
+        const int fullSpace = block->basis_scope &&
+            strcmp(block->basis_scope, "full_space") == 0;
+        const cq_aimh5_rdm1_block *one = NULL;
+        if (fullSpace && block->kind && strcmp(block->kind, "HF_DETERMINANT") == 0 &&
+            d->rdm1_blocks && d->n_rdm1_blocks > 0) {
+            for (int32_t i = 0; i < d->n_rdm1_blocks; ++i) {
+                const cq_aimh5_rdm1_block *candidate = &d->rdm1_blocks[i];
+                if (candidate->state_id == block->state_id && candidate->kind &&
+                    strcmp(candidate->kind, block->kind) == 0 &&
+                    candidate->dimension == block->n_active && candidate->re) {
+                    one = candidate;
+                    break;
+                }
+            }
+            if (one) {
+                expectedTraceReal = d->n_electrons * (d->n_electrons - 1.0);
+                hasExpectedTrace = isfinite(expectedTraceReal) ? 1 : 0;
+            }
+            traceVerified = hasExpectedTrace && block->full_space_reconstruction_supported &&
+                isfinite(traceReal) && isfinite(traceImag) &&
+                fabs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + fabs(expectedTraceReal)) &&
+                fabs(traceImag) <= 1.0e-8;
+        } else if (!fullSpace && d->active_indices0 && d->rdm1_blocks && d->n_rdm1_blocks > 0 &&
             d->n_active == block->n_active && d->n_active > 0) {
-            const cq_aimh5_rdm1_block *one = NULL;
             for (int32_t i = 0; i < d->n_rdm1_blocks; ++i) {
                 const cq_aimh5_rdm1_block *candidate = &d->rdm1_blocks[i];
                 if (candidate->state_id == block->state_id && candidate->kind && block->kind &&
@@ -550,7 +571,8 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
         int64_t nAxes = 4;
         int64_t dims[4] = {block->n_active, block->n_active, block->n_active, block->n_active};
         int64_t permutation[4] = {0, 2, 1, 3};
-        const char *basis = "chronusq_electron_active_orbitals";
+        const char *basis = fullSpace ? "chronusq_electron_orbitals"
+                                      : "chronusq_electron_active_orbitals";
         hsize_t dimsH5[1] = {4u}, permH5[1] = {4u}, valueH5[1] = {(hsize_t)n4};
         ok = h5_put_i64_scalar(g, "record_id", block->record_id) &&
              h5_put_i64_scalar(g, "bra_state_id", block->state_id) &&
@@ -559,12 +581,16 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
              h5_put_i64_scalar(g, "value_count", valueCount) &&
              h5_put_str_scalar(g, "density_kind", block->kind) &&
              h5_put_str_scalar(g, "normalization", "PARTICLE_COUNTING") &&
-             h5_put_str_scalar(g, "basis_scope", "active_space") &&
+             h5_put_str_scalar(g, "basis_scope", fullSpace ? "full_space" : "active_space") &&
              h5_put_str_scalar(g, "representation", block->im ? "COMPLEX" : "REAL") &&
              h5_put_str_scalar(g, "index_convention", "aim.rdm.normal_ordered.v1") &&
              h5_put_str_scalar(g, "source_index_convention", "chronusq.chemist_p2.p_q_r_s") &&
              h5_put_str_scalar(g, "metric_convention", "orthonormal_delta") &&
-             h5_put_str_scalar(g, "label", "ChronusQ state-specific active 2-RDM") &&
+             h5_put_str_scalar(g, "label", fullSpace
+                 ? "ChronusQ RHF determinant-factorized full-space 2-RDM"
+                 : "ChronusQ state-specific active 2-RDM") &&
+             h5_put_i32_scalar(g, "full_space_reconstruction_supported",
+                 block->full_space_reconstruction_supported ? 1 : 0) &&
              h5_put_i32_scalar(g, "has_source_axis_permutation", 1) &&
              h5_put_i32_scalar(g, "has_imag", block->im ? 1 : 0) &&
              h5_put_i32_scalar(g, "has_trace", 1) && h5_put_i32_scalar(g, "has_expected_trace", hasExpectedTrace) &&

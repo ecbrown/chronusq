@@ -34,6 +34,154 @@ inline bool pairReconstructionClose(double actual, double expected) {
       std::abs(actual - expected) <= 1.0e-6 * std::max(1.0, std::abs(expected));
 }
 
+inline bool hasSelectedSolvedHFDeterminant(const WavefunctionSnapshot &snap) {
+  if (snap.nC != 1 || snap.isSpinor || snap.isFourComp || snap.isKSDFT ||
+      !snap.isClosedShell || snap.selectedStateId < 0 || snap.nElectrons <= 0 ||
+      snap.nElectrons % 2 != 0 || snap.nAlpha != snap.nBeta ||
+      snap.nAlpha != snap.nElectrons / 2 || snap.nMO != snap.nAlpha ||
+      snap.nExtMO <= 0 || snap.nMO > snap.nExtMO ||
+      snap.moOcc.size() != static_cast<size_t>(snap.nMO))
+    return false;
+  const auto state = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&snap](const StateIdentityRecord &entry) {
+        return entry.stateId == snap.selectedStateId && entry.selected &&
+            entry.solved && entry.converged &&
+            entry.densityKind == "HF_DETERMINANT";
+      });
+  if (state == snap.stateIdentities.end()) return false;
+  for (size_t p = 0; p < snap.moOcc.size(); ++p)
+    if (!pairReconstructionClose(snap.moOcc[p], 2.0)) return false;
+  return true;
+}
+
+inline bool hasCertifiedHFDeterminantOneRDM(
+    const WavefunctionSnapshot &snap, const RDM1Block &one) {
+  if (!hasSelectedSolvedHFDeterminant(snap) ||
+      one.stateId != snap.selectedStateId || one.kind != "HF_DETERMINANT" ||
+      (one.spinComponent != "spin_summed" && !one.spinComponent.empty()) ||
+      one.dimension != snap.nExtMO || one.dimension <= 0)
+    return false;
+
+  const size_t dim = static_cast<size_t>(one.dimension);
+  if (dim > std::numeric_limits<size_t>::max() / dim) return false;
+  const size_t n2 = dim * dim;
+  if (one.re.size() != n2 || (!one.im.empty() && one.im.size() != n2)) return false;
+  for (size_t i = 0; i < n2; ++i)
+    if (!std::isfinite(one.re[i]) || (!one.im.empty() &&
+        (!std::isfinite(one.im[i]) || std::abs(one.im[i]) > 1.0e-8)))
+      return false;
+
+  double trace = 0.0;
+  for (size_t p = 0; p < dim; ++p) {
+    for (size_t q = 0; q < dim; ++q) {
+      const double expected = p == q && p < static_cast<size_t>(snap.nAlpha) ? 2.0 : 0.0;
+      if (!pairReconstructionClose(one.re[p * dim + q], expected) ||
+          !pairReconstructionClose(one.re[p * dim + q], one.re[q * dim + p]))
+        return false;
+      trace += one.re[p * dim + q] * static_cast<double>(p == q);
+    }
+  }
+  if (!pairReconstructionClose(trace, static_cast<double>(snap.nElectrons))) return false;
+
+  for (size_t p = 0; p < dim; ++p)
+    for (size_t q = 0; q < dim; ++q) {
+      double square = 0.0;
+      for (size_t r = 0; r < dim; ++r)
+        square += one.re[p * dim + r] * one.re[r * dim + q];
+      if (!pairReconstructionClose(square, 2.0 * one.re[p * dim + q])) return false;
+    }
+
+  const size_t nPrim = static_cast<size_t>(snap.largePrims.nPrimitives);
+  if (nPrim == 0u || dim > std::numeric_limits<size_t>::max() / nPrim ||
+      snap.extMoPrimRe.size() != dim * nPrim || snap.rdmWfxOrbitalBasisId !=
+          "chronusq_electron_orbitals")
+    return false;
+  for (double value : snap.extMoPrimRe)
+    if (!std::isfinite(value)) return false;
+  const auto orbitalMap = std::find_if(
+      snap.rdmBasisMaps.begin(), snap.rdmBasisMaps.end(),
+      [&snap, dim, nPrim](const RDMBasisMap &map) {
+        return map.basisId == snap.rdmWfxOrbitalBasisId &&
+            map.parentBasisId == "chronusq_electron_primitive_functions" &&
+            (map.stateId == -1 || map.stateId == snap.selectedStateId) &&
+            map.nParentFunctions == nPrim && map.nFunctions == dim &&
+            map.coefficientsReal.size() == nPrim * dim;
+      });
+  if (orbitalMap == snap.rdmBasisMaps.end()) return false;
+  const auto primitiveRoot = std::find_if(
+      snap.rdmBasisRoots.begin(), snap.rdmBasisRoots.end(),
+      [orbitalMap, nPrim](const RDMBasisRoot &root) {
+        return root.basisId == orbitalMap->parentBasisId && root.nFunctions == nPrim;
+      });
+  if (primitiveRoot == snap.rdmBasisRoots.end()) return false;
+  for (size_t primitive = 0; primitive < nPrim; ++primitive)
+    for (size_t mo = 0; mo < dim; ++mo)
+      if (!pairReconstructionClose(
+              orbitalMap->coefficientsReal[primitive * dim + mo],
+              snap.extMoPrimRe[mo * nPrim + primitive]))
+        return false;
+  return true;
+}
+
+inline bool canReconstructFullHFDeterminantPair(
+    const WavefunctionSnapshot &snap, const RDM2Block &pair) {
+  if (pair.basisScope != "full_space" || pair.kind != "HF_DETERMINANT" ||
+      pair.stateId != snap.selectedStateId || pair.nActive != snap.nExtMO ||
+      pair.nActive <= 0 ||
+      (pair.spinComponent != "spin_summed" && !pair.spinComponent.empty()))
+    return false;
+  const auto one = std::find_if(
+      snap.oneRDMs.begin(), snap.oneRDMs.end(),
+      [&pair](const RDM1Block &entry) {
+        return entry.stateId == pair.stateId && entry.kind == pair.kind;
+      });
+  if (one == snap.oneRDMs.end() || !hasCertifiedHFDeterminantOneRDM(snap, *one)) return false;
+
+  const size_t n = static_cast<size_t>(pair.nActive);
+  if (n > std::numeric_limits<size_t>::max() / n) return false;
+  const size_t n2 = n * n;
+  if (n2 > std::numeric_limits<size_t>::max() / n2) return false;
+  const size_t n4 = n2 * n2;
+  if (pair.re.size() != n4 || (!pair.im.empty() && pair.im.size() != n4)) return false;
+  for (size_t i = 0; i < n4; ++i)
+    if (!std::isfinite(pair.re[i]) || (!pair.im.empty() &&
+        (!std::isfinite(pair.im[i]) || std::abs(pair.im[i]) > 1.0e-8)))
+      return false;
+
+  double trace = 0.0;
+  for (size_t p = 0; p < n; ++p)
+    for (size_t r = 0; r < n; ++r)
+      trace += pair.re[(((p * n + p) * n + r) * n) + r];
+  const double electrons = static_cast<double>(snap.nElectrons);
+  if (!pairReconstructionClose(trace, electrons * (electrons - 1.0))) return false;
+
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) {
+      double contraction = 0.0;
+      for (size_t r = 0; r < n; ++r)
+        contraction += pair.re[(((p * n + q) * n + r) * n) + r];
+      const double expected = (electrons - 1.0) * one->re[p * n + q];
+      if (!pairReconstructionClose(contraction, expected)) return false;
+    }
+
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q)
+      for (size_t r = 0; r < n; ++r)
+        for (size_t s = 0; s < n; ++s) {
+          const double value = pair.re[(((p * n + q) * n + r) * n) + s];
+          const double factorized = one->re[p * n + q] * one->re[r * n + s] -
+              0.5 * one->re[p * n + s] * one->re[r * n + q];
+          const double pairExchange = pair.re[(((r * n + s) * n + p) * n) + q];
+          const double hermitian = pair.re[(((q * n + p) * n + s) * n) + r];
+          if (!pairReconstructionClose(value, factorized) ||
+              !pairReconstructionClose(value, pairExchange) ||
+              !pairReconstructionClose(value, hermitian))
+            return false;
+        }
+  return true;
+}
+
 /*
  * A scalar active tensor is a full-space pair density only when the host's
  * fixed inactive determinant, solved state identity, active map, retained MO map,
@@ -231,7 +379,10 @@ inline bool canReconstructScalarFullPair(
 
 inline bool hasCertifiedScalarFullPair(
     const WavefunctionSnapshot &snap, const RDM2Block &pair) {
-  return pair.fullSpaceReconstructionSupported && canReconstructScalarFullPair(snap, pair);
+  if (!pair.fullSpaceReconstructionSupported) return false;
+  if (pair.kind == "HF_DETERMINANT" && pair.basisScope == "full_space")
+    return canReconstructFullHFDeterminantPair(snap, pair);
+  return canReconstructScalarFullPair(snap, pair);
 }
 
 inline bool hasCertifiedSelectedScalarFullPair(const WavefunctionSnapshot &snap) {
@@ -247,7 +398,9 @@ inline bool hasCertifiedSelectedScalarFullPair(const WavefunctionSnapshot &snap)
   const auto pair = std::find_if(
       snap.twoRDMs.begin(), snap.twoRDMs.end(),
       [&snap](const RDM2Block &entry) {
-        return entry.stateId == snap.selectedStateId && entry.kind == "CI_UNRELAXED";
+        return entry.stateId == snap.selectedStateId &&
+            (entry.kind == "CI_UNRELAXED" ||
+             (entry.kind == "HF_DETERMINANT" && entry.basisScope == "full_space"));
       });
   return pair != snap.twoRDMs.end() && hasCertifiedScalarFullPair(snap, *pair);
 }

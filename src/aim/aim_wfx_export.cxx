@@ -467,6 +467,29 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   if (hasActiveTensor && !activeMapValid)
     snap.rdmBasisRoots.push_back({activeBasisId, static_cast<uint64_t>(snap.nActive)});
 
+  for (auto it = snap.oneRDMs.begin(); it != snap.oneRDMs.end();) {
+    if (it->kind != "HF_DETERMINANT" ||
+        hasCertifiedHFDeterminantOneRDM(snap, *it)) {
+      ++it;
+      continue;
+    }
+    if (snap.rhfDeterminant1RdmUnavailableReason.empty())
+      snap.rhfDeterminant1RdmUnavailableReason =
+          "the full-space RHF determinant 1-RDM failed state, occupation, trace, Hermiticity, idempotency, or orbital-map checks";
+    it = snap.oneRDMs.erase(it);
+  }
+  for (auto it = snap.twoRDMs.begin(); it != snap.twoRDMs.end();) {
+    if (it->kind != "HF_DETERMINANT" ||
+        canReconstructFullHFDeterminantPair(snap, *it)) {
+      ++it;
+      continue;
+    }
+    if (snap.rhfDeterminant2RdmUnavailableReason.empty())
+      snap.rhfDeterminant2RdmUnavailableReason =
+          "the full-space RHF determinant 2-RDM failed factorization, trace, contraction, symmetry, or orbital-map checks";
+    it = snap.twoRDMs.erase(it);
+  }
+
   int64_t nextRecordId = 0;
   for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
     auto &block = snap.oneRDMs[i];
@@ -503,13 +526,18 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.speciesByLeg = {"electron"};
     coverage.densityKind = block.kind;
     coverage.status = "AVAILABLE";
-    coverage.reason = "state-specific one-RDM exported by ChronusQ";
+    coverage.reason = block.kind == "HF_DETERMINANT"
+        ? "native restricted-HF one-RDM passed full-basis, spin, occupation, trace, Hermiticity, idempotency, and orbital-map checks"
+        : "state-specific one-RDM exported by ChronusQ";
     snap.rdmCoverage.push_back(std::move(coverage));
   }
   for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
     auto &block = snap.twoRDMs[i];
+    const bool determinantFullPair = block.kind == "HF_DETERMINANT" &&
+        block.basisScope == "full_space";
     block.fullSpaceReconstructionSupported = !explicitPairUnavailable &&
-        canReconstructScalarFullPair(snap, block);
+        (determinantFullPair ? canReconstructFullHFDeterminantPair(snap, block)
+                             : canReconstructScalarFullPair(snap, block));
     block.recordId = nextRecordId++;
     RDMBlockLink link;
     link.recordId = block.recordId;
@@ -529,9 +557,12 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.rank = 2;
     coverage.speciesByLeg = {"electron", "electron"};
     coverage.densityKind = block.kind;
-    coverage.status = block.fullSpaceReconstructionSupported ? "AVAILABLE" : "ACTIVE_SPACE_ONLY";
+    coverage.status = block.fullSpaceReconstructionSupported ? "AVAILABLE"
+        : (block.basisScope == "active_space" ? "ACTIVE_SPACE_ONLY" : "UNAVAILABLE");
     coverage.reason = block.fullSpaceReconstructionSupported
-        ? "the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction were verified"
+        ? (determinantFullPair
+            ? "the complete rank-2 tensor was exactly factorized from the verified solved RHF determinant; its full-space trace, matching 1-RDM contraction, symmetries, and orbital map passed"
+            : "the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction were verified")
         : (activeMapValid
             ? "ChronusQ supplied an active-space 2-RDM, but full-space reconstruction did not pass the exactness checks"
             : "ChronusQ active-space 2-RDM basis could not be mapped to the exported orbital basis");
@@ -567,15 +598,21 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     const bool hasTwo = std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(),
         [&state](const RDM2Block &block) { return block.stateId == state.stateId; });
     if (!hasOne) snap.rdmCoverage.push_back({state.stateId, 1, {"electron"}, state.densityKind, "NOT_EXPORTED",
-        "ChronusQ did not provide a state-specific one-RDM for this root"});
+        !snap.rhfDeterminant1RdmUnavailableReason.empty()
+            ? snap.rhfDeterminant1RdmUnavailableReason
+            : "ChronusQ did not provide a state-specific one-RDM for this root"});
     if (!hasTwo) snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
-        "ChronusQ did not provide a matching state-specific active 2-RDM for this root"});
+        !snap.rhfDeterminant2RdmUnavailableReason.empty()
+            ? snap.rhfDeterminant2RdmUnavailableReason
+            : "ChronusQ did not provide a matching state-specific 2-RDM for this root"});
   }
 
   const auto selectedPair = std::find_if(
       snap.twoRDMs.begin(), snap.twoRDMs.end(),
       [&snap](const RDM2Block &block) {
-        return block.stateId == snap.selectedStateId && block.kind == "CI_UNRELAXED";
+        return block.stateId == snap.selectedStateId &&
+            (block.kind == "CI_UNRELAXED" ||
+             (block.kind == "HF_DETERMINANT" && block.basisScope == "full_space"));
       });
   const auto selectedState = std::find_if(
       snap.stateIdentities.begin(), snap.stateIdentities.end(),
@@ -585,7 +622,9 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   snap.fullPairReconstructionSupported = selectedState != snap.stateIdentities.end() &&
       selectedPair != snap.twoRDMs.end() &&
       selectedPair->fullSpaceReconstructionSupported;
-  if (snap.nActive > 0 || !snap.twoRDMs.empty())
+  if (snap.nActive > 0 || !snap.twoRDMs.empty() ||
+      (selectedState != snap.stateIdentities.end() &&
+       selectedState->densityKind == "HF_DETERMINANT"))
     snap.pairUnavailable = explicitPairUnavailable ||
         !snap.fullPairReconstructionSupported;
 }
@@ -1063,6 +1102,8 @@ void populateSingleSlaterTyped(
                                      : static_cast<int32_t>(ss.nOA + ss.nOB);
     const int32_t nAllMO = ss.iCS ? static_cast<int32_t>(NB) : static_cast<int32_t>(2 * NB);
     const int32_t useMO = (meta.isTDFrame) ? nAllMO : nOccTotal;
+    const bool rhfDeterminant = std::is_same_v<MatsT, double> && !meta.isTDFrame &&
+        ss.iCS && !isKS && dynamic_cast<HartreeFock<MatsT, IntsT> *>(&ss) != nullptr;
     snap.nMO = useMO;
     snap.nExtMO = nAllMO;
     snap.moOcc.assign(useMO, 0.0);
@@ -1090,6 +1131,42 @@ void populateSingleSlaterTyped(
 
     if (ss.iCS) {
       appendMOBlock(0, ss.mo[0], ss.eps1, useMO, 2.0, "Alpha and Beta");
+      bool fullRHFOrbitalMapValid = rhfDeterminant && ubasis.valid && NB > 0u && nPrimL > 0 &&
+          NB <= std::numeric_limits<size_t>::max() / static_cast<size_t>(nPrimL);
+      if (fullRHFOrbitalMapValid) {
+        snap.extMoPrimRe.assign(NB * static_cast<size_t>(nPrimL), 0.0);
+        for (size_t mo = 0; mo < NB; ++mo)
+          for (const auto &map : ubasis.aoToLarge) {
+            if (map.aoIdx < 0 || static_cast<size_t>(map.aoIdx) >= NB || map.primIdx < 0 ||
+                map.primIdx >= nPrimL || !std::isfinite(map.weight)) {
+              fullRHFOrbitalMapValid = false;
+              break;
+            }
+            const double coefficient = reVal(ss.mo[0](static_cast<size_t>(map.aoIdx), mo));
+            if (!std::isfinite(coefficient)) {
+              fullRHFOrbitalMapValid = false;
+              break;
+            }
+            snap.extMoPrimRe[mo * static_cast<size_t>(nPrimL) +
+                             static_cast<size_t>(map.primIdx)] += coefficient * map.weight;
+          }
+        for (double coefficient : snap.extMoPrimRe)
+          if (!std::isfinite(coefficient)) fullRHFOrbitalMapValid = false;
+        for (size_t mo = 0; fullRHFOrbitalMapValid && mo < static_cast<size_t>(useMO); ++mo)
+          for (int32_t primitive = 0; primitive < nPrimL; ++primitive)
+            if (!pairReconstructionClose(
+                    snap.moPrimRe[mo * static_cast<size_t>(nPrimL) + static_cast<size_t>(primitive)],
+                    snap.extMoPrimRe[mo * static_cast<size_t>(nPrimL) + static_cast<size_t>(primitive)])) {
+              fullRHFOrbitalMapValid = false;
+              break;
+            }
+      }
+      if (rhfDeterminant && !fullRHFOrbitalMapValid) {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "the complete RHF MO-to-primitive map was incomplete, non-finite, or inconsistent with the occupied WFX orbitals";
+        snap.rhfDeterminant2RdmUnavailableReason =
+            "the determinant-factorized 2-RDM was withheld because the complete RHF orbital map was not verified";
+      }
       if (meta.isTDFrame) {
         for (int32_t m = 0; m < useMO; ++m) snap.moOcc[m] = 0.0;
         // Compute time-dependent 1-RDM in MO basis: D_MO = C^dagger S D_AO S C
@@ -1128,6 +1205,163 @@ void populateSingleSlaterTyped(
     }
     clearIfZero(snap.moPrimIm);
     appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
+    auto primaryState = std::find_if(
+        snap.stateIdentities.begin(), snap.stateIdentities.end(),
+        [](const StateIdentityRecord &entry) { return entry.stateId == 0; });
+    if (rhfDeterminant && primaryState != snap.stateIdentities.end()) {
+      primaryState->densityKind = "HF_DETERMINANT";
+      if (!meta.sourceCalculationCompleted) {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "the source SCF was not marked complete; exact determinant data were withheld";
+        snap.rhfDeterminant2RdmUnavailableReason =
+            "the rank-2 tensor requires a completed and converged source SCF";
+      } else if (!meta.sourceCalculationConverged) {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "ChronusQ did not report native SCF convergence; exact determinant data were withheld";
+        snap.rhfDeterminant2RdmUnavailableReason =
+            "the rank-2 tensor requires a solved and converged RHF determinant";
+      } else if (snap.nAlpha != snap.nBeta || snap.nAlpha != static_cast<int32_t>(ss.nOA) ||
+                 snap.nElectrons != 2 * snap.nAlpha || snap.nMO != snap.nAlpha ||
+                 snap.nExtMO != static_cast<int32_t>(NB)) {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "the native restricted-HF spin counts, occupations, or full orbital dimension did not match";
+        snap.rhfDeterminant2RdmUnavailableReason =
+            "the full-space pair tensor was withheld because the RHF determinant occupation map was inconsistent";
+      } else if (snap.rhfDeterminant1RdmUnavailableReason.empty()) {
+        const size_t dim = NB;
+        if (!ubasis.valid || dim == 0u ||
+            dim > std::numeric_limits<size_t>::max() / static_cast<size_t>(nPrimL) ||
+            snap.extMoPrimRe.size() != dim * static_cast<size_t>(nPrimL) ||
+            !ss.onePDM || !ss.aoints_ || !ss.aoints_->overlap ||
+            ss.onePDM->S().nRows() != dim ||
+            ss.aoints_->overlap->matrix().nRows() != dim ||
+            ss.mo[0].nRows() != dim) {
+          snap.rhfDeterminant1RdmUnavailableReason =
+              "the native AO density, overlap, coefficient matrix, or primitive map had incompatible dimensions";
+          snap.rhfDeterminant2RdmUnavailableReason =
+              "the full-space pair tensor was withheld because the native RHF 1-RDM basis was not verified";
+        } else {
+          const auto &overlap = ss.aoints_->overlap->matrix();
+          const auto &densityAO = ss.onePDM->S();
+          bool validDensity = true;
+          for (size_t p = 0; p < dim && validDensity; ++p)
+            for (size_t q = 0; q < dim && validDensity; ++q) {
+              double metricOverlap = 0.0;
+              for (size_t mu = 0; mu < dim; ++mu) {
+                const double cMuP = reVal(ss.mo[0](mu, p));
+                if (!std::isfinite(cMuP)) { validDensity = false; break; }
+                for (size_t nu = 0; nu < dim; ++nu) {
+                  const double sMuNu = reVal(overlap(mu, nu));
+                  const double cNuQ = reVal(ss.mo[0](nu, q));
+                  if (!std::isfinite(sMuNu) || !std::isfinite(cNuQ)) {
+                    validDensity = false;
+                    break;
+                  }
+                  metricOverlap += cMuP * sMuNu * cNuQ;
+                }
+              }
+              if (!pairReconstructionClose(metricOverlap, p == q ? 1.0 : 0.0))
+                validDensity = false;
+            }
+
+          cqmatrix::Matrix<MatsT> dmo(dim), tmp1(dim), tmp2(dim);
+          const MatsT *densityData = densityAO.pointer();
+          const auto *overlapData = overlap.pointer();
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+                     dim, dim, dim, MatsT(1.), densityData, dim, overlapData, dim,
+                     MatsT(0.), tmp1.pointer(), dim);
+          blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+                     dim, dim, dim, MatsT(1.), overlapData, dim, tmp1.pointer(), dim,
+                     MatsT(0.), tmp2.pointer(), dim);
+          dmo = tmp2.transform('N', ss.mo[0].pointer(), dim, dim);
+
+          RDM1Block rdm1;
+          rdm1.stateIndex0 = 0;
+          rdm1.stateId = 0;
+          rdm1.kind = "HF_DETERMINANT";
+          rdm1.spinComponent = "spin_summed";
+          rdm1.dimension = static_cast<int32_t>(dim);
+          rdm1.re.resize(dim * dim);
+          for (size_t p = 0; p < dim; ++p)
+            for (size_t q = 0; q < dim; ++q)
+              rdm1.re[p * dim + q] = reVal(dmo(p, q));
+
+          double trace = 0.0;
+          for (size_t p = 0; p < dim; ++p) {
+            for (size_t q = 0; q < dim; ++q) {
+              const double value = rdm1.re[p * dim + q];
+              const double expected = p == q && p < static_cast<size_t>(snap.nAlpha) ? 2.0 : 0.0;
+              if (!std::isfinite(value) ||
+                  !pairReconstructionClose(value, expected) ||
+                  !pairReconstructionClose(value, rdm1.re[q * dim + p])) {
+                validDensity = false;
+                break;
+              }
+              if (p == q) trace += value;
+            }
+            if (!validDensity) break;
+          }
+          if (!pairReconstructionClose(trace, static_cast<double>(snap.nElectrons)))
+            validDensity = false;
+          for (size_t p = 0; p < dim && validDensity; ++p)
+            for (size_t q = 0; q < dim && validDensity; ++q) {
+              double square = 0.0;
+              for (size_t r = 0; r < dim; ++r)
+                square += rdm1.re[p * dim + r] * rdm1.re[r * dim + q];
+              if (!pairReconstructionClose(square, 2.0 * rdm1.re[p * dim + q]))
+                validDensity = false;
+            }
+
+          if (!validDensity) {
+            snap.rhfDeterminant1RdmUnavailableReason =
+                "the native RHF density failed MO orthonormality, Hermiticity, occupation-spectrum, trace, or idempotency checks";
+            snap.rhfDeterminant2RdmUnavailableReason =
+                "the determinant-factorized 2-RDM was withheld because its matching native 1-RDM was not verified";
+          } else {
+            snap.oneRDMs.push_back(rdm1);
+            if (dim > std::numeric_limits<size_t>::max() / dim ||
+                dim * dim > std::numeric_limits<size_t>::max() / (dim * dim)) {
+              snap.rhfDeterminant2RdmUnavailableReason =
+                  "the full-space RHF pair tensor dimensions overflow the host address range";
+            } else {
+              const size_t n2 = dim * dim;
+              const size_t n4 = n2 * n2;
+              constexpr size_t maxRHFPairTensorElements = 16u * 1024u * 1024u;
+              if (n4 > maxRHFPairTensorElements) {
+                snap.rhfDeterminant2RdmUnavailableReason =
+                    "the full-space RHF pair tensor exceeds the configured 128 MiB export limit";
+              } else {
+                RDM2Block pair;
+                pair.stateIndex0 = 0;
+                pair.stateId = 0;
+                pair.kind = "HF_DETERMINANT";
+                pair.basisScope = "full_space";
+                pair.spinComponent = "spin_summed";
+                pair.nActive = static_cast<int32_t>(dim);
+                pair.re.resize(n4);
+                for (size_t p = 0; p < dim; ++p)
+                  for (size_t q = 0; q < dim; ++q)
+                    for (size_t r = 0; r < dim; ++r)
+                      for (size_t s = 0; s < dim; ++s) {
+                        const size_t index = (((p * dim + q) * dim + r) * dim) + s;
+                        pair.re[index] = rdm1.re[p * dim + q] * rdm1.re[r * dim + s] -
+                            0.5 * rdm1.re[p * dim + s] * rdm1.re[r * dim + q];
+                      }
+                snap.twoRDMs.push_back(std::move(pair));
+              }
+            }
+          }
+        }
+      }
+      if (!snap.rhfDeterminant1RdmUnavailableReason.empty() &&
+          snap.rhfDeterminant2RdmUnavailableReason.empty())
+        snap.rhfDeterminant2RdmUnavailableReason =
+            "the full-space pair tensor requires a matching verified RHF determinant 1-RDM";
+    } else if (!meta.isTDFrame) {
+      snap.rhfDeterminant1RdmUnavailableReason =
+          "exact determinant RDM export currently supports only real restricted closed-shell Hartree-Fock states";
+      snap.rhfDeterminant2RdmUnavailableReason = snap.rhfDeterminant1RdmUnavailableReason;
+    }
     return;
   }
 
@@ -1904,7 +2138,8 @@ void maybeRunDirectExport(
 
 void autoExportSingleSlater(
     SingleSlaterBase &ss, const EMPerturbation &pert,
-    const std::string &stem, bool isTDFrame, double timeAU, int32_t timeStepIndex) {
+    const std::string &stem, bool isTDFrame, double timeAU, int32_t timeStepIndex,
+    bool sourceCalculationConverged) {
   if (MPIRank(ss.comm) != 0) return;
   const char *envDir = std::getenv("CHRONUSQ_AIM_EXPORT_DIR");
   if (!envDir || !*envDir) return;
@@ -1915,6 +2150,7 @@ void autoExportSingleSlater(
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
   meta.sourceCalculationCompleted = true;
+  meta.sourceCalculationConverged = sourceCalculationConverged;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX

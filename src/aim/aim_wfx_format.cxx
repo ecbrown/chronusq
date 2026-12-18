@@ -321,7 +321,9 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
                   expectedTraceReal, 0.0, traceVerified);
     }
     for (const auto &block : snap.twoRDMs) {
-      const std::string basisId = "chronusq_electron_active_orbitals";
+      const bool fullSpace = block.basisScope == "full_space";
+      const std::string basisId = fullSpace
+          ? "chronusq_electron_orbitals" : "chronusq_electron_active_orbitals";
       const std::vector<std::string> basisIds(4u, basisId);
       const std::vector<uint64_t> dimensions(4u, static_cast<uint64_t>(block.nActive));
       std::vector<double> realValues(block.re.size()), imagValues(block.im.size());
@@ -350,8 +352,16 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
       bool hasExpectedTrace = false;
       double expectedTraceReal = 0.0;
       const auto oneRDM = std::find_if(snap.oneRDMs.begin(), snap.oneRDMs.end(),
-          [&block](const RDM1Block &candidate) { return candidate.stateId == block.stateId; });
-      if (oneRDM != snap.oneRDMs.end() && oneRDM->dimension > 0 &&
+          [&block](const RDM1Block &candidate) {
+            return candidate.stateId == block.stateId && candidate.kind == block.kind;
+          });
+      if (fullSpace && block.kind == "HF_DETERMINANT" && oneRDM != snap.oneRDMs.end() &&
+          oneRDM->dimension == block.nActive && oneRDM->dimension == snap.nExtMO &&
+          oneRDM->kind == "HF_DETERMINANT" && oneRDM->re.size() == n * n) {
+        const double electrons = static_cast<double>(snap.nElectrons);
+        expectedTraceReal = electrons * (electrons - 1.0);
+        hasExpectedTrace = std::isfinite(expectedTraceReal);
+      } else if (!fullSpace && oneRDM != snap.oneRDMs.end() && oneRDM->dimension > 0 &&
           snap.activeIndices0.size() == n &&
           oneRDM->re.size() == static_cast<size_t>(oneRDM->dimension) * oneRDM->dimension) {
         double activeElectrons = 0.0;
@@ -373,8 +383,10 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
           std::isfinite(traceImag) &&
           std::abs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + std::abs(expectedTraceReal)) &&
           std::abs(traceImag) <= 1.0e-8;
-      writeCommon(block.recordId, block.stateId, 2u, block.kind, "active_space", block.spinComponent,
-                  "ChronusQ state-specific active 2-RDM", basisIds, dimensions,
+      writeCommon(block.recordId, block.stateId, 2u, block.kind, block.basisScope, block.spinComponent,
+                  fullSpace ? "ChronusQ RHF determinant-factorized full-space 2-RDM"
+                            : "ChronusQ state-specific active 2-RDM",
+                  basisIds, dimensions,
                   realValues, imagValues, &permutation, true, traceReal, traceImag,
                   hasExpectedTrace, expectedTraceReal, 0.0, traceVerified);
     }

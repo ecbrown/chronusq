@@ -180,9 +180,16 @@ bool runDirectMcAimAnalysis(
     }
   } else if (!snap.isFourComp && snap.nElectrons > 0 && snap.nMO > 0 &&
              snap.largePrims.nPrimitives > 0) {
+    const bool hasCertifiedHfDeterminantPair = std::any_of(
+        snap.twoRDMs.begin(), snap.twoRDMs.end(),
+        [&snap](const RDM2Block &block) {
+          return block.stateId == snap.selectedStateId &&
+              block.kind == "HF_DETERMINANT" && block.basisScope == "full_space" &&
+              hasCertifiedScalarFullPair(snap, block);
+        });
     const bool hasDeterminantPair = !snap.isSpinor && !snap.isKSDFT &&
-                                    !snap.pairUnavailable &&
-                                    snap.twoRDMs.empty();
+        !snap.pairUnavailable &&
+        (snap.twoRDMs.empty() || hasCertifiedHfDeterminantPair);
     const bool loadDeterminantFromWfx =
         hasDeterminantPair && !wfxPath4c.empty();
     bool closedShellDeterminant = hasDeterminantPair && !snap.moOcc.empty();
