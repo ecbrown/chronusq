@@ -4,8 +4,8 @@ Vendored AIM hosted library (single-file ISO C17 amalgamation), MIT licensed (LI
 Do not edit aim.c or aim.h here: regenerate them from AIM and replace both files together.
 
 source      AIM release-0.0.2
-commit      e94e99ae60b93b29170bad0dcc150fc300328e41
+commit      4541497e6a024f919663405ce1142a5f230a2757
 generated   build-dev/hosted/aim.{h,c} of that tree, 2026-12-18
-aim.h       sha256 d3963fe62abcaaea7305229c1027b9ba886b8cdc19099ee30912019831ce0c80
-aim.c       sha256 9cec9aeb57e94d61351e0ec1f95137ac9c972b8f640da0b8bd6844679740a0fa
+aim.h       sha256 e5500cdfb2d50e0e8b5fcc208a68068a9bc998d8fdfa720a048be83ac5f08bc8
+aim.c       sha256 0e72bf2f5be2692bf3a7c27b1444b18ce36a30fec6234272071af737415c3221
 version     AIM_VERSION 0.0.2
