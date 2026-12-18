@@ -195,6 +195,12 @@ bool validateStateTwoRDM(RDM2Block &block, double activeElectrons) {
 
 void appendStateIdentity(WavefunctionSnapshot &snap, StateIdentityRecord record) {
   if (record.stateId < 0) return;
+  // AIM identifies a resolved native root by its symmetry sector and refuses a resolved root without
+  // one; a root whose sector is not labelled is reported as unresolved.
+  if (record.hasNativeRoot && record.nativeRootResolved && record.symmetry.empty()) {
+    record.nativeRootResolved = false;
+    appendDataStatus(record, "native root unresolved: no symmetry label");
+  }
   boundStateText(record.producer);
   boundStateText(record.method);
   boundStateText(record.symmetry);
@@ -229,10 +235,11 @@ StateIdentityRecord makeCorrelatedStateIdentity(
   record.hasNativeRoot = nativeRoot >= 0;
   record.nativeRoot = nativeRoot;
   record.nativeRootIndexBase = 0;
-  /* A native root ordinal is resolved independently of whether ChronusQ
-   * supplies a symmetry label. Preserve the known root and report missing
-   * symmetry in its own field/status. */
+  /* ChronusQ diagonalizes the CI Hamiltonian over the whole determinant space without point-group
+   * adaptation, so a root ordinal counts the roots of one sector: the totally symmetric irrep A of C1.
+   * AIM requires that sector label to treat a native root as resolved. */
   record.nativeRootResolved = record.hasNativeRoot;
+  if (record.hasNativeRoot) record.symmetry = "A";
   record.spinSector = stateSpinSector(snap);
   record.label = "ChronusQ root " + std::to_string(nativeRoot);
   record.hasEnergy = calculationCompleted && hasEnergy && std::isfinite(energyHartree);
@@ -247,7 +254,7 @@ StateIdentityRecord makeCorrelatedStateIdentity(
   record.ensembleMember = record.hasEnsembleMember;
   record.hasEnsembleWeight = stateAverage && hasWeight && std::isfinite(weight) && weight >= 0.0;
   record.ensembleWeight = record.hasEnsembleWeight ? weight : 0.0;
-  appendDataStatus(record, "symmetry/irrep unresolved: unavailable from ChronusQ state metadata");
+  appendDataStatus(record, "no point-group symmetry used: every root is irrep A of C1");
   if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
   if (stateAverage && !hasWeight) appendDataStatus(record, "state-average weight unavailable");
   else if (stateAverage && hasWeight && !record.hasEnsembleWeight)
@@ -558,14 +565,18 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.rank = 2;
     coverage.speciesByLeg = {"electron", "electron"};
     coverage.densityKind = block.kind;
-    coverage.status = block.fullSpaceReconstructionSupported ? "AVAILABLE"
-        : (block.basisScope == "active_space" ? "ACTIVE_SPACE_ONLY" : "UNAVAILABLE");
+    // The coverage status describes the stored tensor: ACTIVE_SPACE_ONLY for an active-space block,
+    // AVAILABLE for a full-space one. Whether the full-space pair can be rebuilt from an active
+    // block is a separate property, carried by the reason and by the active 2-RDM provenance.
+    coverage.status = block.basisScope == "active_space"
+        ? "ACTIVE_SPACE_ONLY"
+        : (block.fullSpaceReconstructionSupported ? "AVAILABLE" : "APPROXIMATE");
     coverage.reason = block.fullSpaceReconstructionSupported
         ? (determinantFullPair
             ? "the complete rank-2 tensor was exactly factorized from the verified solved RHF determinant; its full-space trace, matching 1-RDM contraction, symmetries, and orbital map passed"
-            : "the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction were verified")
+            : "active-space 2-RDM; the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction verify the full-space pair")
         : (activeMapValid
-            ? "ChronusQ supplied an active-space 2-RDM, but full-space reconstruction did not pass the exactness checks"
+            ? "ChronusQ supplied a 2-RDM, but full-space reconstruction did not pass the exactness checks"
             : "ChronusQ active-space 2-RDM basis could not be mapped to the exported orbital basis");
     snap.rdmCoverage.push_back(std::move(coverage));
   }

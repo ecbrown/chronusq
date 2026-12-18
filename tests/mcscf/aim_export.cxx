@@ -192,7 +192,8 @@ WavefunctionSnapshot makeSparseStateSnapshot() {
     state.selected = stateId == snap.selectedStateId;
     state.hasEnergy = stateId != 2;
     state.energyHartree = -1.0 - static_cast<double>(stateId) * 0.1;
-    state.dataStatus = "symmetry/irrep unresolved: unavailable from ChronusQ state metadata";
+    state.symmetry = "A";
+    state.dataStatus = "no point-group symmetry used: every root is irrep A of C1";
   }
   snap.stateIdentities[0].links = {
       RDMBlockLink{0, 1, 1, "CI_UNRELAXED", "RDM_BLOCK"},
@@ -308,8 +309,8 @@ TEST(AIM_EXPORT_STATE_CATALOG, preserves_sparse_root_ids_weights_and_rank_local_
   EXPECT_DOUBLE_EQ(pairTrace[0], expectedPairTrace[0]);
   EXPECT_DOUBLE_EQ(pairTrace[1], expectedPairTrace[1]);
   EXPECT_EQ(wfx.find("<AIM RDM WFX Orbital Basis ID>\n chronusq_electron_primitive_functions"), std::string::npos);
-  EXPECT_EQ(root1.find("<AIM State Symmetry>"), std::string::npos);
-  EXPECT_NE(root1.find("symmetry/irrep unresolved"), std::string::npos);
+  EXPECT_NE(root1.find("<AIM State Symmetry>\n A\n</AIM State Symmetry>"), std::string::npos);
+  EXPECT_NE(root1.find("irrep A of C1"), std::string::npos);
 }
 TEST(AIM_EXPORT_STATE_CATALOG, bounds_state_text_to_the_aim_field_capacity_in_wfx) {
   auto snap = makeSparseStateSnapshot();
