@@ -1,4 +1,4 @@
-Copyright (C) 2026 Eric Brown
+Copyright (C) 2026 Eric C. Brown
 
 Vendored AIM hosted library (single-file ISO C17 amalgamation), MIT licensed (LICENSE.aim).
 Do not edit aim.c or aim.h here: regenerate them from AIM and replace both files together.

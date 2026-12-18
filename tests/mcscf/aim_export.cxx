@@ -2,7 +2,7 @@
  *  This file is part of the Chronus Quantum (ChronusQ) software package
  *
  *  Copyright (C) 2014-2026 Li Research Group (University of Washington)
- *  Copyright (C) 2026 Eric Brown
+ *  Copyright (C) 2026 Eric C. Brown
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
