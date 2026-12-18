@@ -46,20 +46,105 @@ namespace ChronusQ {
       std::vector<double> exponents;     // [nPrimitives]
     };
 
+    struct ContractedShellArchive {
+      int32_t nShells = 0;
+      int32_t nPrimitives = 0;
+      std::vector<int32_t> centerIndex0;            // [nShells]
+      std::vector<int32_t> angularMomentum;         // [nShells]
+      std::vector<int32_t> isCartesian;             // [nShells], 0 spherical, 1 Cartesian
+      std::vector<int32_t> groupIndex;              // [nShells], repeated per native general contraction
+      std::vector<int32_t> coefficientsAreNormalized; // [nShells], libint2 normalized shell coefficients
+      std::vector<int32_t> primitiveOffsets;        // [nShells + 1]
+      std::vector<double> exponents;                // [nPrimitives]
+      std::vector<double> contractionCoefficients;  // [nPrimitives]
+    };
+
     struct RDM1Block {
       int32_t stateIndex0 = 0;
+      int64_t stateId = -1;
+      int64_t recordId = -1;
       std::string kind = "SCF";
       int32_t dimension = 0;
       std::vector<double> re; // row-major [dim * dim]
       std::vector<double> im; // optional [dim * dim]
+      std::string spinComponent;
     };
 
     struct RDM2Block {
       int32_t stateIndex0 = 0;
-      std::string kind = "MCSCF";
+      int64_t stateId = -1;
+      int64_t recordId = -1;
+      std::string kind = "CI_UNRELAXED";
+      std::string basisScope = "active_space";
+      bool fullSpaceReconstructionSupported = false;
       int32_t nActive = 0;
       std::vector<double> re; // row-major [n_act^4]
       std::vector<double> im; // optional [n_act^4]
+      std::string spinComponent;
+    };
+
+    struct RDMBlockLink {
+      int64_t recordId = -1;
+      uint64_t rank = 0;
+      int32_t wfxOrdinal = 0; // one-based ordinal within this rank's WFX block sequence
+      std::string densityKind;
+      std::string storage = "RDM_BLOCK";
+    };
+
+    struct StateIdentityRecord {
+      int64_t stateId = -1; // stable, file-local, zero-based ID
+      std::string producer = "ChronusQ";
+      std::string method;
+      std::string densityKind;
+      bool hasNativeRoot = false;
+      int64_t nativeRoot = -1;
+      int32_t nativeRootIndexBase = -1;
+      bool nativeRootResolved = false;
+      std::string symmetry; // empty when ChronusQ supplies no irrep
+      std::string spinSector;
+      bool hasMultiplicity = false;
+      int32_t multiplicity = 0;
+      bool hasSpinProjection = false;
+      double spinProjection = 0.0;
+      std::string label;
+      bool hasEnergy = false;
+      double energyHartree = 0.0;
+      bool hasEnsembleId = false;
+      int64_t ensembleId = -1;
+      std::string ensembleLabel;
+      bool hasEnsembleMember = false;
+      bool ensembleMember = false;
+      bool hasEnsembleWeight = false;
+      double ensembleWeight = 0.0;
+      bool solved = false;
+      bool converged = false;
+      bool selected = false;
+      std::string dataStatus;
+      std::vector<RDMBlockLink> links;
+    };
+
+    struct RDMBasisRoot {
+      std::string basisId;
+      uint64_t nFunctions = 0;
+    };
+
+    struct RDMBasisMap {
+      std::string basisId;
+      std::string parentBasisId;
+      int64_t stateId = -1; // -1 only for an exactly shared map
+      uint64_t nParentFunctions = 0;
+      uint64_t nFunctions = 0;
+      std::vector<double> coefficientsReal; // [nParentFunctions * nFunctions]
+      std::vector<uint64_t> activeToParent;
+    };
+
+    struct RDMCoverage {
+      int64_t stateId = -1;
+      uint64_t rank = 0;
+      std::vector<std::string> speciesByLeg;
+      std::string densityKind;
+      std::string status;
+      std::string reason;
     };
 
     struct GASSubspaceExport {
@@ -80,6 +165,7 @@ namespace ChronusQ {
       bool isKSDFT = false;
       bool pairUnavailable = false;
       bool isComplex = false;
+      bool basisExportValid = true;
 
       // Relativistic / Hamiltonian metadata
       std::string relHamiltonian = "NONE";
@@ -103,6 +189,8 @@ namespace ChronusQ {
       // Primitives
       UnrolledPrimitives largePrims;
       UnrolledPrimitives smallPrims;
+      ContractedShellArchive largeShells;
+      std::string smallBasisProvenance;
 
       // 1c MO representation
       int32_t nMO = 0;
@@ -128,12 +216,20 @@ namespace ChronusQ {
 
       // State-specific & state-averaged RDMs
       std::vector<RDM1Block> oneRDMs;
+      std::vector<StateIdentityRecord> stateIdentities;
+      std::vector<RDMBasisRoot> rdmBasisRoots;
+      std::vector<RDMBasisMap> rdmBasisMaps;
+      std::vector<RDMCoverage> rdmCoverage;
+      std::string rdmWfxOrbitalBasisId;
+      int64_t selectedStateId = -1;
       int32_t nRoots = 1;
       int32_t nActive = 0;
       std::vector<int32_t> activeIndices0; // [nActive] (0-based into MO/spinor space)
       std::vector<RDM2Block> twoRDMs;
       bool stateAverage = false;
       std::vector<double> saWeights;
+      int32_t nFixedInactiveOrbitals = -1;
+      bool fullPairReconstructionSupported = false;
 
       // GAS metadata
       std::vector<GASSubspaceExport> gasSpaces;
@@ -142,6 +238,7 @@ namespace ChronusQ {
       std::string mcCoordinateFrame = "body_frame";
       std::string mcRdmNorm = "PARTICLE_COUNTING";
       struct QuantumSpeciesExport {
+        int64_t stateId = -1;
         std::string symbol = "H";
         double massMe = 1836.152673426;
         double charge = 1.0;
@@ -181,9 +278,15 @@ namespace ChronusQ {
       std::string title;
       std::string methodName;
       std::string densityKind;
+      int64_t selectedRoot = 0;
       double timeAU = 0.0;
       int32_t timeStepIndex = 0;
       bool isTDFrame = false;
+      /* Direct snapshot callers must assert solver completion explicitly.
+       * Auto-export entry points set completed after their driver returns;
+       * convergence stays false unless the host reports it. */
+      bool sourceCalculationCompleted = false;
+      bool sourceCalculationConverged = false;
     };
 
     int32_t lxyzToKeithType(int32_t lx, int32_t ly, int32_t lz);

@@ -33,7 +33,10 @@ extern "C" {
 
 typedef struct cq_aimh5_rdm1_block {
     int32_t state_index;
+    int64_t state_id;
+    int64_t record_id;
     const char *kind;
+    const char *spin_component;
     int32_t dimension;
     const double *re;
     const double *im; /* nullable for 1c */
@@ -41,13 +44,84 @@ typedef struct cq_aimh5_rdm1_block {
 
 typedef struct cq_aimh5_rdm2_block {
     int32_t state_index;
+    int64_t state_id;
+    int64_t record_id;
     const char *kind;
+    const char *spin_component;
     int32_t n_active;
+    const char *basis_scope;
+    int32_t full_space_reconstruction_supported;
     const double *re;
     const double *im; /* nullable for 1c */
 } cq_aimh5_rdm2_block;
 
+typedef struct cq_aimh5_rdm_link {
+    int64_t record_id;
+    uint64_t rank;
+    int32_t wfx_ordinal;
+    const char *density_kind;
+    const char *storage;
+} cq_aimh5_rdm_link;
+
+typedef struct cq_aimh5_state_identity {
+    int64_t state_id;
+    const char *producer;
+    const char *method;
+    const char *symmetry;
+    const char *spin_sector;
+    const char *label;
+    const char *ensemble_label;
+    const char *data_status;
+    int32_t has_native_root;
+    int64_t native_root;
+    int32_t native_root_index_base;
+    int32_t native_root_resolved;
+    int32_t has_multiplicity;
+    int32_t multiplicity;
+    int32_t has_spin_projection;
+    double spin_projection;
+    int32_t has_energy;
+    double energy_hartree;
+    int32_t has_ensemble_id;
+    int64_t ensemble_id;
+    int32_t has_ensemble_member;
+    int32_t ensemble_member;
+    int32_t has_ensemble_weight;
+    double ensemble_weight;
+    int32_t solved;
+    int32_t converged;
+    int32_t selected;
+    int32_t n_links;
+    const cq_aimh5_rdm_link *links;
+} cq_aimh5_state_identity;
+
+typedef struct cq_aimh5_rdm_basis_root {
+    const char *basis_id;
+    uint64_t n_functions;
+} cq_aimh5_rdm_basis_root;
+
+typedef struct cq_aimh5_rdm_basis_map {
+    const char *basis_id;
+    const char *parent_basis_id;
+    int64_t state_id;
+    uint64_t n_parent_functions;
+    uint64_t n_functions;
+    const double *coefficients_real;
+    const uint64_t *active_to_parent;
+} cq_aimh5_rdm_basis_map;
+
+typedef struct cq_aimh5_rdm_coverage {
+    int64_t state_id;
+    uint64_t rank;
+    int32_t species_count;
+    const char *const *species_by_leg;
+    const char *density_kind;
+    const char *status;
+    const char *reason;
+} cq_aimh5_rdm_coverage;
+
 typedef struct cq_aimh5_mc_species {
+    int64_t state_id;
     const char *symbol;
     double mass_me;
     double charge;
@@ -104,6 +178,18 @@ typedef struct cq_aimh5_data {
     const int32_t *l_lz;
     const double *l_exponents;
 
+    /* Optional native contracted-shell archive, independent of unrolled data. */
+    int32_t n_basis_shells;
+    int32_t n_basis_shell_primitives;
+    const int32_t *basis_shell_center0; /* [n_basis_shells] */
+    const int32_t *basis_shell_l; /* [n_basis_shells] */
+    const int32_t *basis_shell_is_cartesian; /* [n_basis_shells] */
+    const int32_t *basis_shell_group; /* [n_basis_shells] */
+    const int32_t *basis_shell_coefficients_normalized; /* [n_basis_shells] */
+    const int32_t *basis_shell_primitive_offsets; /* [n_basis_shells + 1] */
+    const double *basis_shell_exponents; /* [n_basis_shell_primitives] */
+    const double *basis_shell_contraction_coefficients; /* [n_basis_shell_primitives] */
+
     /* small primitives (4c only) */
     int32_t n_prim_s;
     const int32_t *s_center0;
@@ -141,6 +227,22 @@ typedef struct cq_aimh5_data {
     const int32_t *active_indices0; /* [n_active] */
     int32_t n_rdm2_blocks;
     const cq_aimh5_rdm2_block *rdm2_blocks;
+
+    /* State identity and state-average provenance. */
+    int32_t n_state_identities;
+    const cq_aimh5_state_identity *state_identities;
+    const char *rdm_wfx_orbital_basis_id;
+    int32_t n_rdm_basis_roots;
+    const cq_aimh5_rdm_basis_root *rdm_basis_roots;
+    int32_t n_rdm_basis_maps;
+    const cq_aimh5_rdm_basis_map *rdm_basis_maps;
+    int32_t n_rdm_coverage;
+    const cq_aimh5_rdm_coverage *rdm_coverage;
+    int32_t state_average;
+    int32_t n_sa_weights;
+    const double *sa_weights;
+    const int64_t *sa_state_ids;
+    const char *small_basis_provenance;
 
     /* GAS metadata */
     int32_t n_gas;

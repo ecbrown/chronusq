@@ -24,6 +24,7 @@
 
 #include <aim/aim_export.hpp>
 #include <aim/aim_h5_writer.h>
+#include "aim_pair_reconstruction.hpp"
 
 #include <filesystem>
 #include <vector>
@@ -32,6 +33,7 @@ namespace ChronusQ {
 namespace aim {
 
 bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
+  if (!snap.basisExportValid) return false;
   std::error_code ec;
   auto parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
@@ -46,7 +48,12 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.is_spinor = snap.isSpinor ? 1 : 0;
   d.is_four_component = snap.isFourComp ? 1 : 0;
   d.is_spin_free = (snap.relHamiltonian == "SF-DYALL") ? 1 : 0;
-  d.pair_density_unavailable = snap.pairUnavailable ? 1 : 0;
+  const bool pairDataExpected = snap.nActive > 0 || !snap.twoRDMs.empty();
+  const bool selectedPairCertified = snap.nC == 1 &&
+      hasCertifiedSelectedScalarFullPair(snap);
+  d.pair_density_unavailable =
+      (snap.pairUnavailable ||
+       (snap.nC == 1 && pairDataExpected && !selectedPairCertified)) ? 1 : 0;
 
   d.n_atoms = snap.nAtoms;
   d.net_charge = static_cast<double>(snap.netCharge);
@@ -81,6 +88,8 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   };
 
   std::vector<int32_t> llx, lly, llz, slx, sly, slz;
+  d.small_basis_provenance = snap.smallBasisProvenance.empty()
+      ? nullptr : snap.smallBasisProvenance.c_str();
   splitLxyz(snap.largePrims, llx, lly, llz);
   d.n_prim_l = snap.largePrims.nPrimitives;
   d.l_center0 = snap.largePrims.centerIndex0.empty() ? nullptr : snap.largePrims.centerIndex0.data();
@@ -88,6 +97,20 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.l_ly = lly.empty() ? nullptr : lly.data();
   d.l_lz = llz.empty() ? nullptr : llz.data();
   d.l_exponents = snap.largePrims.exponents.empty() ? nullptr : snap.largePrims.exponents.data();
+
+  d.n_basis_shells = snap.largeShells.nShells;
+  d.n_basis_shell_primitives = snap.largeShells.nPrimitives;
+  d.basis_shell_center0 = snap.largeShells.centerIndex0.empty() ? nullptr : snap.largeShells.centerIndex0.data();
+  d.basis_shell_l = snap.largeShells.angularMomentum.empty() ? nullptr : snap.largeShells.angularMomentum.data();
+  d.basis_shell_is_cartesian = snap.largeShells.isCartesian.empty() ? nullptr : snap.largeShells.isCartesian.data();
+  d.basis_shell_group = snap.largeShells.groupIndex.empty() ? nullptr : snap.largeShells.groupIndex.data();
+  d.basis_shell_coefficients_normalized = snap.largeShells.coefficientsAreNormalized.empty()
+      ? nullptr : snap.largeShells.coefficientsAreNormalized.data();
+  d.basis_shell_primitive_offsets = snap.largeShells.primitiveOffsets.empty()
+      ? nullptr : snap.largeShells.primitiveOffsets.data();
+  d.basis_shell_exponents = snap.largeShells.exponents.empty() ? nullptr : snap.largeShells.exponents.data();
+  d.basis_shell_contraction_coefficients = snap.largeShells.contractionCoefficients.empty()
+      ? nullptr : snap.largeShells.contractionCoefficients.data();
 
   if (snap.smallPrims.nPrimitives > 0) {
     splitLxyz(snap.smallPrims, slx, sly, slz);
@@ -129,7 +152,11 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   std::vector<cq_aimh5_rdm1_block> r1Blks(snap.oneRDMs.size());
   for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
     r1Blks[i].state_index = snap.oneRDMs[i].stateIndex0;
+    r1Blks[i].state_id = snap.oneRDMs[i].stateId;
+    r1Blks[i].record_id = snap.oneRDMs[i].recordId;
     r1Blks[i].kind = snap.oneRDMs[i].kind.c_str();
+    r1Blks[i].spin_component = snap.oneRDMs[i].spinComponent.empty()
+        ? nullptr : snap.oneRDMs[i].spinComponent.c_str();
     r1Blks[i].dimension = snap.oneRDMs[i].dimension;
     r1Blks[i].re = snap.oneRDMs[i].re.data();
     r1Blks[i].im = snap.oneRDMs[i].im.empty() ? nullptr : snap.oneRDMs[i].im.data();
@@ -140,8 +167,15 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   std::vector<cq_aimh5_rdm2_block> r2Blks(snap.twoRDMs.size());
   for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
     r2Blks[i].state_index = snap.twoRDMs[i].stateIndex0;
+    r2Blks[i].state_id = snap.twoRDMs[i].stateId;
+    r2Blks[i].record_id = snap.twoRDMs[i].recordId;
     r2Blks[i].kind = snap.twoRDMs[i].kind.c_str();
+    r2Blks[i].spin_component = snap.twoRDMs[i].spinComponent.empty()
+        ? nullptr : snap.twoRDMs[i].spinComponent.c_str();
     r2Blks[i].n_active = snap.twoRDMs[i].nActive;
+    r2Blks[i].basis_scope = snap.twoRDMs[i].basisScope.c_str();
+    r2Blks[i].full_space_reconstruction_supported =
+        hasCertifiedScalarFullPair(snap, snap.twoRDMs[i]) ? 1 : 0;
     r2Blks[i].re = snap.twoRDMs[i].re.data();
     r2Blks[i].im = snap.twoRDMs[i].im.empty() ? nullptr : snap.twoRDMs[i].im.data();
   }
@@ -150,6 +184,106 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.active_indices0 = snap.activeIndices0.empty() ? nullptr : snap.activeIndices0.data();
   d.n_rdm2_blocks = static_cast<int32_t>(r2Blks.size());
   d.rdm2_blocks = r2Blks.empty() ? nullptr : r2Blks.data();
+
+  std::vector<std::vector<cq_aimh5_rdm_link>> stateLinks(snap.stateIdentities.size());
+  std::vector<cq_aimh5_state_identity> stateIdentities(snap.stateIdentities.size());
+  for (size_t i = 0; i < snap.stateIdentities.size(); ++i) {
+    const auto &src = snap.stateIdentities[i];
+    auto &dst = stateIdentities[i];
+    stateLinks[i].resize(src.links.size());
+    for (size_t j = 0; j < src.links.size(); ++j) {
+      const auto &sourceLink = src.links[j];
+      auto &link = stateLinks[i][j];
+      link.record_id = sourceLink.recordId;
+      link.rank = sourceLink.rank;
+      link.wfx_ordinal = sourceLink.wfxOrdinal;
+      link.density_kind = sourceLink.densityKind.c_str();
+      link.storage = sourceLink.storage.c_str();
+    }
+    dst.state_id = src.stateId;
+    dst.producer = src.producer.c_str();
+    dst.method = src.method.c_str();
+    dst.symmetry = src.symmetry.c_str();
+    dst.spin_sector = src.spinSector.c_str();
+    dst.label = src.label.c_str();
+    dst.ensemble_label = src.ensembleLabel.c_str();
+    dst.data_status = src.dataStatus.c_str();
+    dst.has_native_root = src.hasNativeRoot ? 1 : 0;
+    dst.native_root = src.nativeRoot;
+    dst.native_root_index_base = src.nativeRootIndexBase;
+    dst.native_root_resolved = src.nativeRootResolved ? 1 : 0;
+    dst.has_multiplicity = src.hasMultiplicity ? 1 : 0;
+    dst.multiplicity = src.multiplicity;
+    dst.has_spin_projection = src.hasSpinProjection ? 1 : 0;
+    dst.spin_projection = src.spinProjection;
+    dst.has_energy = src.hasEnergy ? 1 : 0;
+    dst.energy_hartree = src.energyHartree;
+    dst.has_ensemble_id = src.hasEnsembleId ? 1 : 0;
+    dst.ensemble_id = src.ensembleId;
+    dst.has_ensemble_member = src.hasEnsembleMember ? 1 : 0;
+    dst.ensemble_member = src.ensembleMember ? 1 : 0;
+    dst.has_ensemble_weight = src.hasEnsembleWeight ? 1 : 0;
+    dst.ensemble_weight = src.ensembleWeight;
+    dst.solved = src.solved ? 1 : 0;
+    dst.converged = src.converged ? 1 : 0;
+    dst.selected = src.selected ? 1 : 0;
+    dst.n_links = static_cast<int32_t>(stateLinks[i].size());
+    dst.links = stateLinks[i].empty() ? nullptr : stateLinks[i].data();
+  }
+  d.n_state_identities = static_cast<int32_t>(stateIdentities.size());
+  d.state_identities = stateIdentities.empty() ? nullptr : stateIdentities.data();
+
+  std::vector<cq_aimh5_rdm_basis_root> basisRoots(snap.rdmBasisRoots.size());
+  for (size_t i = 0; i < snap.rdmBasisRoots.size(); ++i) {
+    basisRoots[i].basis_id = snap.rdmBasisRoots[i].basisId.c_str();
+    basisRoots[i].n_functions = snap.rdmBasisRoots[i].nFunctions;
+  }
+  d.rdm_wfx_orbital_basis_id = snap.rdmWfxOrbitalBasisId.empty()
+      ? nullptr : snap.rdmWfxOrbitalBasisId.c_str();
+  d.n_rdm_basis_roots = static_cast<int32_t>(basisRoots.size());
+  d.rdm_basis_roots = basisRoots.empty() ? nullptr : basisRoots.data();
+
+  std::vector<cq_aimh5_rdm_basis_map> basisMaps(snap.rdmBasisMaps.size());
+  for (size_t i = 0; i < snap.rdmBasisMaps.size(); ++i) {
+    const auto &src = snap.rdmBasisMaps[i];
+    basisMaps[i].basis_id = src.basisId.c_str();
+    basisMaps[i].parent_basis_id = src.parentBasisId.c_str();
+    basisMaps[i].state_id = src.stateId;
+    basisMaps[i].n_parent_functions = src.nParentFunctions;
+    basisMaps[i].n_functions = src.nFunctions;
+    basisMaps[i].coefficients_real = src.coefficientsReal.empty() ? nullptr : src.coefficientsReal.data();
+    basisMaps[i].active_to_parent = src.activeToParent.empty() ? nullptr : src.activeToParent.data();
+  }
+  d.n_rdm_basis_maps = static_cast<int32_t>(basisMaps.size());
+  d.rdm_basis_maps = basisMaps.empty() ? nullptr : basisMaps.data();
+
+  std::vector<std::vector<const char *>> coverageSpecies(snap.rdmCoverage.size());
+  std::vector<cq_aimh5_rdm_coverage> coverage(snap.rdmCoverage.size());
+  for (size_t i = 0; i < snap.rdmCoverage.size(); ++i) {
+    const auto &src = snap.rdmCoverage[i];
+    coverageSpecies[i].resize(src.speciesByLeg.size());
+    for (size_t leg = 0; leg < src.speciesByLeg.size(); ++leg)
+      coverageSpecies[i][leg] = src.speciesByLeg[leg].c_str();
+    coverage[i].state_id = src.stateId;
+    coverage[i].rank = src.rank;
+    coverage[i].species_count = static_cast<int32_t>(coverageSpecies[i].size());
+    coverage[i].species_by_leg = coverageSpecies[i].empty() ? nullptr : coverageSpecies[i].data();
+    coverage[i].density_kind = src.densityKind.c_str();
+    coverage[i].status = src.status.c_str();
+    coverage[i].reason = src.reason.c_str();
+  }
+  d.n_rdm_coverage = static_cast<int32_t>(coverage.size());
+  d.rdm_coverage = coverage.empty() ? nullptr : coverage.data();
+
+  d.state_average = snap.stateAverage ? 1 : 0;
+  d.n_sa_weights = static_cast<int32_t>(snap.saWeights.size());
+  d.sa_weights = snap.saWeights.empty() ? nullptr : snap.saWeights.data();
+  std::vector<int64_t> saStateIds;
+  if (snap.stateAverage && snap.saWeights.size() == static_cast<size_t>(snap.nRoots)) {
+    saStateIds.resize(snap.saWeights.size());
+    for (size_t i = 0; i < saStateIds.size(); ++i) saStateIds[i] = static_cast<int64_t>(i);
+  }
+  d.sa_state_ids = saStateIds.empty() ? nullptr : saStateIds.data();
 
   std::vector<int32_t> gOrb, gMin, gMax;
   if (!snap.gasSpaces.empty()) {
@@ -193,6 +327,7 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
       const auto &src = snap.quantumSpecies[s];
       splitLxyz(src.prims, mcLx[s], mcLy[s], mcLz[s]);
       auto &dst = mcSp[s];
+      dst.state_id = src.stateId;
       dst.symbol = src.symbol.c_str();
       dst.mass_me = src.massMe;
       dst.charge = src.charge;

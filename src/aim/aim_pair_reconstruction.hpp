@@ -1,0 +1,255 @@
+/*
+ *  This file is part of the Chronus Quantum (ChronusQ) software package
+ *
+ *  Copyright (C) 2014-2026 Li Research Group (University of Washington)
+ *  Copyright (C) 2026 Eric Brown
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+#pragma once
+
+#include <aim/aim_export.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace ChronusQ::aim {
+
+inline bool pairReconstructionClose(double actual, double expected) {
+  return std::isfinite(actual) && std::isfinite(expected) &&
+      std::abs(actual - expected) <= 1.0e-6 * std::max(1.0, std::abs(expected));
+}
+
+/*
+ * A scalar active tensor is a full-space pair density only when the host's
+ * fixed inactive determinant, solved state identity, active map, retained MO map,
+ * one-RDM and active-pair contraction all agree. The bridge and both writers
+ * use this same predicate; an active tensor that fails any check remains
+ * archived as active-space-only data.
+ */
+inline bool canReconstructScalarFullPair(
+    const WavefunctionSnapshot &snap, const RDM2Block &pair) {
+  if (snap.nC != 1 || snap.isSpinor || snap.isFourComp || snap.isKSDFT ||
+      pair.kind != "CI_UNRELAXED" || pair.basisScope != "active_space" ||
+      (pair.spinComponent != "spin_summed" && !pair.spinComponent.empty()) ||
+      pair.stateId < 0 || pair.nActive <= 0 || snap.nActive != pair.nActive ||
+      snap.nMO <= 0 || snap.nExtMO <= 0 || snap.nMO > snap.nExtMO ||
+      snap.moOcc.size() != static_cast<size_t>(snap.nMO) ||
+      snap.activeIndices0.size() != static_cast<size_t>(pair.nActive) ||
+      snap.largePrims.nPrimitives <= 0 || snap.extMoPrimRe.empty())
+    return false;
+
+  const auto state = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&pair](const StateIdentityRecord &entry) {
+        return entry.stateId == pair.stateId && entry.solved &&
+            entry.densityKind == pair.kind;
+      });
+  if (state == snap.stateIdentities.end()) return false;
+
+  const auto one = std::find_if(
+      snap.oneRDMs.begin(), snap.oneRDMs.end(),
+      [&pair](const RDM1Block &entry) {
+        return entry.stateId == pair.stateId && entry.kind == pair.kind &&
+            (entry.spinComponent == "spin_summed" || entry.spinComponent.empty());
+      });
+  if (one == snap.oneRDMs.end() || one->dimension != snap.nExtMO) return false;
+
+  const size_t dim = static_cast<size_t>(one->dimension);
+  const size_t n = static_cast<size_t>(pair.nActive);
+  const size_t nPrim = static_cast<size_t>(snap.largePrims.nPrimitives);
+  if (dim == 0 || n == 0 || dim > std::numeric_limits<size_t>::max() / dim ||
+      n > std::numeric_limits<size_t>::max() / n ||
+      dim > std::numeric_limits<size_t>::max() / n)
+    return false;
+  const size_t dim2 = dim * dim;
+  const size_t n2 = n * n;
+  if (n2 > std::numeric_limits<size_t>::max() / n2 ||
+      dim > std::numeric_limits<size_t>::max() / nPrim ||
+      nPrim > std::numeric_limits<size_t>::max() / dim)
+    return false;
+  const size_t n4 = n2 * n2;
+  if (one->re.size() != dim2 || (!one->im.empty() && one->im.size() != dim2) ||
+      pair.re.size() != n4 || (!pair.im.empty() && pair.im.size() != n4) ||
+      snap.extMoPrimRe.size() != dim * nPrim ||
+      (!snap.extMoPrimIm.empty() && snap.extMoPrimIm.size() != dim * nPrim))
+    return false;
+
+  for (double value : one->re)
+    if (!std::isfinite(value)) return false;
+  for (double value : one->im)
+    if (!std::isfinite(value) || std::abs(value) > 1.0e-13) return false;
+  for (double value : pair.re)
+    if (!std::isfinite(value)) return false;
+  for (double value : pair.im)
+    if (!std::isfinite(value) || std::abs(value) > 1.0e-13) return false;
+  for (double value : snap.extMoPrimRe)
+    if (!std::isfinite(value)) return false;
+  for (double value : snap.extMoPrimIm)
+    if (!std::isfinite(value) || std::abs(value) > 1.0e-13) return false;
+
+  const std::string &orbitalBasisId = snap.rdmWfxOrbitalBasisId;
+  if (orbitalBasisId.empty()) return false;
+  const auto orbitalMap = std::find_if(
+      snap.rdmBasisMaps.begin(), snap.rdmBasisMaps.end(),
+      [&orbitalBasisId, &dim, &nPrim, &pair](const RDMBasisMap &map) {
+        return map.basisId == orbitalBasisId &&
+            (map.stateId == -1 || map.stateId == pair.stateId) &&
+            map.nParentFunctions == nPrim && map.nFunctions == dim &&
+            map.coefficientsReal.size() == nPrim * dim;
+      });
+  if (orbitalMap == snap.rdmBasisMaps.end()) return false;
+  const auto primitiveRoot = std::find_if(
+      snap.rdmBasisRoots.begin(), snap.rdmBasisRoots.end(),
+      [&orbitalMap, &nPrim](const RDMBasisRoot &root) {
+        return root.basisId == orbitalMap->parentBasisId && root.nFunctions == nPrim;
+      });
+  if (primitiveRoot == snap.rdmBasisRoots.end()) return false;
+  for (size_t primitive = 0; primitive < nPrim; ++primitive)
+    for (size_t mo = 0; mo < dim; ++mo) {
+      const double mapped = orbitalMap->coefficientsReal[primitive * dim + mo];
+      const double retained = snap.extMoPrimRe[mo * nPrim + primitive];
+      if (!pairReconstructionClose(mapped, retained)) return false;
+    }
+
+  const std::string activeBasisId = "chronusq_electron_active_orbitals";
+  const auto activeMap = std::find_if(
+      snap.rdmBasisMaps.begin(), snap.rdmBasisMaps.end(),
+      [&activeBasisId, &orbitalBasisId, &dim, &n, &pair](const RDMBasisMap &map) {
+        return map.basisId == activeBasisId && map.parentBasisId == orbitalBasisId &&
+            (map.stateId == -1 || map.stateId == pair.stateId) &&
+            map.nParentFunctions == dim && map.nFunctions == n &&
+            map.coefficientsReal.size() == dim * n &&
+            map.activeToParent.size() == n;
+      });
+  if (activeMap == snap.rdmBasisMaps.end()) return false;
+
+  std::vector<uint8_t> active(dim, 0u);
+  for (size_t a = 0; a < n; ++a) {
+    const int32_t parent = snap.activeIndices0[a];
+    if (parent < 0 || parent >= snap.nMO || activeMap->activeToParent[a] != static_cast<uint64_t>(parent) ||
+        active[static_cast<size_t>(parent)] != 0u)
+      return false;
+    active[static_cast<size_t>(parent)] = 1u;
+  }
+  for (size_t parent = 0; parent < dim; ++parent)
+    for (size_t a = 0; a < n; ++a) {
+      const double expected =
+          parent == static_cast<size_t>(snap.activeIndices0[a]) ? 1.0 : 0.0;
+      if (!pairReconstructionClose(
+              activeMap->coefficientsReal[parent * n + a], expected))
+        return false;
+    }
+
+  double activeElectrons = 0.0;
+  size_t nInactiveOccupied = 0;
+  for (size_t p = 0; p < dim; ++p) {
+    for (size_t q = 0; q < dim; ++q) {
+      const double value = one->re[p * dim + q];
+      if (!pairReconstructionClose(value, one->re[q * dim + p])) return false;
+      if (active[p] == 0u || active[q] == 0u) {
+        double expected = 0.0;
+        if (p == q && p < static_cast<size_t>(snap.nMO)) {
+          const double occupation = snap.moOcc[p];
+          if (!std::isfinite(occupation) ||
+              !(pairReconstructionClose(occupation, 0.0) ||
+                pairReconstructionClose(occupation, 2.0)))
+            return false;
+          if (snap.nFixedInactiveOrbitals >= 0 &&
+              !pairReconstructionClose(occupation, 2.0))
+            return false;
+          if (pairReconstructionClose(occupation, 2.0)) ++nInactiveOccupied;
+          expected = occupation;
+        }
+        if (!pairReconstructionClose(value, expected)) return false;
+      }
+    }
+    if (active[p] != 0u) activeElectrons += one->re[p * dim + p];
+  }
+  const double expectedTotal = static_cast<double>(snap.nElectrons);
+  double inactiveElectrons = 0.0;
+  for (size_t p = 0; p < static_cast<size_t>(snap.nMO); ++p)
+    if (active[p] == 0u) inactiveElectrons += snap.moOcc[p];
+  if (!std::isfinite(activeElectrons) || !std::isfinite(inactiveElectrons) ||
+      (snap.nFixedInactiveOrbitals >= 0 &&
+       (nInactiveOccupied != static_cast<size_t>(snap.nFixedInactiveOrbitals) ||
+        static_cast<size_t>(snap.nMO) != n +
+            static_cast<size_t>(snap.nFixedInactiveOrbitals))) ||
+      (snap.nFixedInactiveOrbitals < 0 &&
+       (nInactiveOccupied > 0 || static_cast<size_t>(snap.nMO) != n)) ||
+      !pairReconstructionClose(activeElectrons + inactiveElectrons, expectedTotal))
+    return false;
+
+  double pairTrace = 0.0;
+  for (size_t p = 0; p < n; ++p)
+    for (size_t r = 0; r < n; ++r) {
+      const size_t index = (((p * n + p) * n + r) * n) + r;
+      pairTrace += pair.re[index];
+    }
+  const double expectedPairTrace = activeElectrons * (activeElectrons - 1.0);
+  if (!pairReconstructionClose(pairTrace, expectedPairTrace)) return false;
+
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) {
+      double contraction = 0.0;
+      for (size_t r = 0; r < n; ++r)
+        contraction += pair.re[(((p * n + q) * n + r) * n) + r];
+      const size_t gp = static_cast<size_t>(snap.activeIndices0[p]);
+      const size_t gq = static_cast<size_t>(snap.activeIndices0[q]);
+      const double expected = (activeElectrons - 1.0) * one->re[gp * dim + gq];
+      if (!pairReconstructionClose(contraction, expected)) return false;
+    }
+
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q)
+      for (size_t r = 0; r < n; ++r)
+        for (size_t s = 0; s < n; ++s) {
+          const double value = pair.re[(((p * n + q) * n + r) * n) + s];
+          const double pairExchange = pair.re[(((r * n + s) * n + p) * n) + q];
+          const double hermitian = pair.re[(((q * n + p) * n + s) * n) + r];
+          if (!pairReconstructionClose(value, pairExchange) ||
+              !pairReconstructionClose(value, hermitian))
+            return false;
+        }
+
+  return true;
+}
+
+inline bool hasCertifiedScalarFullPair(
+    const WavefunctionSnapshot &snap, const RDM2Block &pair) {
+  return pair.fullSpaceReconstructionSupported && canReconstructScalarFullPair(snap, pair);
+}
+
+inline bool hasCertifiedSelectedScalarFullPair(const WavefunctionSnapshot &snap) {
+  if (snap.pairUnavailable || !snap.fullPairReconstructionSupported ||
+      snap.selectedStateId < 0)
+    return false;
+  const auto selected = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&snap](const StateIdentityRecord &entry) {
+        return entry.stateId == snap.selectedStateId && entry.selected && entry.solved;
+      });
+  if (selected == snap.stateIdentities.end()) return false;
+  const auto pair = std::find_if(
+      snap.twoRDMs.begin(), snap.twoRDMs.end(),
+      [&snap](const RDM2Block &entry) {
+        return entry.stateId == snap.selectedStateId && entry.kind == "CI_UNRELAXED";
+      });
+  return pair != snap.twoRDMs.end() && hasCertifiedScalarFullPair(snap, *pair);
+}
+
+} // namespace ChronusQ::aim

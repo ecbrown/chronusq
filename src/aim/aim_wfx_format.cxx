@@ -23,18 +23,42 @@
  */
 
 #include <aim/aim_export.hpp>
+#include "aim_pair_reconstruction.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace ChronusQ {
 namespace aim {
 
 namespace {
+
+bool hasRealExtendedMOCoefficients(const WavefunctionSnapshot &snap) {
+  if (snap.nExtMO <= 0 || snap.largePrims.nPrimitives <= 0) return false;
+  const size_t nExtMO = static_cast<size_t>(snap.nExtMO);
+  const size_t nPrimitives = static_cast<size_t>(snap.largePrims.nPrimitives);
+  if (nExtMO > std::numeric_limits<size_t>::max() / nPrimitives ||
+      snap.extMoPrimRe.size() != nExtMO * nPrimitives) return false;
+  return (snap.extMoPrimIm.empty() || snap.extMoPrimIm.size() == snap.extMoPrimRe.size()) &&
+      (snap.extMoPrimIm.empty() ||
+      std::all_of(snap.extMoPrimIm.begin(), snap.extMoPrimIm.end(),
+                  [](double coefficient) { return coefficient == 0.0; }));
+}
+
+template <typename RDMBlockType>
+bool hasRealRdmBlocks(const std::vector<RDMBlockType> &blocks) {
+  return std::all_of(blocks.begin(), blocks.end(), [](const RDMBlockType &block) {
+    return block.im.empty() ||
+        std::all_of(block.im.begin(), block.im.end(),
+                    [](double value) { return std::isfinite(value) && value == 0.0; });
+  });
+}
 
 void writeRealArray(std::ostringstream &os, const char *tag, const std::vector<double> &arr, size_t perLine = 5) {
   os << "<" << tag << ">\n" << std::setprecision(16) << std::scientific;
@@ -52,6 +76,327 @@ void writeIntArray(std::ostringstream &os, const char *tag, const std::vector<in
     if ((i + 1) % perLine == 0 || i + 1 == arr.size()) os << "\n";
   }
   os << "</" << tag << ">\n";
+}
+
+void writeContractedShellArchive(
+    std::ostringstream &os, const ContractedShellArchive &basis, const char *prefix) {
+  if (basis.nShells <= 0) return;
+  const std::string countTag = std::string(prefix) + " Record Count";
+  const std::string recordsTag = std::string(prefix) + " Records";
+  const std::string offsetsTag = std::string(prefix) + " Primitive Offsets";
+  const std::string exponentsTag = std::string(prefix) + " Primitive Exponents";
+  const std::string coefficientsTag = std::string(prefix) + " Contraction Coefficients";
+  os << "<" << countTag << ">\n " << basis.nShells << "\n</" << countTag
+     << ">\n<" << recordsTag << ">\n";
+  for (int32_t i = 0; i < basis.nShells; ++i) {
+    const int32_t p0 = basis.primitiveOffsets[static_cast<size_t>(i)];
+    const int32_t p1 = basis.primitiveOffsets[static_cast<size_t>(i) + 1u];
+    os << " " << (basis.centerIndex0[static_cast<size_t>(i)] + 1)
+       << " " << basis.angularMomentum[static_cast<size_t>(i)]
+       << " " << basis.isCartesian[static_cast<size_t>(i)]
+       << " " << basis.groupIndex[static_cast<size_t>(i)]
+       << " " << basis.coefficientsAreNormalized[static_cast<size_t>(i)]
+       << " " << (p1 - p0) << "\n";
+  }
+  os << "</" << recordsTag << ">\n";
+  writeIntArray(os, offsetsTag.c_str(), basis.primitiveOffsets, 0, 8);
+  writeRealArray(os, exponentsTag.c_str(), basis.exponents, 5);
+  writeRealArray(os, coefficientsTag.c_str(), basis.contractionCoefficients, 5);
+}
+
+void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  if (snap.stateIdentities.empty()) return;
+  os << "<AIM RDM State Catalog>\n";
+  if (!snap.rdmWfxOrbitalBasisId.empty())
+    os << "<AIM RDM WFX Orbital Basis ID>\n " << snap.rdmWfxOrbitalBasisId
+       << "\n</AIM RDM WFX Orbital Basis ID>\n";
+  for (const auto &record : snap.stateIdentities) {
+    os << "<AIM State Identity Record>\n"
+       << "<AIM State ID>\n " << record.stateId << "\n</AIM State ID>\n";
+    if (!record.producer.empty())
+      os << "<AIM Producer>\n " << record.producer << "\n</AIM Producer>\n";
+    if (!record.method.empty())
+      os << "<AIM Method>\n " << record.method << "\n</AIM Method>\n";
+    os << "<AIM State Solved>\n " << (record.solved ? 1 : 0) << "\n</AIM State Solved>\n"
+       << "<AIM State Converged>\n " << (record.converged ? 1 : 0) << "\n</AIM State Converged>\n"
+       << "<AIM State Selected>\n " << (record.selected ? 1 : 0) << "\n</AIM State Selected>\n"
+       << "<AIM Has Native Root>\n " << (record.hasNativeRoot ? 1 : 0) << "\n</AIM Has Native Root>\n";
+    if (record.hasNativeRoot) {
+      os << "<AIM Native Root>\n " << record.nativeRoot << "\n</AIM Native Root>\n"
+         << "<AIM Native Root Index Base>\n " << record.nativeRootIndexBase
+         << "\n</AIM Native Root Index Base>\n"
+         << "<AIM Native Root Resolved>\n " << (record.nativeRootResolved ? 1 : 0)
+         << "\n</AIM Native Root Resolved>\n";
+    }
+    if (!record.symmetry.empty())
+      os << "<AIM State Symmetry>\n " << record.symmetry << "\n</AIM State Symmetry>\n";
+    if (!record.spinSector.empty())
+      os << "<AIM State Spin Sector>\n " << record.spinSector << "\n</AIM State Spin Sector>\n";
+    os << "<AIM Has State Multiplicity>\n " << (record.hasMultiplicity ? 1 : 0)
+       << "\n</AIM Has State Multiplicity>\n";
+    if (record.hasMultiplicity)
+      os << "<AIM State Multiplicity>\n " << record.multiplicity << "\n</AIM State Multiplicity>\n";
+    os << "<AIM Has State Spin Projection>\n " << (record.hasSpinProjection ? 1 : 0)
+       << "\n</AIM Has State Spin Projection>\n";
+    if (record.hasSpinProjection)
+      os << "<AIM State Spin Projection>\n " << std::setprecision(17) << std::scientific
+         << record.spinProjection << "\n</AIM State Spin Projection>\n";
+    if (!record.label.empty())
+      os << "<AIM State Label>\n " << record.label << "\n</AIM State Label>\n";
+    os << "<AIM Has State Energy>\n " << (record.hasEnergy ? 1 : 0)
+       << "\n</AIM Has State Energy>\n";
+    if (record.hasEnergy)
+      os << "<AIM State Energy Hartree>\n " << std::setprecision(17) << std::scientific
+         << record.energyHartree << "\n</AIM State Energy Hartree>\n";
+    os << "<AIM Has Ensemble ID>\n " << (record.hasEnsembleId ? 1 : 0)
+       << "\n</AIM Has Ensemble ID>\n";
+    if (record.hasEnsembleId)
+      os << "<AIM Ensemble ID>\n " << record.ensembleId << "\n</AIM Ensemble ID>\n";
+    if (!record.ensembleLabel.empty())
+      os << "<AIM Ensemble Label>\n " << record.ensembleLabel << "\n</AIM Ensemble Label>\n";
+    os << "<AIM Has Ensemble Member>\n " << (record.hasEnsembleMember ? 1 : 0)
+       << "\n</AIM Has Ensemble Member>\n";
+    if (record.hasEnsembleMember)
+      os << "<AIM Ensemble Member>\n " << (record.ensembleMember ? 1 : 0)
+         << "\n</AIM Ensemble Member>\n";
+    os << "<AIM Has Ensemble Weight>\n " << (record.hasEnsembleWeight ? 1 : 0)
+       << "\n</AIM Has Ensemble Weight>\n";
+    if (record.hasEnsembleWeight)
+      os << "<AIM Ensemble Weight>\n " << std::setprecision(17) << std::scientific
+         << record.ensembleWeight << "\n</AIM Ensemble Weight>\n";
+    if (!record.dataStatus.empty())
+      os << "<AIM State Data Status>\n " << record.dataStatus << "\n</AIM State Data Status>\n";
+    for (const auto &link : record.links) {
+      os << "<AIM RDM Block Link>\n"
+         << "<AIM RDM Record ID>\n " << link.recordId << "\n</AIM RDM Record ID>\n"
+         << "<AIM RDM Rank>\n " << link.rank << "\n</AIM RDM Rank>\n"
+         << "<AIM Density Kind>\n " << link.densityKind << "\n</AIM Density Kind>\n"
+         << "<AIM WFX State Ordinal>\n " << link.wfxOrdinal
+         << "\n</AIM WFX State Ordinal>\n"
+         << "<AIM RDM Storage>\n " << link.storage << "\n</AIM RDM Storage>\n"
+         << "</AIM RDM Block Link>\n";
+    }
+    os << "</AIM State Identity Record>\n";
+  }
+  os << "</AIM RDM State Catalog>\n";
+
+  if (snap.nRoots > 1 || snap.stateAverage || !snap.saWeights.empty()) {
+    const bool weightsMapped = snap.stateAverage &&
+        snap.saWeights.size() == static_cast<size_t>(snap.nRoots);
+    os << "<State Ensemble Metadata>\n"
+       << "<state_average>\n " << (snap.stateAverage ? 1 : 0)
+       << "\n</state_average>\n"
+       << "<n_roots>\n " << snap.nRoots << "\n</n_roots>\n"
+       << "<n_sa_weights>\n " << snap.saWeights.size() << "\n</n_sa_weights>\n"
+       << "<weights_state_mapping_resolved>\n "
+       << (weightsMapped ? 1 : 0) << "\n</weights_state_mapping_resolved>\n";
+    if (weightsMapped) {
+      os << "<state_ids>\n";
+      for (int32_t root0 = 0; root0 < snap.nRoots; ++root0) os << " " << root0;
+      os << "\n</state_ids>\n";
+    }
+    writeRealArray(os, "sa_weights", snap.saWeights, 5);
+    os << "</State Ensemble Metadata>\n";
+  }
+}
+
+void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  if (snap.rdmBasisRoots.empty() && snap.rdmBasisMaps.empty() &&
+      snap.oneRDMs.empty() && snap.twoRDMs.empty() && snap.rdmCoverage.empty()) return;
+  if (!snap.rdmBasisRoots.empty() || !snap.rdmBasisMaps.empty()) {
+    os << "<AIM RDM Basis Maps>\n";
+    for (const auto &root : snap.rdmBasisRoots) {
+      os << "<AIM RDM Basis Root>\n"
+         << "<AIM RDM Basis ID>\n " << root.basisId << "\n</AIM RDM Basis ID>\n"
+         << "<AIM RDM Basis Function Count>\n " << root.nFunctions
+         << "\n</AIM RDM Basis Function Count>\n"
+         << "</AIM RDM Basis Root>\n";
+    }
+    for (const auto &map : snap.rdmBasisMaps) {
+      os << "<AIM RDM Basis Map>\n"
+         << "<AIM RDM Basis ID>\n " << map.basisId << "\n</AIM RDM Basis ID>\n"
+         << "<AIM RDM Parent Basis ID>\n " << map.parentBasisId
+         << "\n</AIM RDM Parent Basis ID>\n"
+         << "<AIM State ID>\n " << map.stateId << "\n</AIM State ID>\n"
+         << "<AIM RDM Parent Function Count>\n " << map.nParentFunctions
+         << "\n</AIM RDM Parent Function Count>\n"
+         << "<AIM RDM Function Count>\n " << map.nFunctions
+         << "\n</AIM RDM Function Count>\n";
+      writeRealArray(os, "AIM RDM Coefficients Real", map.coefficientsReal, 5);
+      if (!map.activeToParent.empty()) {
+        os << "<AIM Active-to-Parent Map>\n";
+        for (size_t i = 0; i < map.activeToParent.size(); ++i) {
+          os << " " << map.activeToParent[i];
+          if ((i + 1u) % 10u == 0u || i + 1u == map.activeToParent.size()) os << "\n";
+        }
+        os << "</AIM Active-to-Parent Map>\n";
+      }
+      os << "</AIM RDM Basis Map>\n";
+    }
+    os << "</AIM RDM Basis Maps>\n";
+  }
+
+  if (!snap.oneRDMs.empty() || !snap.twoRDMs.empty()) {
+    os << "<AIM RDM Tensor Blocks>\n";
+    auto writeCommon = [&os](int64_t recordId, int64_t stateId, uint64_t rank,
+                             const std::string &kind, const std::string &basisScope,
+                             const std::string &spinComponent,
+                             const std::string &label, const std::vector<std::string> &basisIds,
+                             const std::vector<uint64_t> &dimensions,
+                             const std::vector<double> &realValues,
+                             const std::vector<double> &imagValues,
+                             const std::vector<uint64_t> *sourcePermutation,
+                             bool hasTrace, double traceReal, double traceImag,
+                             bool hasExpectedTrace, double expectedTraceReal,
+                             double expectedTraceImag, bool traceVerified) {
+      const size_t axes = static_cast<size_t>(rank) * 2u;
+      os << "<AIM RDM Tensor Block>\n"
+         << "<AIM RDM Record ID>\n " << recordId << "\n</AIM RDM Record ID>\n"
+         << "<AIM Bra State ID>\n " << stateId << "\n</AIM Bra State ID>\n"
+         << "<AIM Ket State ID>\n " << stateId << "\n</AIM Ket State ID>\n"
+         << "<AIM RDM Rank>\n " << rank << "\n</AIM RDM Rank>\n";
+      for (size_t axis = 0; axis < axes; ++axis) {
+        os << "<AIM RDM Species Axis>\n electron\n</AIM RDM Species Axis>\n"
+           << "<AIM RDM Basis Axis>\n " << basisIds[axis]
+           << "\n</AIM RDM Basis Axis>\n";
+        if (!spinComponent.empty())
+          os << "<AIM RDM Spin Component Axis>\n " << spinComponent
+             << "\n</AIM RDM Spin Component Axis>\n";
+        os << "<AIM RDM Axis Dimension>\n " << dimensions[axis]
+           << "\n</AIM RDM Axis Dimension>\n";
+      }
+      os << "<AIM RDM Density Kind>\n " << kind << "\n</AIM RDM Density Kind>\n"
+         << "<AIM RDM Normalization>\n PARTICLE_COUNTING\n</AIM RDM Normalization>\n"
+         << "<AIM RDM Basis Scope>\n " << basisScope << "\n</AIM RDM Basis Scope>\n"
+         << "<AIM RDM Representation>\n " << (imagValues.empty() ? "REAL" : "COMPLEX")
+         << "\n</AIM RDM Representation>\n"
+         << "<AIM RDM Index Convention>\n aim.rdm.normal_ordered.v1\n</AIM RDM Index Convention>\n";
+      if (sourcePermutation) {
+        os << "<AIM RDM Source Index Convention>\n chronusq.chemist_p2.p_q_r_s\n</AIM RDM Source Index Convention>\n"
+           << "<AIM RDM Source Axis Permutation>\n";
+        for (size_t i = 0; i < sourcePermutation->size(); ++i) {
+          os << " " << sourcePermutation->at(i);
+          if ((i + 1u) % 10u == 0u || i + 1u == sourcePermutation->size()) os << "\n";
+        }
+        os << "</AIM RDM Source Axis Permutation>\n";
+      }
+      os << "<AIM RDM Metric Convention>\n orthonormal_delta\n</AIM RDM Metric Convention>\n"
+         << "<AIM RDM Label>\n " << label << "\n</AIM RDM Label>\n"
+         << "<AIM RDM Has Trace>\n " << (hasTrace ? 1 : 0)
+         << "\n</AIM RDM Has Trace>\n";
+      if (hasTrace)
+        writeRealArray(os, "AIM RDM Trace", {traceReal, traceImag}, 2);
+      os << "<AIM RDM Has Expected Trace>\n " << (hasExpectedTrace ? 1 : 0)
+         << "\n</AIM RDM Has Expected Trace>\n";
+      if (hasExpectedTrace)
+        writeRealArray(os, "AIM RDM Expected Trace",
+                       {expectedTraceReal, expectedTraceImag}, 2);
+      os << "<AIM RDM Trace Tolerance>\n 1.00000000000000000e-08\n</AIM RDM Trace Tolerance>\n"
+         << "<AIM RDM Trace Verified>\n " << (traceVerified ? 1 : 0)
+         << "\n</AIM RDM Trace Verified>\n";
+      writeRealArray(os, "AIM RDM Real Values", realValues, 5);
+      if (!imagValues.empty()) writeRealArray(os, "AIM RDM Imag Values", imagValues, 5);
+      os << "</AIM RDM Tensor Block>\n";
+    };
+    for (const auto &block : snap.oneRDMs) {
+      const std::string basisId = snap.isSpinor
+          ? "chronusq_electron_spinors" : "chronusq_electron_orbitals";
+      const std::vector<std::string> basisIds = {basisId, basisId};
+      const std::vector<uint64_t> dimensions = {static_cast<uint64_t>(block.dimension),
+                                                static_cast<uint64_t>(block.dimension)};
+      double traceReal = 0.0, traceImag = 0.0;
+      for (int32_t diagonal = 0; diagonal < block.dimension; ++diagonal) {
+        const size_t index = static_cast<size_t>(diagonal) * block.dimension + diagonal;
+        traceReal += block.re[index];
+        if (!block.im.empty()) traceImag += block.im[index];
+      }
+      const double expectedTraceReal = static_cast<double>(snap.nElectrons);
+      const bool traceVerified = std::isfinite(traceReal) && std::isfinite(traceImag) &&
+          std::abs(traceReal - expectedTraceReal) <=
+              1.0e-8 * (1.0 + std::abs(expectedTraceReal)) &&
+          std::abs(traceImag) <= 1.0e-8;
+      writeCommon(block.recordId, block.stateId, 1u, block.kind, "full_space", block.spinComponent,
+                  "ChronusQ state-specific 1-RDM", basisIds, dimensions,
+                  block.re, block.im, nullptr, true, traceReal, traceImag, true,
+                  expectedTraceReal, 0.0, traceVerified);
+    }
+    for (const auto &block : snap.twoRDMs) {
+      const std::string basisId = "chronusq_electron_active_orbitals";
+      const std::vector<std::string> basisIds(4u, basisId);
+      const std::vector<uint64_t> dimensions(4u, static_cast<uint64_t>(block.nActive));
+      std::vector<double> realValues(block.re.size()), imagValues(block.im.size());
+      const size_t n = static_cast<size_t>(block.nActive);
+      std::vector<uint64_t> permutation = {0u, 2u, 1u, 3u};
+      for (size_t p = 0; p < n; ++p)
+        for (size_t q = 0; q < n; ++q)
+          for (size_t r = 0; r < n; ++r)
+            for (size_t s = 0; s < n; ++s) {
+              const size_t source = (((p * n + q) * n + r) * n) + s;
+              const size_t canonical = (((p * n + r) * n + q) * n) + s;
+              if (canonical < realValues.size() && source < block.re.size())
+                realValues[canonical] = block.re[source];
+              if (canonical < imagValues.size() && source < block.im.size())
+                imagValues[canonical] = block.im[source];
+            }
+      double traceReal = 0.0, traceImag = 0.0;
+      for (size_t p = 0; p < n; ++p)
+        for (size_t r = 0; r < n; ++r) {
+          /* Canonical axes are [p,r,q,s]. Contract (0,2) and (1,3),
+           * corresponding to source chemist-order P2[p,p,r,r]. */
+          const size_t traceIndex = (((p * n + r) * n + p) * n) + r;
+          if (traceIndex < realValues.size()) traceReal += realValues[traceIndex];
+          if (traceIndex < imagValues.size()) traceImag += imagValues[traceIndex];
+        }
+      bool hasExpectedTrace = false;
+      double expectedTraceReal = 0.0;
+      const auto oneRDM = std::find_if(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+          [&block](const RDM1Block &candidate) { return candidate.stateId == block.stateId; });
+      if (oneRDM != snap.oneRDMs.end() && oneRDM->dimension > 0 &&
+          snap.activeIndices0.size() == n &&
+          oneRDM->re.size() == static_cast<size_t>(oneRDM->dimension) * oneRDM->dimension) {
+        double activeElectrons = 0.0;
+        bool validActiveMap = true;
+        for (size_t a = 0; a < n; ++a) {
+          const int32_t orbital = snap.activeIndices0[a];
+          if (orbital < 0 || orbital >= oneRDM->dimension) {
+            validActiveMap = false;
+            break;
+          }
+          activeElectrons += oneRDM->re[static_cast<size_t>(orbital) * oneRDM->dimension + orbital];
+        }
+        if (validActiveMap && std::isfinite(activeElectrons)) {
+          expectedTraceReal = activeElectrons * (activeElectrons - 1.0);
+          hasExpectedTrace = std::isfinite(expectedTraceReal);
+        }
+      }
+      const bool traceVerified = hasExpectedTrace && std::isfinite(traceReal) &&
+          std::isfinite(traceImag) &&
+          std::abs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + std::abs(expectedTraceReal)) &&
+          std::abs(traceImag) <= 1.0e-8;
+      writeCommon(block.recordId, block.stateId, 2u, block.kind, "active_space", block.spinComponent,
+                  "ChronusQ state-specific active 2-RDM", basisIds, dimensions,
+                  realValues, imagValues, &permutation, true, traceReal, traceImag,
+                  hasExpectedTrace, expectedTraceReal, 0.0, traceVerified);
+    }
+    os << "</AIM RDM Tensor Blocks>\n";
+  }
+  if (!snap.rdmCoverage.empty()) {
+    os << "<AIM RDM Coverage>\n";
+    for (const auto &coverage : snap.rdmCoverage) {
+      os << "<AIM RDM Coverage Record>\n"
+         << "<AIM State ID>\n " << coverage.stateId << "\n</AIM State ID>\n"
+         << "<AIM RDM Rank>\n " << coverage.rank << "\n</AIM RDM Rank>\n";
+      for (const auto &species : coverage.speciesByLeg)
+        os << "<AIM RDM Species Leg>\n " << species << "\n</AIM RDM Species Leg>\n";
+      os << "<AIM Density Kind>\n " << coverage.densityKind << "\n</AIM Density Kind>\n"
+         << "<AIM RDM Coverage Status>\n " << coverage.status
+         << "\n</AIM RDM Coverage Status>\n"
+         << "<AIM RDM Coverage Reason>\n " << coverage.reason
+         << "\n</AIM RDM Coverage Reason>\n"
+         << "</AIM RDM Coverage Record>\n";
+    }
+    os << "</AIM RDM Coverage>\n";
+  }
 }
 
 void emitEMBlocks(std::ostringstream &os, const WavefunctionSnapshot &snap) {
@@ -72,6 +417,14 @@ void emitEMBlocks(std::ostringstream &os, const WavefunctionSnapshot &snap) {
 }
 
 std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
+  const bool pairDataExpected = snap.nActive > 0 || !snap.twoRDMs.empty();
+  const bool selectedScalarPairCertified = snap.nC == 1 &&
+      hasCertifiedSelectedScalarFullPair(snap);
+  const bool fullPairReconstructionSupported = snap.nC == 1
+      ? selectedScalarPairCertified
+      : (!snap.pairUnavailable && snap.fullPairReconstructionSupported);
+  const bool pairUnavailable = snap.pairUnavailable ||
+      (snap.nC == 1 && pairDataExpected && !selectedScalarPairCertified);
   std::ostringstream os;
   if (snap.isSpinor) {
     os << "<PGA Extended WFX Version>\n PGA-WFX-2.0  ChronusQ\n</PGA Extended WFX Version>\n";
@@ -110,6 +463,8 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     maxL = std::max(maxL, snap.largePrims.lxyz[i] + snap.largePrims.lxyz[i + 1] + snap.largePrims.lxyz[i + 2]);
   if (maxL >= 5)
     writeIntArray(os, "Primitive Exponents Lx Ly Lz", snap.largePrims.lxyz, 0, 9);
+  writeContractedShellArchive(os, snap.largeShells,
+                              snap.isSpinor ? "AIM Large Basis Shell" : "AIM Basis Shell");
 
   if (snap.nMO > 0) {
     writeRealArray(os, "Molecular Orbital Occupation Numbers", snap.moOcc, 5);
@@ -134,12 +489,18 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     if (!snap.moPrimIm.empty())
       emitMOCoeffs("Molecular Orbital Primitive Coefficients Imag", snap.nMO, snap.moPrimIm);
 
-    if (!snap.isSpinor && !snap.oneRDMs.empty() && !snap.extMoPrimRe.empty()) {
+    const bool hasExtendedMOArchive = !snap.isSpinor &&
+        (!snap.oneRDMs.empty() || !snap.twoRDMs.empty()) &&
+        hasRealExtendedMOCoefficients(snap);
+    if (hasExtendedMOArchive) {
       os << "<Extended MO Count>\n " << snap.nExtMO << "\n</Extended MO Count>\n";
       emitMOCoeffs("Extended MO Primitive Coefficients", snap.nExtMO, snap.extMoPrimRe);
+    }
+    if (hasExtendedMOArchive && !snap.oneRDMs.empty() && hasRealRdmBlocks(snap.oneRDMs)) {
       os << "<State Specific 1-RDMs>\n";
-      for (const auto &blk : snap.oneRDMs) {
-        os << "<RDM Block>\n " << (blk.stateIndex0 + 1) << " " << blk.kind << "\n";
+      for (size_t ordinal = 0; ordinal < snap.oneRDMs.size(); ++ordinal) {
+        const auto &blk = snap.oneRDMs[ordinal];
+        os << "<RDM Block>\n " << (ordinal + 1u) << " " << blk.kind << "\n";
         os << std::setprecision(16) << std::scientific;
         for (size_t i = 0; i < blk.re.size(); ++i) {
           os << " " << std::setw(23) << blk.re[i];
@@ -149,12 +510,14 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       }
       os << "</State Specific 1-RDMs>\n";
     }
-    if (!snap.isSpinor && !snap.twoRDMs.empty() && snap.nActive > 0) {
+    if (!snap.isSpinor && !snap.twoRDMs.empty() && snap.nActive > 0 &&
+        hasRealRdmBlocks(snap.twoRDMs)) {
       os << "<Active 2-RDMs>\n " << snap.nActive << "\n";
       for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
       os << "\n";
-      for (const auto &blk : snap.twoRDMs) {
-        os << "<2RDM Block>\n " << (blk.stateIndex0 + 1) << "\n";
+      for (size_t ordinal = 0; ordinal < snap.twoRDMs.size(); ++ordinal) {
+        const auto &blk = snap.twoRDMs[ordinal];
+        os << "<2RDM Block>\n " << (ordinal + 1u) << "\n";
         os << std::setprecision(16) << std::scientific;
         for (size_t i = 0; i < blk.re.size(); ++i) {
           os << " " << std::setw(23) << blk.re[i];
@@ -163,6 +526,16 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
         os << "</2RDM Block>\n";
       }
       os << "</Active 2-RDMs>\n";
+      os << "<AIM Active 2-RDM Provenance>\n"
+         << "<basis_scope>\n active_space\n</basis_scope>\n"
+         << "<full_space_reconstruction_supported>\n "
+         << (fullPairReconstructionSupported ? 1 : 0)
+         << "\n</full_space_reconstruction_supported>\n"
+         << "<reconstruction>\n "
+         << (fullPairReconstructionSupported
+                 ? "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified"
+                 : "not established; active-space tensor only")
+         << "\n</reconstruction>\n</AIM Active 2-RDM Provenance>\n";
     }
   }
   if (snap.isSpinor) {
@@ -186,6 +559,9 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
         maxLS = std::max(maxLS, snap.smallPrims.lxyz[i] + snap.smallPrims.lxyz[i + 1] + snap.smallPrims.lxyz[i + 2]);
       if (maxLS >= 5)
         writeIntArray(os, "Small Component Primitive Exponents Lx Ly Lz", snap.smallPrims.lxyz, 0, 9);
+      if (!snap.smallBasisProvenance.empty())
+        os << "<AIM Small Basis Provenance>\n " << snap.smallBasisProvenance
+           << "\n</AIM Small Basis Provenance>\n";
     }
 
     os << "<Kramers Spinor Count>\n " << snap.nSpinors << "\n</Kramers Spinor Count>\n";
@@ -214,8 +590,9 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
 
     if (!snap.oneRDMs.empty()) {
       os << "<Kramers State Specific Spinor 1-RDMs>\n";
-      for (const auto &blk : snap.oneRDMs) {
-        os << "<KRDM Block>\n " << (blk.stateIndex0 + 1) << " " << blk.kind << " " << blk.dimension << "\n";
+      for (size_t ordinal = 0; ordinal < snap.oneRDMs.size(); ++ordinal) {
+        const auto &blk = snap.oneRDMs[ordinal];
+        os << "<KRDM Block>\n " << (ordinal + 1u) << " " << blk.kind << " " << blk.dimension << "\n";
         writeRealArray(os, "Real Part", blk.re, 5);
         writeRealArray(os, "Imag Part", blk.im, 5);
         os << "</KRDM Block>\n";
@@ -228,13 +605,24 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       os << "<Active Spinor Map>\n";
       for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
       os << "\n</Active Spinor Map>\n";
-      for (const auto &blk : snap.twoRDMs) {
-        os << "<K2RDM Block>\n " << (blk.stateIndex0 + 1) << " " << blk.kind << " " << blk.nActive << "\n";
+      for (size_t ordinal = 0; ordinal < snap.twoRDMs.size(); ++ordinal) {
+        const auto &blk = snap.twoRDMs[ordinal];
+        os << "<K2RDM Block>\n " << (ordinal + 1u) << " " << blk.kind << " " << blk.nActive << "\n";
         writeRealArray(os, "Real Part", blk.re, 5);
         writeRealArray(os, "Imag Part", blk.im, 5);
         os << "</K2RDM Block>\n";
       }
       os << "</Kramers State Specific Active 2-RDMs>\n";
+      os << "<AIM Active 2-RDM Provenance>\n"
+         << "<basis_scope>\n active_space\n</basis_scope>\n"
+         << "<full_space_reconstruction_supported>\n "
+         << (fullPairReconstructionSupported ? 1 : 0)
+         << "\n</full_space_reconstruction_supported>\n"
+         << "<reconstruction>\n "
+         << (fullPairReconstructionSupported
+                 ? "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified"
+                 : "not established; active-space tensor only")
+         << "\n</reconstruction>\n</AIM Active 2-RDM Provenance>\n";
     }
   }
 
@@ -245,11 +633,14 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     os << "</GAS Subspace Specification>\n";
   }
 
-  if (snap.pairUnavailable) {
+  if (pairUnavailable) {
     os << "<AIM Pair Density Unavailable>\n AIM PAIR_DENSITY UNAVAILABLE\n</AIM Pair Density Unavailable>\n";
     if (snap.isKSDFT)
       os << "<AIM XC Tier>\n KS_SCF_UNAVAILABLE\n</AIM XC Tier>\n";
   }
+
+  writeStateIdentityRecords(os, snap);
+  writeRdmArchive(os, snap);
 
   if (!snap.quantumSpecies.empty()) {
     os << "<Non-BO Quantum Species>\n";
@@ -258,6 +649,8 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     os << "<RDM Normalization>\n " << snap.mcRdmNorm << "\n</RDM Normalization>\n";
     for (const auto &sp : snap.quantumSpecies) {
       os << "<Quantum Species>\n";
+      if (sp.stateId >= 0)
+        os << "<AIM Species State ID>\n " << sp.stateId << "\n</AIM Species State ID>\n";
       os << "<Species Symbol>\n " << sp.symbol << "\n</Species Symbol>\n";
       os << std::setprecision(16) << std::scientific;
       os << "<Species Mass Me>\n " << sp.massMe << "\n</Species Mass Me>\n";
@@ -322,6 +715,7 @@ int32_t lxyzToKeithType(int32_t lx, int32_t ly, int32_t lz) {
 }
 
 std::string formatWfxString(const WavefunctionSnapshot &snap) {
+  if (!snap.basisExportValid) return {};
   if (!snap.isTDFrame) return formatSingleWfxBody(snap);
   std::ostringstream os;
   os << "<Time-Dependent Wavefunction Frames>\n"
@@ -338,6 +732,7 @@ std::string formatWfxString(const WavefunctionSnapshot &snap) {
 }
 
 bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap) {
+  if (!snap.basisExportValid) return false;
   std::error_code ec;
   auto parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
@@ -348,6 +743,7 @@ bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap) {
 }
 
 bool appendTdWfxFrame(const std::string &path, const WavefunctionSnapshot &snap) {
+  if (!snap.basisExportValid) return false;
   std::ifstream in(path);
   if (!in) {
     WavefunctionSnapshot td = snap;

@@ -24,6 +24,7 @@
 
 #include <aim/aim_export.hpp>
 #include <chronusq_config.hpp>
+#include "aim_pair_reconstruction.hpp"
 
 #include <singleslater.hpp>
 #include <singleslater/hartreefock.hpp>
@@ -45,6 +46,7 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -85,6 +87,476 @@ void clearIfZero(std::vector<double> &v) {
   v.clear();
 }
 
+std::string stateSpinSector(const WavefunctionSnapshot &snap) {
+  if (snap.isFourComp) return "four_component_spinor";
+  if (snap.isSpinor) return "two_component_spinor";
+  return "N_alpha=" + std::to_string(snap.nAlpha) + ";N_beta=" + std::to_string(snap.nBeta);
+}
+
+void appendDataStatus(StateIdentityRecord &record, const std::string &status) {
+  if (status.empty()) return;
+  if (!record.dataStatus.empty()) record.dataStatus += "; ";
+  record.dataStatus += status;
+}
+
+std::string correlatedDensityKind(const ExportMetadata &meta) {
+  if (meta.densityKind.empty() || meta.densityKind == "MCSCF") return "CI_UNRELAXED";
+  return meta.densityKind;
+}
+
+bool validateStateOneRDM(
+    const RDM1Block &block, double expectedTotalElectrons,
+    double expectedActiveElectrons, const std::vector<int32_t> &activeIndices0,
+    double &activeElectrons) {
+  activeElectrons = 0.0;
+  if (block.dimension <= 0 || !std::isfinite(expectedTotalElectrons) ||
+      !std::isfinite(expectedActiveElectrons) ||
+      activeIndices0.empty()) return false;
+  const size_t dim = static_cast<size_t>(block.dimension);
+  if (dim > std::numeric_limits<size_t>::max() / dim) return false;
+  const size_t n2 = dim * dim;
+  if (block.re.size() != n2 || (!block.im.empty() && block.im.size() != n2)) return false;
+  double total = 0.0, totalImag = 0.0;
+  for (size_t i = 0; i < n2; ++i) {
+    if (!std::isfinite(block.re[i]) || (!block.im.empty() && !std::isfinite(block.im[i]))) return false;
+  }
+  for (size_t i = 0; i < dim; ++i) {
+    total += block.re[i * dim + i];
+    if (!block.im.empty()) totalImag += block.im[i * dim + i];
+  }
+  for (int32_t orbital : activeIndices0) {
+    if (orbital < 0 || static_cast<size_t>(orbital) >= dim) return false;
+    activeElectrons += block.re[static_cast<size_t>(orbital) * dim + static_cast<size_t>(orbital)];
+  }
+  const double tolTotal = 1.0e-6 * (1.0 + std::abs(expectedTotalElectrons));
+  const double tolActive = 1.0e-6 * (1.0 + std::abs(expectedActiveElectrons));
+  return std::isfinite(total) && std::isfinite(totalImag) && std::isfinite(activeElectrons) &&
+      std::abs(total - expectedTotalElectrons) <= tolTotal && std::abs(totalImag) <= 1.0e-8 &&
+      std::abs(activeElectrons - expectedActiveElectrons) <= tolActive;
+}
+
+bool validateStateTwoRDM(RDM2Block &block, double activeElectrons) {
+  if (block.nActive <= 0 || !std::isfinite(activeElectrons)) return false;
+  const size_t n = static_cast<size_t>(block.nActive);
+  if (n > std::numeric_limits<size_t>::max() / n) return false;
+  const size_t n2 = n * n;
+  if (n2 > std::numeric_limits<size_t>::max() / n2) return false;
+  const size_t n4 = n2 * n2;
+  if (block.re.size() != n4 || (!block.im.empty() && block.im.size() != n4)) return false;
+  for (size_t i = 0; i < n4; ++i) {
+    if (!std::isfinite(block.re[i]) || (!block.im.empty() && !std::isfinite(block.im[i]))) return false;
+  }
+  double trace = 0.0, traceImag = 0.0;
+  for (size_t p = 0; p < n; ++p)
+    for (size_t r = 0; r < n; ++r) {
+      const size_t index = (((p * n + p) * n + r) * n) + r;
+      trace += block.re[index];
+      if (!block.im.empty()) traceImag += block.im[index];
+    }
+  const double expected = activeElectrons * (activeElectrons - 1.0);
+  const double tolerance = 1.0e-6 * (1.0 + std::abs(expected));
+  if (!std::isfinite(trace) || !std::isfinite(traceImag) || !std::isfinite(expected) ||
+      std::abs(traceImag) > 1.0e-8) return false;
+  if (std::abs(trace - expected) <= tolerance) return true;
+  if (std::abs(2.0 * trace - expected) <= tolerance) {
+    for (double &value : block.re) value *= 2.0;
+    for (double &value : block.im) value *= 2.0;
+    return true;
+  }
+  return false;
+}
+
+void appendStateIdentity(WavefunctionSnapshot &snap, StateIdentityRecord record) {
+  if (record.stateId < 0) return;
+  const auto existing = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&record](const StateIdentityRecord &candidate) {
+        return candidate.stateId == record.stateId;
+      });
+  if (existing != snap.stateIdentities.end()) {
+    *existing = std::move(record);
+    return;
+  }
+  snap.stateIdentities.push_back(std::move(record));
+}
+
+StateIdentityRecord makeCorrelatedStateIdentity(
+    const WavefunctionSnapshot &snap, int64_t stateId, int32_t nativeRoot,
+    const std::string &method, const std::string &densityKind,
+    bool hasEnergy, double energyHartree,
+    bool hasWeight, double weight, bool stateAverage, int64_t selectedRoot,
+    bool hasRDM, bool calculationCompleted, bool calculationConverged,
+    const std::vector<double> *sSquared,
+    const std::vector<cart_t> *spinExpect) {
+  StateIdentityRecord record;
+  record.stateId = stateId;
+  record.method = method.empty() ? snap.methodName : method;
+  record.densityKind = densityKind;
+  record.hasNativeRoot = nativeRoot >= 0;
+  record.nativeRoot = nativeRoot;
+  record.nativeRootIndexBase = 0;
+  /* A native root ordinal is resolved independently of whether ChronusQ
+   * supplies a symmetry label. Preserve the known root and report missing
+   * symmetry in its own field/status. */
+  record.nativeRootResolved = record.hasNativeRoot;
+  record.spinSector = stateSpinSector(snap);
+  record.label = "ChronusQ root " + std::to_string(nativeRoot);
+  record.hasEnergy = calculationCompleted && hasEnergy && std::isfinite(energyHartree);
+  record.energyHartree = record.hasEnergy ? energyHartree : 0.0;
+  record.solved = calculationCompleted && (record.hasEnergy || hasRDM);
+  record.converged = record.solved && calculationConverged;
+  record.selected = nativeRoot == selectedRoot;
+  record.hasEnsembleId = stateAverage;
+  record.ensembleId = stateAverage ? 0 : -1;
+  record.ensembleLabel = stateAverage ? "ChronusQ state-averaged ensemble" : "";
+  record.hasEnsembleMember = stateAverage;
+  record.ensembleMember = record.hasEnsembleMember;
+  record.hasEnsembleWeight = stateAverage && hasWeight && std::isfinite(weight) && weight >= 0.0;
+  record.ensembleWeight = record.hasEnsembleWeight ? weight : 0.0;
+  appendDataStatus(record, "symmetry/irrep unresolved: unavailable from ChronusQ state metadata");
+  if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
+  if (stateAverage && !hasWeight) appendDataStatus(record, "state-average weight unavailable");
+  else if (stateAverage && hasWeight && !record.hasEnsembleWeight)
+    appendDataStatus(record, "invalid state-average weight omitted");
+  if (!calculationCompleted)
+    appendDataStatus(record, "source calculation completion was not asserted; state remains unresolved");
+  else if (record.solved && !record.converged)
+    appendDataStatus(record, "ChronusQ convergence status was not supplied to the AIM exporter");
+
+  if (sSquared && static_cast<size_t>(nativeRoot) < sSquared->size()) {
+    const double s2 = sSquared->at(static_cast<size_t>(nativeRoot));
+    if (std::isfinite(s2) && s2 >= -1.0e-12) {
+      const double s = 0.5 * (std::sqrt(std::max(0.0, 1.0 + 4.0 * s2)) - 1.0);
+      const double twiceS = std::round(2.0 * s);
+      const double mult = twiceS + 1.0;
+      const double s2Check = 0.25 * twiceS * (twiceS + 2.0);
+      if (mult >= 1.0 && mult <= static_cast<double>(std::numeric_limits<int32_t>::max()) &&
+          std::abs(s2 - s2Check) <= 1.0e-6 * (1.0 + std::abs(s2))) {
+        record.hasMultiplicity = true;
+        record.multiplicity = static_cast<int32_t>(mult);
+        record.spinSector += "; multiplicity=" + std::to_string(record.multiplicity);
+      }
+    }
+  }
+  if (spinExpect && static_cast<size_t>(nativeRoot) < spinExpect->size()) {
+    const double ms = spinExpect->at(static_cast<size_t>(nativeRoot))[2];
+    if (std::isfinite(ms)) {
+      record.hasSpinProjection = true;
+      record.spinProjection = ms;
+      record.spinSector += "; spin_projection_z=" + std::to_string(ms);
+    }
+  }
+  if (!record.hasMultiplicity)
+    appendDataStatus(record, "spin multiplicity unresolved: no usable ChronusQ state S-squared value");
+  if (!record.hasSpinProjection)
+    appendDataStatus(record, "spin projection unresolved: no usable ChronusQ state spin expectation value");
+  return record;
+}
+
+void appendPrimaryStateIdentity(WavefunctionSnapshot &snap, const ExportMetadata &meta,
+                                double energyHartree) {
+  StateIdentityRecord record;
+  record.stateId = 0;
+  record.method = meta.methodName.empty() ? snap.methodName : meta.methodName;
+  record.densityKind = meta.densityKind.empty() ? (meta.isTDFrame ? "TD" : "SCF") : meta.densityKind;
+  record.spinSector = stateSpinSector(snap);
+  record.label = meta.densityKind.empty() ? (meta.isTDFrame ? "ChronusQ TD state" : "ChronusQ primary state")
+                                         : "ChronusQ " + meta.densityKind + " state";
+  record.hasMultiplicity = snap.multiplicity > 0 && !snap.isSpinor;
+  record.multiplicity = record.hasMultiplicity ? snap.multiplicity : 0;
+  if (record.hasMultiplicity)
+    record.spinSector += "; multiplicity=" + std::to_string(record.multiplicity);
+  if (!snap.isSpinor && snap.nAlpha >= 0 && snap.nBeta >= 0) {
+    record.hasSpinProjection = true;
+    record.spinProjection = 0.5 * static_cast<double>(snap.nAlpha - snap.nBeta);
+  }
+  record.solved = meta.sourceCalculationCompleted;
+  record.converged = record.solved && meta.sourceCalculationConverged;
+  record.selected = meta.selectedRoot == 0;
+  record.hasEnergy = meta.sourceCalculationCompleted && std::isfinite(energyHartree);
+  record.energyHartree = record.hasEnergy ? energyHartree : 0.0;
+  if (!meta.sourceCalculationCompleted)
+    appendDataStatus(record, "source calculation completion was not asserted; state remains unresolved");
+  if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
+  else if (record.solved && !record.converged)
+    appendDataStatus(record, "ChronusQ convergence status was not supplied to the AIM exporter");
+  appendDataStatus(record, "symmetry/irrep unresolved: unavailable from ChronusQ state metadata");
+  appendDataStatus(record, "ChronusQ primary single-Slater state has no separate native root index");
+  if (!record.hasMultiplicity)
+    appendDataStatus(record, "spin multiplicity unresolved: no scalar-spin state metadata");
+  if (!record.hasSpinProjection)
+    appendDataStatus(record, "spin projection unresolved: no scalar-spin state metadata");
+  snap.selectedStateId = record.selected ? 0 : -1;
+  appendStateIdentity(snap, std::move(record));
+}
+
+int32_t effectiveRootCount(size_t reported, const std::vector<double> *energies,
+                           const std::vector<double> &weights,
+                           const std::vector<double> &sSquared,
+                           const std::vector<cart_t> &spinExpect,
+                           const std::vector<RDM1Block> &oneRDMs,
+                           const std::vector<RDM2Block> &twoRDMs,
+                           bool &valid) {
+  size_t count = std::max<size_t>(reported, 1u);
+  if (energies) count = std::max(count, energies->size());
+  count = std::max(count, weights.size());
+  count = std::max(count, sSquared.size());
+  count = std::max(count, spinExpect.size());
+  for (const auto &block : oneRDMs)
+    if (block.stateIndex0 >= 0) count = std::max(count, static_cast<size_t>(block.stateIndex0) + 1u);
+  for (const auto &block : twoRDMs)
+    if (block.stateIndex0 >= 0) count = std::max(count, static_cast<size_t>(block.stateIndex0) + 1u);
+  if (count > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    valid = false;
+    return 0;
+  }
+  return static_cast<int32_t>(count);
+}
+
+void rebuildCorrelatedStateCatalog(
+    WavefunctionSnapshot &snap, const ExportMetadata &meta, const std::string &densityKind,
+    size_t reportedRoots, const std::vector<double> *energies,
+    const std::vector<double> &weights, bool stateAverage,
+    const std::vector<double> &sSquared, const std::vector<cart_t> &spinExpect) {
+  bool valid = true;
+  snap.nRoots = effectiveRootCount(reportedRoots, energies, weights, sSquared, spinExpect,
+                                   snap.oneRDMs, snap.twoRDMs, valid);
+  if (!valid) {
+    snap.basisExportValid = false;
+    snap.stateIdentities.clear();
+    return;
+  }
+  snap.stateAverage = stateAverage;
+  snap.saWeights = weights;
+  snap.stateIdentities.clear();
+  snap.selectedStateId = meta.selectedRoot >= 0 && meta.selectedRoot < snap.nRoots
+      ? meta.selectedRoot : -1;
+  const bool weightsMapToRoots = stateAverage &&
+      weights.size() == static_cast<size_t>(snap.nRoots);
+  for (int32_t root0 = 0; root0 < snap.nRoots; ++root0) {
+    const size_t root = static_cast<size_t>(root0);
+    const auto one = std::find_if(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+        [root0](const RDM1Block &block) { return block.stateIndex0 == root0; });
+    const auto two = std::find_if(snap.twoRDMs.begin(), snap.twoRDMs.end(),
+        [root0](const RDM2Block &block) { return block.stateIndex0 == root0; });
+    const bool hasRDM = one != snap.oneRDMs.end() || two != snap.twoRDMs.end();
+    const bool hasEnergy = meta.sourceCalculationCompleted && energies &&
+        root < energies->size() && std::isfinite(energies->at(root));
+    const bool hasWeight = weightsMapToRoots && root < weights.size();
+    StateIdentityRecord record = makeCorrelatedStateIdentity(
+        snap, root0, root0, meta.methodName, densityKind,
+        hasEnergy, hasEnergy ? energies->at(root) : 0.0,
+        hasWeight, hasWeight ? weights[root] : 0.0, stateAverage,
+        meta.selectedRoot, hasRDM, meta.sourceCalculationCompleted,
+        meta.sourceCalculationConverged, &sSquared, &spinExpect);
+    if (stateAverage && !weightsMapToRoots)
+      appendDataStatus(record, "state-average weight-to-root mapping unresolved; per-root weight omitted");
+    if (!hasRDM) appendDataStatus(record, "no state-specific 1-RDM or active 2-RDM exported");
+    else if (one == snap.oneRDMs.end()) appendDataStatus(record, "state-specific 1-RDM unavailable");
+    else if (two == snap.twoRDMs.end()) appendDataStatus(record, "matching active 2-RDM unavailable");
+    appendStateIdentity(snap, std::move(record));
+  }
+  if (snap.selectedStateId < 0)
+    for (auto &state : snap.stateIdentities) state.selected = false;
+}
+
+void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
+  const bool explicitPairUnavailable = snap.pairUnavailable;
+  snap.rdmBasisRoots.clear();
+  snap.rdmBasisMaps.clear();
+  snap.rdmCoverage.clear();
+  snap.rdmWfxOrbitalBasisId.clear();
+  for (auto &state : snap.stateIdentities) state.links.clear();
+
+  const int32_t nFunctions = snap.isSpinor ? snap.nSpinors
+      : (snap.nExtMO > 0 ? snap.nExtMO : snap.nMO);
+  const std::string orbitalBasisId = snap.isSpinor
+      ? "chronusq_electron_spinors" : "chronusq_electron_orbitals";
+  const std::string activeBasisId = "chronusq_electron_active_orbitals";
+  bool orbitalMapValid = false;
+  const size_t nParent = snap.largePrims.nPrimitives > 0
+      ? static_cast<size_t>(snap.largePrims.nPrimitives) : 0u;
+  const bool finiteExtendedOrbitals = std::all_of(
+      snap.extMoPrimRe.begin(), snap.extMoPrimRe.end(),
+      [](double coefficient) { return std::isfinite(coefficient); });
+  const bool realExtendedOrbitals =
+      (snap.extMoPrimIm.empty() || snap.extMoPrimIm.size() == snap.extMoPrimRe.size()) &&
+      (snap.extMoPrimIm.empty() ||
+      std::all_of(snap.extMoPrimIm.begin(), snap.extMoPrimIm.end(),
+                  [](double coefficient) { return std::isfinite(coefficient) && coefficient == 0.0; }));
+  const bool mapExtentValid = nParent > 0u && nFunctions > 0 &&
+      static_cast<size_t>(nFunctions) <= std::numeric_limits<size_t>::max() / nParent &&
+      snap.extMoPrimRe.size() == static_cast<size_t>(nFunctions) * nParent;
+  if (!snap.isSpinor && !snap.oneRDMs.empty() && finiteExtendedOrbitals &&
+      realExtendedOrbitals && mapExtentValid) {
+    RDMBasisMap orbitalMap;
+    orbitalMap.basisId = orbitalBasisId;
+    orbitalMap.parentBasisId = "chronusq_electron_primitive_functions";
+    orbitalMap.stateId = -1;
+    orbitalMap.nParentFunctions = static_cast<uint64_t>(nParent);
+    orbitalMap.nFunctions = static_cast<uint64_t>(nFunctions);
+    orbitalMap.coefficientsReal.resize(nParent * static_cast<size_t>(nFunctions));
+    for (size_t mo = 0; mo < static_cast<size_t>(nFunctions); ++mo)
+      for (size_t primitive = 0; primitive < nParent; ++primitive)
+        orbitalMap.coefficientsReal[primitive * static_cast<size_t>(nFunctions) + mo] =
+            snap.extMoPrimRe[mo * nParent + primitive];
+    snap.rdmBasisRoots.push_back({orbitalMap.parentBasisId, static_cast<uint64_t>(nParent)});
+    snap.rdmBasisMaps.push_back(std::move(orbitalMap));
+    snap.rdmWfxOrbitalBasisId = orbitalBasisId;
+    orbitalMapValid = true;
+  }
+  if (!orbitalMapValid && nFunctions > 0)
+    snap.rdmBasisRoots.push_back({orbitalBasisId, static_cast<uint64_t>(nFunctions)});
+  const bool hasActiveTensor = !snap.twoRDMs.empty() && snap.nActive > 0;
+
+  bool activeMapValid = nFunctions > 0 && snap.nActive > 0 &&
+      snap.activeIndices0.size() == static_cast<size_t>(snap.nActive) &&
+      static_cast<size_t>(nFunctions) <= std::numeric_limits<size_t>::max() / snap.activeIndices0.size();
+  if (activeMapValid) {
+    RDMBasisMap map;
+    map.basisId = activeBasisId;
+    map.parentBasisId = orbitalBasisId;
+    map.nParentFunctions = static_cast<uint64_t>(nFunctions);
+    map.nFunctions = static_cast<uint64_t>(snap.nActive);
+    map.coefficientsReal.assign(static_cast<size_t>(nFunctions) * snap.activeIndices0.size(), 0.0);
+    map.activeToParent.reserve(snap.activeIndices0.size());
+    for (size_t j = 0; j < snap.activeIndices0.size(); ++j) {
+      const int32_t parent = snap.activeIndices0[j];
+      if (parent < 0 || parent >= nFunctions) {
+        activeMapValid = false;
+        break;
+      }
+      map.coefficientsReal[static_cast<size_t>(parent) * snap.activeIndices0.size() + j] = 1.0;
+      map.activeToParent.push_back(static_cast<uint64_t>(parent));
+    }
+    if (activeMapValid) snap.rdmBasisMaps.push_back(std::move(map));
+  }
+  if (hasActiveTensor && !activeMapValid)
+    snap.rdmBasisRoots.push_back({activeBasisId, static_cast<uint64_t>(snap.nActive)});
+
+  int64_t nextRecordId = 0;
+  for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
+    auto &block = snap.oneRDMs[i];
+    block.recordId = nextRecordId++;
+    RDMBlockLink link;
+    link.recordId = block.recordId;
+    link.rank = 1;
+    link.wfxOrdinal = static_cast<int32_t>(i + 1u);
+    link.densityKind = block.kind;
+    const auto state = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
+        [&block](const StateIdentityRecord &entry) { return entry.stateId == block.stateId; });
+    if (state != snap.stateIdentities.end()) {
+      state->links.push_back(link);
+      double traceReal = 0.0, traceImag = 0.0;
+      bool finiteTrace = true;
+      for (int32_t diagonal = 0; diagonal < block.dimension; ++diagonal) {
+        const size_t index = static_cast<size_t>(diagonal) * block.dimension + diagonal;
+        if (index >= block.re.size() || (!block.im.empty() && index >= block.im.size())) {
+          finiteTrace = false;
+          break;
+        }
+        traceReal += block.re[index];
+        if (!block.im.empty()) traceImag += block.im[index];
+      }
+      const double expected = static_cast<double>(snap.nElectrons);
+      if (!finiteTrace || !std::isfinite(traceReal) || !std::isfinite(traceImag) ||
+          std::abs(traceReal - expected) > 1.0e-8 * (1.0 + std::abs(expected)) ||
+          std::abs(traceImag) > 1.0e-8)
+        appendDataStatus(*state, "state-specific 1-RDM trace does not match the expected electron count");
+    }
+    RDMCoverage coverage;
+    coverage.stateId = block.stateId;
+    coverage.rank = 1;
+    coverage.speciesByLeg = {"electron"};
+    coverage.densityKind = block.kind;
+    coverage.status = "AVAILABLE";
+    coverage.reason = "state-specific one-RDM exported by ChronusQ";
+    snap.rdmCoverage.push_back(std::move(coverage));
+  }
+  for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
+    auto &block = snap.twoRDMs[i];
+    block.fullSpaceReconstructionSupported = !explicitPairUnavailable &&
+        canReconstructScalarFullPair(snap, block);
+    block.recordId = nextRecordId++;
+    RDMBlockLink link;
+    link.recordId = block.recordId;
+    link.rank = 2;
+    link.wfxOrdinal = static_cast<int32_t>(i + 1u);
+    link.densityKind = block.kind;
+    const auto state = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
+        [&block](const StateIdentityRecord &entry) { return entry.stateId == block.stateId; });
+    if (state != snap.stateIdentities.end()) {
+      state->links.push_back(link);
+      if (!block.fullSpaceReconstructionSupported)
+        appendDataStatus(*state,
+            "active 2-RDM retained as active-space-only because exact full-space reconstruction was not certified");
+    }
+    RDMCoverage coverage;
+    coverage.stateId = block.stateId;
+    coverage.rank = 2;
+    coverage.speciesByLeg = {"electron", "electron"};
+    coverage.densityKind = block.kind;
+    coverage.status = block.fullSpaceReconstructionSupported ? "AVAILABLE" : "ACTIVE_SPACE_ONLY";
+    coverage.reason = block.fullSpaceReconstructionSupported
+        ? "the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction were verified"
+        : (activeMapValid
+            ? "ChronusQ supplied an active-space 2-RDM, but full-space reconstruction did not pass the exactness checks"
+            : "ChronusQ active-space 2-RDM basis could not be mapped to the exported orbital basis");
+    snap.rdmCoverage.push_back(std::move(coverage));
+  }
+
+  for (auto &state : snap.stateIdentities) {
+    const bool hasSupportedOne = std::any_of(state.links.begin(), state.links.end(),
+        [](const RDMBlockLink &link) {
+          return link.rank == 1u && link.storage == "RDM_BLOCK" &&
+              (link.densityKind == "CI_UNRELAXED" || link.densityKind == "ZVEC_RELAXED");
+        });
+    if (state.selected && !hasSupportedOne) {
+      state.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
+      if (state.hasNativeRoot)
+        appendDataStatus(state, "selected root lacks an AIM-selectable state-specific 1-RDM; the primary orbital payload is the reference state");
+    }
+  }
+
+  if (!snap.oneRDMs.empty() && snap.rdmWfxOrbitalBasisId.empty()) {
+    for (const auto &block : snap.oneRDMs) {
+      const auto state = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
+          [&block](const StateIdentityRecord &entry) { return entry.stateId == block.stateId; });
+      if (state != snap.stateIdentities.end())
+        appendDataStatus(*state,
+            "WFX orbital-basis binding unresolved; generic 1-RDM remains archived but cannot supply an exact selected WFX density");
+    }
+  }
+
+  for (const auto &state : snap.stateIdentities) {
+    const bool hasOne = std::any_of(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+        [&state](const RDM1Block &block) { return block.stateId == state.stateId; });
+    const bool hasTwo = std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(),
+        [&state](const RDM2Block &block) { return block.stateId == state.stateId; });
+    if (!hasOne) snap.rdmCoverage.push_back({state.stateId, 1, {"electron"}, state.densityKind, "NOT_EXPORTED",
+        "ChronusQ did not provide a state-specific one-RDM for this root"});
+    if (!hasTwo) snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
+        "ChronusQ did not provide a matching state-specific active 2-RDM for this root"});
+  }
+
+  const auto selectedPair = std::find_if(
+      snap.twoRDMs.begin(), snap.twoRDMs.end(),
+      [&snap](const RDM2Block &block) {
+        return block.stateId == snap.selectedStateId && block.kind == "CI_UNRELAXED";
+      });
+  const auto selectedState = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&snap](const StateIdentityRecord &state) {
+        return state.stateId == snap.selectedStateId && state.selected && state.solved;
+      });
+  snap.fullPairReconstructionSupported = selectedState != snap.stateIdentities.end() &&
+      selectedPair != snap.twoRDMs.end() &&
+      selectedPair->fullSpaceReconstructionSupported;
+  if (snap.nActive > 0 || !snap.twoRDMs.empty())
+    snap.pairUnavailable = explicitPairUnavailable ||
+        !snap.fullPairReconstructionSupported;
+}
+
 struct AOPrimMapEntry {
   int32_t aoIdx = 0;
   int32_t primIdx = 0;
@@ -92,9 +564,11 @@ struct AOPrimMapEntry {
 };
 
 struct UnfoldedBasisData {
+  bool valid = true;
   UnrolledPrimitives largePrims;
   std::vector<double> largePrimCentersBohr;
   std::vector<AOPrimMapEntry> aoToLarge;
+  ContractedShellArchive largeShells;
   UnrolledPrimitives smallPrims;
   // Derivative coefficients from each large primitive (origPrim -> smallPrim) for x, y, z derivatives
   struct DerivTerm {
@@ -122,11 +596,13 @@ int32_t findNearestAtom(const Molecule &mol, const std::array<double, 3> &origin
   return best;
 }
 
-using PrimKey = std::tuple<int32_t, int32_t, int32_t, int32_t, int64_t>;
+using PrimKey = std::tuple<int32_t, int32_t, int32_t, int32_t, std::uint64_t>;
 
 PrimKey makePrimKey(int32_t atom0, int32_t lx, int32_t ly, int32_t lz, double alpha) {
-  auto qAlpha = static_cast<int64_t>(std::llround(alpha * 1e12));
-  return std::make_tuple(atom0, lx, ly, lz, qAlpha);
+  static_assert(sizeof(std::uint64_t) == sizeof(double), "Gaussian exponent key requires 64-bit double storage");
+  std::uint64_t alphaBits = 0;
+  std::memcpy(&alphaBits, &alpha, sizeof(alphaBits));
+  return std::make_tuple(atom0, lx, ly, lz, alphaBits);
 }
 
 int32_t getOrAddPrim(
@@ -138,17 +614,7 @@ int32_t getOrAddPrim(
   PrimKey key = makePrimKey(atom0, lx, ly, lz, alpha);
   auto it = dedup.find(key);
   if (it != dedup.end()) return it->second;
-  // Secondary tolerance check in case rounding differs at boundary
-  for (int32_t idx = 0; idx < out.nPrimitives; ++idx) {
-    if (out.centerIndex0[idx] == atom0 &&
-        out.lxyz[3 * idx + 0] == lx &&
-        out.lxyz[3 * idx + 1] == ly &&
-        out.lxyz[3 * idx + 2] == lz &&
-        std::abs(out.exponents[idx] - alpha) <= 1e-12 * (1.0 + alpha)) {
-      dedup.emplace(key, idx);
-      return idx;
-    }
-  }
+  if (out.nPrimitives == std::numeric_limits<int32_t>::max()) return -1;
   int32_t idx = out.nPrimitives++;
   out.centerIndex0.push_back(atom0);
   out.lxyz.push_back(lx);
@@ -171,54 +637,111 @@ UnfoldedBasisData unfoldBasis(const Molecule &mol, const BasisSet &basis, bool b
   std::map<PrimKey, int32_t> smallDedup;
 
   if (car2sph_matrix.empty()) pop_car2sph_matrix();
+  if (!basis.shells.empty() && mol.atoms.empty()) {
+    data.valid = false;
+    return data;
+  }
 
   int32_t aoOffset = 0;
-  for (const auto &sh : basis.shells) {
+  data.largeShells.primitiveOffsets.push_back(0);
+  for (size_t shellIdx = 0; shellIdx < basis.shells.size(); ++shellIdx) {
+    const auto &sh = basis.shells[shellIdx];
     const int32_t atom0 = findNearestAtom(mol, sh.O);
-    const int L = sh.contr[0].l;
-    const bool isPure = (L >= 2 && sh.contr[0].pure);
-    const int nCart = ((L + 1) * (L + 2)) / 2;
-    const int nAOSh = static_cast<int>(sh.size());
-
-    std::vector<std::array<int32_t, 3>> cartLxyz(nCart);
-    for (int i = 0, idx = 0; i <= L; ++i) {
-      int lx = L - i;
-      for (int j = 0; j <= i; ++j, ++idx) {
-        int ly = i - j;
-        int lz = j;
-        cartLxyz[idx] = {lx, ly, lz};
-      }
+    if (atom0 < 0 || shellIdx > static_cast<size_t>(std::numeric_limits<int32_t>::max()) || sh.contr.empty() ||
+        sh.alpha.empty() || sh.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() - aoOffset)) {
+      data.valid = false;
+      return data;
+    }
+    const auto &atomOrigin = mol.atoms[static_cast<size_t>(atom0)].coord;
+    double centerError2 = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+      const double delta = sh.O[axis] - atomOrigin[axis];
+      centerError2 += delta * delta;
+    }
+    if (!std::isfinite(centerError2) || centerError2 > 1e-20) {
+      data.valid = false;
+      return data;
     }
 
-    for (size_t k = 0; k < sh.alpha.size(); ++k) {
-      const double alpha = sh.alpha[k];
-      const double c_k   = sh.contr[0].coeff[k];
-      if (std::abs(c_k) == 0.0) continue;
+    int32_t shellAOOffset = 0;
+    for (const auto &contraction : sh.contr) {
+      const int L = contraction.l;
+      if (L < 0 || L > 20) { data.valid = false; return data; }
+      const bool isPure = (L >= 2 && contraction.pure);
+      if (isPure && static_cast<size_t>(L) >= car2sph_matrix.size()) {
+        data.valid = false;
+        return data;
+      }
+      const int nCart = ((L + 1) * (L + 2)) / 2;
+      const int nAOContraction = static_cast<int>(contraction.size());
+      if (contraction.coeff.size() != sh.alpha.size() ||
+          nAOContraction <= 0 || nAOContraction > std::numeric_limits<int32_t>::max() - shellAOOffset ||
+          sh.alpha.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) -
+                                data.largeShells.exponents.size() ||
+          (isPure && car2sph_matrix[L].size() < static_cast<size_t>(nAOContraction) * nCart)) {
+        data.valid = false;
+        return data;
+      }
 
-      if (!isPure) {
-        for (int ic = 0; ic < nCart && ic < nAOSh; ++ic) {
-          int32_t pIdx = getOrAddPrim(
-              data.largePrims, largeDedup, atom0,
-              cartLxyz[ic][0], cartLxyz[ic][1], cartLxyz[ic][2], alpha,
-              &data.largePrimCentersBohr, &sh.O);
-          data.aoToLarge.push_back({aoOffset + ic, pIdx, c_k});
+      data.largeShells.centerIndex0.push_back(atom0);
+      data.largeShells.angularMomentum.push_back(L);
+      data.largeShells.isCartesian.push_back(contraction.pure ? 0 : 1);
+      data.largeShells.groupIndex.push_back(static_cast<int32_t>(shellIdx));
+      data.largeShells.coefficientsAreNormalized.push_back(1);
+      for (size_t k = 0; k < sh.alpha.size(); ++k) {
+        data.largeShells.exponents.push_back(sh.alpha[k]);
+        data.largeShells.contractionCoefficients.push_back(contraction.coeff[k]);
+      }
+      data.largeShells.primitiveOffsets.push_back(
+          static_cast<int32_t>(data.largeShells.exponents.size()));
+
+      std::vector<std::array<int32_t, 3>> cartLxyz(nCart);
+      for (int i = 0, idx = 0; i <= L; ++i) {
+        int lx = L - i;
+        for (int j = 0; j <= i; ++j, ++idx) {
+          int ly = i - j;
+          int lz = j;
+          cartLxyz[idx] = {lx, ly, lz};
         }
-      } else {
-        for (int ic = 0; ic < nCart; ++ic) {
-          int32_t pIdx = getOrAddPrim(
-              data.largePrims, largeDedup, atom0,
-              cartLxyz[ic][0], cartLxyz[ic][1], cartLxyz[ic][2], alpha,
-              &data.largePrimCentersBohr, &sh.O);
-          for (int isp = 0; isp < nAOSh; ++isp) {
-            double c2s = car2sph_matrix[L][isp * nCart + ic];
-            if (std::abs(c2s) > 1e-16)
-              data.aoToLarge.push_back({aoOffset + isp, pIdx, c_k * c2s});
+      }
+
+      for (size_t k = 0; k < sh.alpha.size(); ++k) {
+        const double alpha = sh.alpha[k];
+        const double c_k = contraction.coeff[k];
+        if (c_k == 0.0) continue;
+
+        if (!isPure) {
+          for (int ic = 0; ic < nCart; ++ic) {
+            int32_t pIdx = getOrAddPrim(
+                data.largePrims, largeDedup, atom0,
+                cartLxyz[ic][0], cartLxyz[ic][1], cartLxyz[ic][2], alpha,
+                &data.largePrimCentersBohr, &sh.O);
+            if (pIdx < 0) { data.valid = false; return data; }
+            data.aoToLarge.push_back({aoOffset + shellAOOffset + ic, pIdx, c_k});
+          }
+        } else {
+          for (int ic = 0; ic < nCart; ++ic) {
+            int32_t pIdx = getOrAddPrim(
+                data.largePrims, largeDedup, atom0,
+                cartLxyz[ic][0], cartLxyz[ic][1], cartLxyz[ic][2], alpha,
+                &data.largePrimCentersBohr, &sh.O);
+            if (pIdx < 0) { data.valid = false; return data; }
+            for (int isp = 0; isp < nAOContraction; ++isp) {
+              double c2s = car2sph_matrix[L][isp * nCart + ic];
+              if (std::abs(c2s) > 1e-16)
+                data.aoToLarge.push_back({aoOffset + shellAOOffset + isp, pIdx, c_k * c2s});
+            }
           }
         }
       }
+      shellAOOffset += nAOContraction;
     }
-    aoOffset += nAOSh;
+    if (shellAOOffset != static_cast<int32_t>(sh.size())) { data.valid = false; return data; }
+    aoOffset += shellAOOffset;
   }
+
+  data.largeShells.nShells = static_cast<int32_t>(data.largeShells.centerIndex0.size());
+  data.largeShells.nPrimitives = static_cast<int32_t>(data.largeShells.exponents.size());
 
   if (buildSmallRKB) {
     for (int32_t lp = 0; lp < data.largePrims.nPrimitives; ++lp) {
@@ -229,11 +752,14 @@ UnfoldedBasisData unfoldBasis(const Molecule &mol, const BasisSet &basis, bool b
       const double alpha = data.largePrims.exponents[lp];
 
       auto addAxisDeriv = [&](int axis, int32_t lval, int32_t dlx, int32_t dly, int32_t dlz) {
+        if (!data.valid) return;
         if (lval > 0) {
           int32_t sm = getOrAddPrim(data.smallPrims, smallDedup, atom0, lx - dlx, ly - dly, lz - dlz, alpha);
+          if (sm < 0) { data.valid = false; return; }
           data.rkbDerivs.push_back({lp, sm, axis, static_cast<double>(lval)});
         }
         int32_t sp = getOrAddPrim(data.smallPrims, smallDedup, atom0, lx + dlx, ly + dly, lz + dlz, alpha);
+        if (sp < 0) { data.valid = false; return; }
         data.rkbDerivs.push_back({lp, sp, axis, -2.0 * alpha});
       };
 
@@ -489,6 +1015,10 @@ void populateSingleSlaterTyped(
   const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), ss.nC == 4);
   snap.largePrims = ubasis.largePrims;
   snap.smallPrims = ubasis.smallPrims;
+  snap.largeShells = ubasis.largeShells;
+  if (ss.nC == 4 && !snap.smallPrims.centerIndex0.empty())
+    snap.smallBasisProvenance = "RKB_DERIVATIVE_GENERATED_FROM_ELECTRONIC_LARGE_BASIS";
+  snap.basisExportValid = ubasis.valid;
 
   const size_t NB = ss.nAlphaOrbital();
   const int32_t nPrimL = snap.largePrims.nPrimitives;
@@ -542,13 +1072,18 @@ void populateSingleSlaterTyped(
         DMO = tmp2.transform('N', ss.mo[0].pointer(), nB, nB);
         RDM1Block blk;
         blk.stateIndex0 = 0;
+        blk.stateId = 0;
         blk.kind = meta.densityKind.empty() ? "TD" : meta.densityKind;
+        blk.spinComponent = "spin_summed";
         blk.dimension = useMO;
         blk.re.resize(nB * nB);
+        if (snap.isComplex) blk.im.resize(nB * nB);
         for (size_t p = 0; p < nB; ++p) {
           snap.moOcc[p] = std::real(DMO(p, p));
-          for (size_t q = 0; q < nB; ++q)
+          for (size_t q = 0; q < nB; ++q) {
             blk.re[p * nB + q] = std::real(DMO(p, q));
+            if (snap.isComplex) blk.im[p * nB + q] = std::imag(DMO(p, q));
+          }
         }
         snap.oneRDMs.push_back(std::move(blk));
       }
@@ -559,6 +1094,7 @@ void populateSingleSlaterTyped(
       appendMOBlock(nA, ss.mo[1], ss.eps2, nB, 1.0, "Beta");
     }
     clearIfZero(snap.moPrimIm);
+    appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
     return;
   }
 
@@ -637,7 +1173,9 @@ void populateSingleSlaterTyped(
 
   RDM1Block rdm1;
   rdm1.stateIndex0 = 0;
+  rdm1.stateId = 0;
   rdm1.kind = meta.densityKind.empty() ? "SCF" : meta.densityKind;
+  rdm1.spinComponent = "spinor";
   rdm1.dimension = nElecMO;
   rdm1.re.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
   rdm1.im.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
@@ -670,6 +1208,7 @@ void populateSingleSlaterTyped(
       rdm1.re[static_cast<size_t>(p) * nElecMO + p] = snap.spinorOcc[p];
   }
   snap.oneRDMs.push_back(std::move(rdm1));
+  appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
   if (projectCharge && ss.nC == 2) populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
 }
 
@@ -690,12 +1229,17 @@ void populateMCWaveFunctionTyped(
   snap.pairUnavailable = false;
   snap.oneRDMs.clear();
   snap.twoRDMs.clear();
+  snap.stateIdentities.clear();
 
   const auto &mopart = mcwfn.MOPartition;
   const int32_t nCorrO = static_cast<int32_t>(mopart.nCorrO);
   const int32_t nInact = static_cast<int32_t>(mopart.nInact + mopart.nFCore);
   const int32_t nElecMO = static_cast<int32_t>(mopart.nElecMO);
   const double fc = (mcwfn.getnC() == 1) ? 2.0 : 1.0;
+  const double expectedActiveElectrons = snap.nElectrons - fc * static_cast<double>(nInact);
+  snap.nFixedInactiveOrbitals = mcwfn.getnC() == 1 && nInact >= 0 &&
+      nCorrO >= 0 && nInact <= nElecMO && nCorrO <= nElecMO - nInact
+      ? nInact : -1;
 
   if (mopart.scheme == GAS && !mopart.gasSpaces.empty()) {
     snap.gasSpaces.clear();
@@ -763,37 +1307,53 @@ void populateMCWaveFunctionTyped(
     }
   }
 
-  const std::string kind = meta.densityKind.empty() ? "MCSCF" : meta.densityKind;
-  for (size_t st = 0; st < mcwfn.NStates; ++st) {
-    RDM1Block r1;
-    r1.stateIndex0 = static_cast<int32_t>(st);
-    r1.kind = kind;
-    r1.dimension = nElecMO;
-    r1.re.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
-    if (snap.isSpinor) r1.im.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
-    for (int32_t i = 0; i < nInact; ++i)
-      r1.re[static_cast<size_t>(i) * nElecMO + i] = fc;
-    if (st < mcwfn.oneRDM.size()) {
+  const std::string kind = correlatedDensityKind(meta);
+  const size_t nExtractRoots = std::max({mcwfn.NStates, mcwfn.oneRDM.size(), mcwfn.twoRDMs.size()});
+  for (size_t st = 0; st < nExtractRoots; ++st) {
+    const bool hasOneRDM = meta.sourceCalculationCompleted && st < mcwfn.oneRDM.size();
+    const bool hasTwoRDM = meta.sourceCalculationCompleted && st < mcwfn.twoRDMs.size() &&
+        static_cast<bool>(mcwfn.twoRDMs[st]);
+    bool validOneRDM = false;
+    if (hasOneRDM) {
+      RDM1Block r1;
+      r1.stateIndex0 = static_cast<int32_t>(st);
+      r1.stateId = static_cast<int64_t>(st);
+      r1.kind = kind;
+      r1.spinComponent = snap.isSpinor ? "spinor" : "spin_summed";
+      r1.dimension = nElecMO;
+      r1.re.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
+      if (snap.isSpinor || snap.isComplex)
+        r1.im.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
+      for (int32_t i = 0; i < nInact; ++i)
+        r1.re[static_cast<size_t>(i) * nElecMO + i] = fc;
       for (int32_t p = 0; p < nCorrO; ++p) {
         for (int32_t q = 0; q < nCorrO; ++q) {
           const MatsT v = mcwfn.oneRDM[st](p, q);
           const size_t gp = static_cast<size_t>(nInact + p);
           const size_t gq = static_cast<size_t>(nInact + q);
           r1.re[gp * nElecMO + gq] = reVal(v);
-          if (snap.isSpinor) r1.im[gp * nElecMO + gq] = imVal(v);
+          if (!r1.im.empty()) r1.im[gp * nElecMO + gq] = imVal(v);
         }
       }
+      double activeElectrons = 0.0;
+      validOneRDM = validateStateOneRDM(
+          r1, snap.nElectrons, expectedActiveElectrons, snap.activeIndices0, activeElectrons);
+      if (validOneRDM) snap.oneRDMs.push_back(std::move(r1));
     }
-    snap.oneRDMs.push_back(std::move(r1));
 
-    if (st < mcwfn.twoRDMs.size() && mcwfn.twoRDMs[st]) {
+    if (hasTwoRDM) {
       RDM2Block r2;
       r2.stateIndex0 = static_cast<int32_t>(st);
+      r2.stateId = static_cast<int64_t>(st);
       r2.kind = kind;
+      r2.spinComponent = snap.isSpinor ? "spinor" : "spin_summed";
       r2.nActive = nCorrO;
-      const size_t n4 = static_cast<size_t>(nCorrO) * nCorrO * nCorrO * nCorrO;
+      const size_t n = static_cast<size_t>(nCorrO);
+      if (n == 0 || n > std::numeric_limits<size_t>::max() / n ||
+          n * n > std::numeric_limits<size_t>::max() / (n * n)) continue;
+      const size_t n4 = n * n * n * n;
       r2.re.resize(n4);
-      if (snap.isSpinor) r2.im.resize(n4);
+      if (snap.isSpinor || snap.isComplex) r2.im.resize(n4);
       const auto &T = *mcwfn.twoRDMs[st];
       for (int32_t p = 0; p < nCorrO; ++p)
         for (int32_t q = 0; q < nCorrO; ++q)
@@ -802,12 +1362,19 @@ void populateMCWaveFunctionTyped(
               const size_t idx = (((static_cast<size_t>(p) * nCorrO + q) * nCorrO + r) * nCorrO) + s;
               const MatsT v = T(p, q, r, s);
               r2.re[idx] = reVal(v);
-              if (snap.isSpinor) r2.im[idx] = imVal(v);
+              if (!r2.im.empty()) r2.im[idx] = imVal(v);
             }
-      snap.twoRDMs.push_back(std::move(r2));
+      if (validateStateTwoRDM(r2, expectedActiveElectrons))
+        snap.twoRDMs.push_back(std::move(r2));
     }
+
   }
-  if (mopart.scheme == RAS || snap.twoRDMs.empty()) snap.pairUnavailable = true;
+  const std::vector<double> *energies = mcwfn.StateEnergy.get();
+  rebuildCorrelatedStateCatalog(snap, meta, kind, mcwfn.NStates, energies,
+                                mcwfn.SAWeight, mcwfn.StateAverage,
+                                mcwfn.SSqState, mcwfn.SExpectState);
+  /* finalizeStateRdmLinks verifies the retained MO map and the exact
+   * inactive-plus-active reconstruction before publishing pair availability. */
   if (mcwfn.getnC() == 2) {
     auto &ss = mcwfn.reference();
     const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
@@ -829,11 +1396,17 @@ void populatePostHFTyped(
   snap.pairUnavailable = false;
   snap.oneRDMs.clear();
   snap.twoRDMs.clear();
+  snap.stateIdentities.clear();
 
   const auto &corrS = posthf.corrSpace;
   const int32_t nCorrO = static_cast<int32_t>(corrS.nCorrO);
   const int32_t nInact = static_cast<int32_t>(corrS.nInact + corrS.nFCore);
   const int32_t nElecMO = static_cast<int32_t>(corrS.nElecMO);
+  const double coreOccupancy = snap.isSpinor ? 1.0 : 2.0;
+  const double expectedActiveElectrons = snap.nElectrons - coreOccupancy * static_cast<double>(nInact);
+  snap.nFixedInactiveOrbitals = !snap.isSpinor && nInact >= 0 &&
+      nCorrO >= 0 && nInact <= nElecMO && nCorrO <= nElecMO - nInact
+      ? nInact : -1;
 
   if (!corrS.gasSpaces.empty()) {
     snap.gasSpaces.clear();
@@ -852,6 +1425,53 @@ void populatePostHFTyped(
   snap.stateAverage = posthf.StateAverage;
   snap.saWeights = posthf.SAWeight;
 
+  if (posthf.reference() && posthf.reference()->nC == 1 && nElecMO > 0) {
+    auto &ss = *posthf.reference();
+    const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
+    const int32_t nPrimL = snap.largePrims.nPrimitives;
+    if (nPrimL > 0 && static_cast<size_t>(nElecMO) <=
+            std::numeric_limits<size_t>::max() / static_cast<size_t>(nPrimL)) {
+      snap.nExtMO = nElecMO;
+      snap.extMoPrimRe.assign(static_cast<size_t>(nElecMO) * nPrimL, 0.0);
+      if (snap.isComplex)
+        snap.extMoPrimIm.assign(static_cast<size_t>(nElecMO) * nPrimL, 0.0);
+      for (int32_t m = 0; m < nElecMO; ++m)
+        for (const auto &map : ubasis.aoToLarge) {
+          const MatsT coefficient = ss.mo[0](map.aoIdx, m);
+          const size_t index = static_cast<size_t>(m) * nPrimL + map.primIdx;
+          snap.extMoPrimRe[index] += reVal(coefficient) * map.weight;
+          if (snap.isComplex)
+            snap.extMoPrimIm[index] += imVal(coefficient) * map.weight;
+        }
+      clearIfZero(snap.extMoPrimIm);
+
+      if (ss.iCS && nInact <= nElecMO - nCorrO) {
+        const int32_t nOccupiedAndActive = nInact + nCorrO;
+        snap.nMO = nOccupiedAndActive;
+        snap.moOcc.assign(static_cast<size_t>(nOccupiedAndActive), 0.0);
+        snap.moEnergies.assign(static_cast<size_t>(nOccupiedAndActive), 0.0);
+        snap.moSpin.assign(static_cast<size_t>(nOccupiedAndActive), "Alpha and Beta");
+        snap.moPrimRe.assign(static_cast<size_t>(nOccupiedAndActive) * nPrimL, 0.0);
+        if (snap.isComplex)
+          snap.moPrimIm.assign(static_cast<size_t>(nOccupiedAndActive) * nPrimL, 0.0);
+        for (int32_t m = 0; m < nOccupiedAndActive; ++m) {
+          if (m < nInact) {
+            snap.moOcc[m] = 2.0;
+          } else if (!posthf.oneRDM.empty() && posthf.oneRDM[0]) {
+            snap.moOcc[m] = std::real((*posthf.oneRDM[0])(m - nInact, m - nInact));
+          }
+          snap.moEnergies[m] = ss.eps1 ? ss.eps1[m] : 0.0;
+          std::copy_n(&snap.extMoPrimRe[static_cast<size_t>(m) * nPrimL], nPrimL,
+                      &snap.moPrimRe[static_cast<size_t>(m) * nPrimL]);
+          if (snap.isComplex && !snap.extMoPrimIm.empty())
+            std::copy_n(&snap.extMoPrimIm[static_cast<size_t>(m) * nPrimL], nPrimL,
+                        &snap.moPrimIm[static_cast<size_t>(m) * nPrimL]);
+        }
+        clearIfZero(snap.moPrimIm);
+      }
+    }
+  }
+
   for (int32_t s = 0; s < nElecMO; ++s) {
     if (s < nInact) snap.spinorOcc[s] = 1.0;
     else if (s < nInact + nCorrO && !posthf.oneRDM.empty() && posthf.oneRDM[0])
@@ -859,17 +1479,25 @@ void populatePostHFTyped(
     else snap.spinorOcc[s] = 0.0;
   }
 
-  const std::string kind = meta.densityKind.empty() ? "MCSCF" : meta.densityKind;
-  for (size_t st = 0; st < posthf.NStates; ++st) {
-    RDM1Block r1;
-    r1.stateIndex0 = static_cast<int32_t>(st);
-    r1.kind = kind;
-    r1.dimension = nElecMO;
-    r1.re.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
-    r1.im.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
-    for (int32_t i = 0; i < nInact; ++i)
-      r1.re[static_cast<size_t>(i) * nElecMO + i] = 1.0;
-    if (st < posthf.oneRDM.size() && posthf.oneRDM[st]) {
+  const std::string kind = correlatedDensityKind(meta);
+  const size_t nExtractRoots = std::max({posthf.NStates, posthf.oneRDM.size(), posthf.twoRDMs.size()});
+  for (size_t st = 0; st < nExtractRoots; ++st) {
+    const bool hasOneRDM = meta.sourceCalculationCompleted && st < posthf.oneRDM.size() &&
+        static_cast<bool>(posthf.oneRDM[st]);
+    const bool hasTwoRDM = meta.sourceCalculationCompleted && st < posthf.twoRDMs.size() &&
+        static_cast<bool>(posthf.twoRDMs[st]);
+    bool validOneRDM = false;
+    if (hasOneRDM) {
+      RDM1Block r1;
+      r1.stateIndex0 = static_cast<int32_t>(st);
+      r1.stateId = static_cast<int64_t>(st);
+      r1.kind = kind;
+      r1.spinComponent = snap.isSpinor ? "spinor" : "spin_summed";
+      r1.dimension = nElecMO;
+      r1.re.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
+      r1.im.assign(static_cast<size_t>(nElecMO) * nElecMO, 0.0);
+      for (int32_t i = 0; i < nInact; ++i)
+        r1.re[static_cast<size_t>(i) * nElecMO + i] = snap.isSpinor ? 1.0 : 2.0;
       for (int32_t p = 0; p < nCorrO; ++p)
         for (int32_t q = 0; q < nCorrO; ++q) {
           const MatsT v = (*posthf.oneRDM[st])(p, q);
@@ -878,15 +1506,23 @@ void populatePostHFTyped(
           r1.re[gp * nElecMO + gq] = reVal(v);
           r1.im[gp * nElecMO + gq] = imVal(v);
         }
+      double activeElectrons = 0.0;
+      validOneRDM = validateStateOneRDM(
+          r1, snap.nElectrons, expectedActiveElectrons, snap.activeIndices0, activeElectrons);
+      if (validOneRDM) snap.oneRDMs.push_back(std::move(r1));
     }
-    snap.oneRDMs.push_back(std::move(r1));
 
-    if (st < posthf.twoRDMs.size() && posthf.twoRDMs[st]) {
+    if (hasTwoRDM && nCorrO > 0) {
       RDM2Block r2;
       r2.stateIndex0 = static_cast<int32_t>(st);
+      r2.stateId = static_cast<int64_t>(st);
       r2.kind = kind;
+      r2.spinComponent = snap.isSpinor ? "spinor" : "spin_summed";
       r2.nActive = nCorrO;
-      const size_t n4 = static_cast<size_t>(nCorrO) * nCorrO * nCorrO * nCorrO;
+      const size_t n = static_cast<size_t>(nCorrO);
+      if (n > std::numeric_limits<size_t>::max() / n ||
+          n * n > std::numeric_limits<size_t>::max() / (n * n)) continue;
+      const size_t n4 = n * n * n * n;
       r2.re.resize(n4);
       r2.im.resize(n4);
       const auto &T = *posthf.twoRDMs[st];
@@ -899,10 +1535,16 @@ void populatePostHFTyped(
               r2.re[idx] = reVal(v);
               r2.im[idx] = imVal(v);
             }
-      snap.twoRDMs.push_back(std::move(r2));
+      if (validateStateTwoRDM(r2, expectedActiveElectrons))
+        snap.twoRDMs.push_back(std::move(r2));
     }
+
   }
-  if (snap.twoRDMs.empty()) snap.pairUnavailable = true;
+  rebuildCorrelatedStateCatalog(snap, meta, kind, posthf.NStates, &posthf.StateEnergy,
+                                posthf.SAWeight, posthf.StateAverage,
+                                posthf.SSqState, posthf.SExpectState);
+  /* finalizeStateRdmLinks verifies the retained MO map and the exact
+   * inactive-plus-active reconstruction before publishing pair availability. */
   if (posthf.reference() && posthf.reference()->nC == 2) {
     auto &ss = *posthf.reference();
     const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
@@ -918,8 +1560,10 @@ WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     MCWaveFunction<MatsT, IntsT> *spMC,
     MCWaveFunction<MatsT, IntsT> *eMC,
     InCore4indexTPI<MatsT> *gammaEP,
-    bool gammaEIsFirst) {
+    bool gammaEIsFirst,
+    size_t stateIndex) {
   WavefunctionSnapshot::QuantumSpeciesExport sp;
+  sp.stateId = static_cast<int64_t>(stateIndex);
   const Molecule &mol = spSS.molecule();
   const UnfoldedBasisData ubasis = unfoldBasis(mol, spSS.basisSet(), false);
   sp.prims = ubasis.largePrims;
@@ -975,25 +1619,27 @@ WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     const size_t nInact = mopart.nInact + mopart.nFCore;
     const size_t nCorrO = mopart.nCorrO;
     const size_t nOccAct = nInact + nCorrO;
-    cqmatrix::Matrix<MatsT> dMO(nOccAct);
-    dMO.clear();
-    for (size_t i = 0; i < nInact; ++i) dMO(i, i) = MatsT(1.0);
-    cqmatrix::Matrix<MatsT> *actRDM1 = spMC->oneRDMSOI ? spMC->oneRDMSOI.get()
-        : (!spMC->oneRDM.empty() ? &spMC->oneRDM[0] : nullptr);
-    if (actRDM1) {
+    cqmatrix::Matrix<MatsT> *actRDM1 = stateIndex < spMC->oneRDM.size()
+        ? &spMC->oneRDM[stateIndex] : nullptr;
+    if (actRDM1 || nCorrO == 0u) {
+      cqmatrix::Matrix<MatsT> dMO(nOccAct);
+      dMO.clear();
+      for (size_t i = 0; i < nInact; ++i) dMO(i, i) = MatsT(1.0);
+      if (actRDM1) {
       for (size_t t = 0; t < nCorrO; ++t)
         for (size_t u = 0; u < nCorrO; ++u)
           dMO(nInact + t, nInact + u) = (*actRDM1)(t, u);
+      }
+      cqmatrix::Matrix<MatsT> dAO(nAO);
+      std::vector<MatsT> scr(nAO * nOccAct);
+      blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
+                 nAO, nOccAct, nOccAct, MatsT(1.0), spSS.mo[0].pointer(), nAO,
+                 dMO.pointer(), nOccAct, MatsT(0.0), scr.data(), nAO);
+      blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
+                 nAO, nAO, nOccAct, MatsT(1.0), scr.data(), nAO,
+                 spSS.mo[0].pointer(), nAO, MatsT(0.0), dAO.pointer(), nAO);
+      populatePrimRDM1FromAO(dAO);
     }
-    cqmatrix::Matrix<MatsT> dAO(nAO);
-    std::vector<MatsT> scr(nAO * nOccAct);
-    blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::Trans,
-               nAO, nOccAct, nOccAct, MatsT(1.0), spSS.mo[0].pointer(), nAO,
-               dMO.pointer(), nOccAct, MatsT(0.0), scr.data(), nAO);
-    blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
-               nAO, nAO, nOccAct, MatsT(1.0), scr.data(), nAO,
-               spSS.mo[0].pointer(), nAO, MatsT(0.0), dAO.pointer(), nAO);
-    populatePrimRDM1FromAO(dAO);
 
     if (gammaEP && eMC && eMC->MOPartition.nCorrO > 0 && nCorrO > 0) {
       const int32_t ne = static_cast<int32_t>(eMC->MOPartition.nCorrO);
@@ -1060,7 +1706,7 @@ void populateMultiParticleSingleSlaterTyped(
     auto spSS = mpss.getSubSS(label);
     if (!spSS) continue;
     snap.quantumSpecies.push_back(buildQuantumSpeciesExport<MatsT, IntsT>(
-        label, *spSS, meta.isTDFrame, nullptr, nullptr, nullptr, true));
+        label, *spSS, meta.isTDFrame, nullptr, nullptr, nullptr, true, 0u));
   }
 }
 
@@ -1086,34 +1732,42 @@ void populateMultiParticleMCWaveFunctionTyped(
     else eMeta.methodName = "NEO-CASSCF";
   }
   populateMCWaveFunctionTyped(snap, *eWfn, pert, eMeta);
-  snap.nRoots = static_cast<int32_t>(mpwfn.NStates);
-  snap.stateAverage = mpwfn.StateAverage;
-  snap.saWeights = mpwfn.SAWeight;
+  rebuildCorrelatedStateCatalog(snap, meta, correlatedDensityKind(eMeta),
+                                mpwfn.NStates, mpwfn.StateEnergy.get(), mpwfn.SAWeight,
+                                mpwfn.StateAverage, mpwfn.SSqState, mpwfn.SExpectState);
 
   snap.mcCoordinateFrame = "body_frame";
   snap.mcRdmNorm = "PARTICLE_COUNTING";
   snap.quantumSpecies.clear();
+  const size_t selectedRoot = snap.selectedStateId >= 0
+      ? static_cast<size_t>(snap.selectedStateId) : 0u;
+  for (auto &state : snap.stateIdentities) {
+    appendDataStatus(state, "non-electronic species active 2-RDMs are not represented in the ChronusQ AIM export schema");
+    if (snap.selectedStateId < 0 && state.stateId == 0)
+      appendDataStatus(state, "requested selected root is unavailable; non-electronic species payload falls back to state 0 and is not selected");
+    else if (snap.selectedStateId < 0 || state.stateId != snap.selectedStateId)
+      appendDataStatus(state, "non-electronic species and cross-species RDM payloads are emitted only for the selected root");
+  }
   for (const auto &label : order) {
     if (label == eLabel) continue;
     auto spWfn = mpwfn.getSubMCWaveFunction(label);
     if (!spWfn) continue;
     InCore4indexTPI<MatsT> *gammaPtr = nullptr;
     bool eFirst = true;
-    auto fwd = mpwfn.StateAverage ? mpwfn.getCrossTwoRDMSOI(eLabel, label)
-                                  : mpwfn.getCrossTwoRDM(0, eLabel, label);
+    auto fwd = mpwfn.getCrossTwoRDM(selectedRoot, eLabel, label);
     if (fwd) {
       gammaPtr = fwd.get();
       eFirst = true;
     } else {
-      auto rev = mpwfn.StateAverage ? mpwfn.getCrossTwoRDMSOI(label, eLabel)
-                                    : mpwfn.getCrossTwoRDM(0, label, eLabel);
+      auto rev = mpwfn.getCrossTwoRDM(selectedRoot, label, eLabel);
       if (rev) {
         gammaPtr = rev.get();
         eFirst = false;
       }
     }
     snap.quantumSpecies.push_back(buildQuantumSpeciesExport<MatsT, IntsT>(
-        label, spWfn->reference(), meta.isTDFrame, spWfn.get(), eWfn.get(), gammaPtr, eFirst));
+        label, spWfn->reference(), meta.isTDFrame, spWfn.get(), eWfn.get(), gammaPtr, eFirst,
+        selectedRoot));
   }
 }
 
@@ -1134,6 +1788,7 @@ WavefunctionSnapshot extractSnapshotFromSingleSlater(
     populateSingleSlaterTyped(snap, *p, pert, meta);
   else if (auto *p = dynamic_cast<SingleSlater<dcomplex, dcomplex> *>(&ss))
     populateSingleSlaterTyped(snap, *p, pert, meta);
+  finalizeStateRdmLinks(snap);
   return snap;
 }
 
@@ -1152,6 +1807,7 @@ WavefunctionSnapshot extractSnapshotFromMCWaveFunction(
     populateMCWaveFunctionTyped(snap, *p, pert, meta);
   else if (auto *p = dynamic_cast<MCWaveFunction<dcomplex, dcomplex> *>(&mcwfn))
     populateMCWaveFunctionTyped(snap, *p, pert, meta);
+  finalizeStateRdmLinks(snap);
   return snap;
 }
 
@@ -1164,6 +1820,7 @@ WavefunctionSnapshot extractSnapshotFromPostHartreeFock(
     populatePostHFTyped(snap, *p, pert, meta);
   else if (auto *p = dynamic_cast<PostHartreeFock<dcomplex, dcomplex> *>(&posthf))
     populatePostHFTyped(snap, *p, pert, meta);
+  finalizeStateRdmLinks(snap);
   return snap;
 }
 
@@ -1224,6 +1881,7 @@ void autoExportSingleSlater(
   meta.isTDFrame = isTDFrame;
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
+  meta.sourceCalculationCompleted = true;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
@@ -1248,6 +1906,7 @@ void autoExportMCWaveFunction(
   meta.outputDir = envDir;
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
+  meta.sourceCalculationCompleted = true;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
@@ -1271,6 +1930,7 @@ void autoExportPostHartreeFock(
   meta.outputDir = envDir;
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
+  meta.sourceCalculationCompleted = true;
   auto snap = extractSnapshotFromPostHartreeFock(posthf, pert, meta);
 #ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();

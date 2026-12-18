@@ -28,6 +28,9 @@ set(MCSCF_TEST_BINARY_ROOT "${TEST_BINARY_ROOT}/mcscf" )
 
 # Set up compilation of MCSCF test exe
 add_executable(mcscftest ../ut.cxx ras.cxx cas.cxx)
+if(CQ_ENABLE_AIM_WFX OR CQ_ENABLE_AIM_H5)
+  target_sources(mcscftest PRIVATE aim_export.cxx)
+endif()
 
 target_include_directories(mcscftest PUBLIC ${MCSCF_TEST_SOURCE_ROOT} 
   ${TEST_BINARY_ROOT})
@@ -60,6 +63,9 @@ add_cq_test(OneC_CASSCF_READCI   mcscftest "OneC_CASSCF_READCI.*")
 add_cq_test(X2C_CASSCF_READCI   mcscftest "X2C_CASSCF_READCI.*")
 add_cq_test(FourC_CASSCF_READCI   mcscftest "FourC_CASSCF_READCI.*")
 add_cq_test(NEO_CASCI             mcscftest "NEO_CASCI.*")
+if(CQ_ENABLE_AIM_WFX OR CQ_ENABLE_AIM_H5)
+  add_cq_test(AIM_EXPORT_STATE_CATALOG mcscftest "AIM_EXPORT_STATE_CATALOG.*")
+endif()
 
 # RAS test
 add_cq_test(RASCI_DAVIDSON         mcscftest "RASCI_DAVIDSON.*")

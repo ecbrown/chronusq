@@ -25,6 +25,7 @@
 #include <aim/aim_h5_writer.h>
 
 #include <hdf5.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,20 @@ static int h5_put_i32_attr(hid_t obj, const char *name, int32_t val) {
     return ok;
 }
 
+static int h5_put_i64_attr(hid_t obj, const char *name, int64_t val) {
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t aid = H5Acreate2(obj, name, H5T_NATIVE_INT64, sid, H5P_DEFAULT, H5P_DEFAULT);
+        if (aid >= 0) {
+            ok = (H5Awrite(aid, H5T_NATIVE_INT64, &val) >= 0);
+            H5Aclose(aid);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
 static int h5_put_str_scalar(hid_t grp, const char *name, const char *val) {
     if (!val) val = "";
     size_t slen = strlen(val);
@@ -104,6 +119,20 @@ static int h5_put_i32_scalar(hid_t grp, const char *name, int32_t val) {
     return ok;
 }
 
+static int h5_put_i64_scalar(hid_t grp, const char *name, int64_t val) {
+    hid_t sid = H5Screate(H5S_SCALAR);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_INT64, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &val) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
 static int h5_put_f64_scalar(hid_t grp, const char *name, double val) {
     hid_t sid = H5Screate(H5S_SCALAR);
     int ok = 0;
@@ -125,6 +154,20 @@ static int h5_put_i32_arr(hid_t grp, const char *name, int rank, const hsize_t *
         hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_INT32, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         if (did >= 0) {
             ok = (H5Dwrite(did, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
+            H5Dclose(did);
+        }
+        H5Sclose(sid);
+    }
+    return ok;
+}
+
+static int h5_put_i64_arr(hid_t grp, const char *name, int rank, const hsize_t *dims, const int64_t *buf) {
+    hid_t sid = H5Screate_simple(rank, dims, NULL);
+    int ok = 0;
+    if (sid >= 0) {
+        hid_t did = H5Dcreate2(grp, name, H5T_NATIVE_INT64, sid, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (did >= 0) {
+            ok = (H5Dwrite(did, H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0);
             H5Dclose(did);
         }
         H5Sclose(sid);
@@ -180,6 +223,385 @@ static int h5_put_str_arr(hid_t grp, const char *name, size_t count, size_t widt
     return ok;
 }
 
+static int h5_u64_to_i64(uint64_t value, int64_t *out) {
+    if (!out || value > (uint64_t)INT64_MAX) return 0;
+    *out = (int64_t)value;
+    return 1;
+}
+
+static int h5_rdm_name(char *name, size_t capacity, const char *prefix, size_t ordinal) {
+    int n;
+    if (!name || capacity == 0u || !prefix) return 0;
+    n = snprintf(name, capacity, "%s_%020zu", prefix, ordinal);
+    return n > 0 && (size_t)n < capacity;
+}
+
+static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
+    int ok = 1;
+    hid_t gs = -1, gt = -1, gr = -1, gm = -1, gc = -1;
+    size_t nrecords;
+    int64_t counts[5];
+    if (!d) return 0;
+    if (d->n_state_identities < 0 || d->n_rdm_basis_roots < 0 ||
+        d->n_rdm_basis_maps < 0 || d->n_rdm_coverage < 0 ||
+        d->n_rdm1_blocks < 0 || d->n_rdm2_blocks < 0 ||
+        (d->n_state_identities > 0 && !d->state_identities) ||
+        (d->n_rdm_basis_roots > 0 && !d->rdm_basis_roots) ||
+        (d->n_rdm_basis_maps > 0 && !d->rdm_basis_maps) ||
+        (d->n_rdm_coverage > 0 && !d->rdm_coverage) ||
+        (d->n_rdm1_blocks > 0 && !d->rdm1_blocks) ||
+        (d->n_rdm2_blocks > 0 && !d->rdm2_blocks) ||
+        (size_t)d->n_rdm1_blocks > SIZE_MAX - (size_t)d->n_rdm2_blocks ||
+        !h5_u64_to_i64((uint64_t)d->n_state_identities, &counts[0]) ||
+        !h5_u64_to_i64((uint64_t)d->n_rdm_basis_roots, &counts[2]) ||
+        !h5_u64_to_i64((uint64_t)d->n_rdm_basis_maps, &counts[3]) ||
+        !h5_u64_to_i64((uint64_t)d->n_rdm_coverage, &counts[4])) return 0;
+    nrecords = (size_t)d->n_rdm1_blocks + (size_t)d->n_rdm2_blocks;
+    if (!h5_u64_to_i64((uint64_t)nrecords, &counts[1])) return 0;
+
+    if (!h5_put_i32_scalar(g_rdm, "schema_version", 1)) return 0;
+    gs = H5Gcreate2(g_rdm, "state_catalog", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    gt = H5Gcreate2(g_rdm, "tensors", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    gr = H5Gcreate2(g_rdm, "basis_roots", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    gm = H5Gcreate2(g_rdm, "basis_maps", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    gc = H5Gcreate2(g_rdm, "coverage", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (gs < 0 || gt < 0 || gr < 0 || gm < 0 || gc < 0) ok = 0;
+    if (ok) ok = h5_put_i64_attr(gs, "record_count", counts[0]) &&
+                 h5_put_i64_attr(gt, "record_count", counts[1]) &&
+                 h5_put_i64_attr(gr, "record_count", counts[2]) &&
+                 h5_put_i64_attr(gm, "record_count", counts[3]) &&
+                 h5_put_i64_attr(gc, "record_count", counts[4]);
+
+    for (int32_t i = 0; ok && i < d->n_state_identities; ++i) {
+        const cq_aimh5_state_identity *src = &d->state_identities[i];
+        char name[40];
+        if (src->n_links < 0 || (src->n_links > 0 && !src->links) ||
+            !h5_rdm_name(name, sizeof(name), "state", (size_t)i)) { ok = 0; break; }
+        hid_t g = H5Gcreate2(gs, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g < 0) { ok = 0; break; }
+        ok = h5_put_i64_scalar(g, "state_id", src->state_id) &&
+             h5_put_i32_scalar(g, "has_native_root", src->has_native_root ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_ensemble_id", src->has_ensemble_id ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_ensemble_member", src->has_ensemble_member ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_multiplicity", src->has_multiplicity ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_spin_projection", src->has_spin_projection ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_energy", src->has_energy ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_ensemble_weight", src->has_ensemble_weight ? 1 : 0) &&
+             h5_put_i32_scalar(g, "solved", src->solved ? 1 : 0) &&
+             h5_put_i32_scalar(g, "converged", src->converged ? 1 : 0) &&
+             h5_put_i32_scalar(g, "selected", src->selected ? 1 : 0);
+        if (ok && src->producer && src->producer[0]) ok = h5_put_str_scalar(g, "producer", src->producer);
+        if (ok && src->method && src->method[0]) ok = h5_put_str_scalar(g, "method", src->method);
+        if (ok && src->spin_sector && src->spin_sector[0]) ok = h5_put_str_scalar(g, "spin_sector", src->spin_sector);
+        if (ok && src->label && src->label[0]) ok = h5_put_str_scalar(g, "label", src->label);
+        if (ok && src->ensemble_label && src->ensemble_label[0])
+            ok = h5_put_str_scalar(g, "ensemble_label", src->ensemble_label);
+        if (ok && src->data_status && src->data_status[0]) ok = h5_put_str_scalar(g, "data_status", src->data_status);
+        if (ok && src->symmetry && src->symmetry[0])
+            ok = h5_put_str_scalar(g, "symmetry", src->symmetry);
+        if (ok && src->has_native_root)
+            ok = h5_put_i64_scalar(g, "native_root", src->native_root) &&
+                 h5_put_i32_scalar(g, "root_index_base", src->native_root_index_base) &&
+                 h5_put_i32_scalar(g, "root_resolved", src->native_root_resolved ? 1 : 0);
+        if (ok && src->has_ensemble_id) ok = h5_put_i64_scalar(g, "ensemble_id", src->ensemble_id);
+        if (ok && src->has_multiplicity) ok = h5_put_i32_scalar(g, "multiplicity", src->multiplicity);
+        if (ok && src->has_spin_projection) ok = h5_put_f64_scalar(g, "spin_projection", src->spin_projection);
+        if (ok && src->has_energy) ok = h5_put_f64_scalar(g, "energy_hartree", src->energy_hartree);
+        if (ok && src->has_ensemble_weight) ok = h5_put_f64_scalar(g, "ensemble_weight", src->ensemble_weight);
+        if (ok && src->has_ensemble_member)
+            ok = h5_put_i32_scalar(g, "ensemble_member", src->ensemble_member ? 1 : 0);
+        hid_t gl = ok ? H5Gcreate2(g, "links", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) : -1;
+        if (ok && gl < 0) ok = 0;
+        if (ok) ok = h5_put_i64_attr(gl, "record_count", (int64_t)src->n_links);
+        for (int32_t j = 0; ok && j < src->n_links; ++j) {
+            const cq_aimh5_rdm_link *link = &src->links[j];
+            char lname[40];
+            int64_t rank = 0;
+            if (!h5_rdm_name(lname, sizeof(lname), "link", (size_t)j) ||
+                !h5_u64_to_i64(link->rank, &rank)) { ok = 0; break; }
+            hid_t lg = H5Gcreate2(gl, lname, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (lg < 0) { ok = 0; break; }
+            ok = h5_put_i64_scalar(lg, "state_id", src->state_id) &&
+                 h5_put_i64_scalar(lg, "record_id", link->record_id) &&
+                 h5_put_i64_scalar(lg, "rank", rank) &&
+                 h5_put_i32_scalar(lg, "wfx_ordinal", link->wfx_ordinal) &&
+                 h5_put_str_scalar(lg, "density_kind", link->density_kind) &&
+                 h5_put_str_scalar(lg, "storage", link->storage);
+            H5Gclose(lg);
+        }
+        if (gl >= 0) H5Gclose(gl);
+        H5Gclose(g);
+    }
+
+    for (int32_t i = 0; ok && i < d->n_rdm_basis_roots; ++i) {
+        const cq_aimh5_rdm_basis_root *root = &d->rdm_basis_roots[i];
+        char name[40];
+        int64_t nfunctions = 0;
+        if (!h5_rdm_name(name, sizeof(name), "root", (size_t)i) ||
+            !h5_u64_to_i64(root->n_functions, &nfunctions)) { ok = 0; break; }
+        hid_t g = H5Gcreate2(gr, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g < 0) { ok = 0; break; }
+        ok = h5_put_str_scalar(g, "basis_id", root->basis_id) &&
+             h5_put_i64_scalar(g, "n_functions", nfunctions);
+        H5Gclose(g);
+    }
+
+    if (ok && d->rdm_wfx_orbital_basis_id && d->rdm_wfx_orbital_basis_id[0])
+        ok = h5_put_str_scalar(gm, "wfx_orbital_basis_id", d->rdm_wfx_orbital_basis_id);
+    for (int32_t i = 0; ok && i < d->n_rdm_basis_maps; ++i) {
+        const cq_aimh5_rdm_basis_map *map = &d->rdm_basis_maps[i];
+        char name[40];
+        int64_t np = 0, nf = 0;
+        if (!h5_rdm_name(name, sizeof(name), "map", (size_t)i) ||
+            !h5_u64_to_i64(map->n_parent_functions, &np) ||
+            !h5_u64_to_i64(map->n_functions, &nf) ||
+            map->n_parent_functions == 0u || map->n_functions == 0u ||
+            map->n_parent_functions > (uint64_t)(SIZE_MAX / (size_t)map->n_functions)) { ok = 0; break; }
+        size_t nvalues = (size_t)map->n_parent_functions * (size_t)map->n_functions;
+        if (!map->coefficients_real || nvalues > SIZE_MAX / sizeof(double)) { ok = 0; break; }
+        int64_t *active = NULL;
+        if (map->active_to_parent) {
+            if (map->n_functions > (uint64_t)(SIZE_MAX / sizeof(int64_t))) { ok = 0; break; }
+            active = (int64_t *)malloc((size_t)map->n_functions * sizeof(int64_t));
+            if (!active) { ok = 0; break; }
+            for (size_t j = 0u; j < (size_t)map->n_functions; ++j)
+                if (!h5_u64_to_i64(map->active_to_parent[j], &active[j])) { ok = 0; break; }
+        }
+        hid_t g = ok ? H5Gcreate2(gm, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) : -1;
+        if (g < 0) ok = 0;
+        if (ok) {
+            hsize_t shape[2] = {(hsize_t)map->n_parent_functions, (hsize_t)map->n_functions};
+            hsize_t activeShape[1] = {(hsize_t)map->n_functions};
+            if ((uint64_t)shape[0] != map->n_parent_functions || (uint64_t)shape[1] != map->n_functions) ok = 0;
+            else ok = h5_put_str_scalar(g, "basis_id", map->basis_id) &&
+                h5_put_str_scalar(g, "parent_basis_id", map->parent_basis_id) &&
+                h5_put_i64_scalar(g, "state_id", map->state_id) &&
+                h5_put_i64_scalar(g, "n_parent_functions", np) &&
+                h5_put_i64_scalar(g, "n_functions", nf) &&
+                h5_put_i32_scalar(g, "has_imag", 0) &&
+                h5_put_i32_scalar(g, "has_active_to_parent", map->active_to_parent ? 1 : 0) &&
+                h5_put_f64_arr(g, "coefficients_real", 2, shape, map->coefficients_real);
+            if (ok && map->active_to_parent) ok = h5_put_i64_arr(g, "active_to_parent", 1, activeShape, active);
+        }
+        free(active);
+        if (g >= 0) H5Gclose(g);
+    }
+
+    for (int32_t i = 0; ok && i < d->n_rdm_coverage; ++i) {
+        const cq_aimh5_rdm_coverage *coverage = &d->rdm_coverage[i];
+        char name[40];
+        int64_t rank = 0;
+        if (coverage->species_count < 0 || !coverage->species_by_leg ||
+            !h5_rdm_name(name, sizeof(name), "coverage", (size_t)i) ||
+            !h5_u64_to_i64(coverage->rank, &rank) || coverage->species_count != rank) { ok = 0; break; }
+        hid_t g = H5Gcreate2(gc, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g < 0) { ok = 0; break; }
+        ok = h5_put_i64_scalar(g, "state_id", coverage->state_id) &&
+             h5_put_i64_scalar(g, "rank", rank) &&
+             h5_put_i64_scalar(g, "species_count", coverage->species_count) &&
+             h5_put_str_scalar(g, "density_kind", coverage->density_kind) &&
+             h5_put_str_scalar(g, "status", coverage->status) &&
+             h5_put_str_scalar(g, "reason", coverage->reason);
+        for (int32_t leg = 0; ok && leg < coverage->species_count; ++leg) {
+            char lname[40];
+            if (!h5_rdm_name(lname, sizeof(lname), "species_leg", (size_t)leg)) { ok = 0; break; }
+            hid_t lg = H5Gcreate2(g, lname, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (lg < 0) { ok = 0; break; }
+            ok = h5_put_i32_scalar(lg, "leg_ordinal", leg) &&
+                 h5_put_str_scalar(lg, "species", coverage->species_by_leg[leg]);
+            H5Gclose(lg);
+        }
+        H5Gclose(g);
+    }
+
+    /* Each exported state-specific tensor is also written as a canonical
+     * archive record so that the catalog links resolve in AIM-H5. */
+    size_t ordinal = 0u;
+    for (int32_t blockIndex = 0; ok && blockIndex < d->n_rdm1_blocks; ++blockIndex, ++ordinal) {
+        const cq_aimh5_rdm1_block *block = &d->rdm1_blocks[blockIndex];
+        char name[40];
+        int64_t nAxes = 2, valueCount = 0;
+        if (block->dimension <= 0 || (size_t)block->dimension > SIZE_MAX / (size_t)block->dimension ||
+            !h5_rdm_name(name, sizeof(name), "record", ordinal)) { ok = 0; break; }
+        size_t n2 = (size_t)block->dimension * (size_t)block->dimension;
+        if (!h5_u64_to_i64((uint64_t)n2, &valueCount) || !block->re || block->record_id < 0) { ok = 0; break; }
+        double traceReal = 0.0, traceImag = 0.0;
+        for (int32_t diagonal = 0; diagonal < block->dimension; ++diagonal) {
+            size_t index = (size_t)diagonal * (size_t)block->dimension + (size_t)diagonal;
+            traceReal += block->re[index];
+            if (block->im) traceImag += block->im[index];
+        }
+        double expectedTraceReal = d->n_electrons;
+        int traceVerified = isfinite(traceReal) && isfinite(traceImag) &&
+            isfinite(expectedTraceReal) &&
+            fabs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + fabs(expectedTraceReal)) &&
+            fabs(traceImag) <= 1.0e-8;
+        hid_t g = H5Gcreate2(gt, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g < 0) { ok = 0; break; }
+        int64_t dims[2] = {block->dimension, block->dimension};
+        const char *species[2] = {"electron", "electron"};
+        const char *basis = d->is_spinor ? "chronusq_electron_spinors" :
+            (d->rdm_wfx_orbital_basis_id && d->rdm_wfx_orbital_basis_id[0]
+                 ? d->rdm_wfx_orbital_basis_id : "chronusq_electron_orbitals");
+        hsize_t dimsH5[1] = {2u}, valueH5[1] = {(hsize_t)n2};
+        ok = h5_put_i64_scalar(g, "record_id", block->record_id) &&
+             h5_put_i64_scalar(g, "bra_state_id", block->state_id) &&
+             h5_put_i64_scalar(g, "ket_state_id", block->state_id) &&
+             h5_put_i64_scalar(g, "rank", 1) && h5_put_i64_scalar(g, "n_axes", nAxes) &&
+             h5_put_i64_scalar(g, "value_count", valueCount) &&
+             h5_put_str_scalar(g, "density_kind", block->kind) &&
+             h5_put_str_scalar(g, "normalization", "PARTICLE_COUNTING") &&
+             h5_put_str_scalar(g, "basis_scope", "full_space") &&
+             h5_put_str_scalar(g, "representation", block->im ? "COMPLEX" : "REAL") &&
+             h5_put_str_scalar(g, "index_convention", "aim.rdm.normal_ordered.v1") &&
+             h5_put_str_scalar(g, "metric_convention", "orthonormal_delta") &&
+             h5_put_str_scalar(g, "label", "ChronusQ state-specific 1-RDM") &&
+             h5_put_i32_scalar(g, "has_source_axis_permutation", 0) &&
+             h5_put_i32_scalar(g, "has_imag", block->im ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_trace", 1) && h5_put_i32_scalar(g, "has_expected_trace", 1) &&
+             h5_put_i32_scalar(g, "trace_verified", traceVerified) && h5_put_f64_scalar(g, "trace_tolerance", 1.0e-8) &&
+             h5_put_f64_scalar(g, "trace_real", traceReal) && h5_put_f64_scalar(g, "trace_imag", traceImag) &&
+             h5_put_f64_scalar(g, "expected_trace_real", expectedTraceReal) && h5_put_f64_scalar(g, "expected_trace_imag", 0.0) &&
+             h5_put_i64_arr(g, "dimensions", 1, dimsH5, dims);
+        for (int32_t axis = 0; ok && axis < 2; ++axis) {
+            char aname[40];
+            if (!h5_rdm_name(aname, sizeof(aname), "axis", (size_t)axis)) { ok = 0; break; }
+            hid_t ga = H5Gcreate2(g, aname, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (ga < 0) { ok = 0; break; }
+            ok = h5_put_i32_scalar(ga, "axis_ordinal", axis) &&
+                 h5_put_i64_scalar(ga, "dimension", dims[axis]) &&
+                 h5_put_str_scalar(ga, "species", species[axis]) &&
+                 h5_put_str_scalar(ga, "basis_id", basis);
+            if (ok && block->spin_component && block->spin_component[0])
+                ok = h5_put_str_scalar(ga, "spin_component", block->spin_component);
+            H5Gclose(ga);
+        }
+        if (ok) ok = h5_put_f64_arr(g, "real_values", 1, valueH5, block->re);
+        if (ok && block->im) ok = h5_put_f64_arr(g, "imag_values", 1, valueH5, block->im);
+        H5Gclose(g);
+    }
+    for (int32_t blockIndex = 0; ok && blockIndex < d->n_rdm2_blocks; ++blockIndex, ++ordinal) {
+        const cq_aimh5_rdm2_block *block = &d->rdm2_blocks[blockIndex];
+        char name[40];
+        if (block->n_active <= 0 || (size_t)block->n_active > SIZE_MAX / (size_t)block->n_active) { ok = 0; break; }
+        size_t n2 = (size_t)block->n_active * (size_t)block->n_active;
+        if (n2 > SIZE_MAX / n2 || !h5_rdm_name(name, sizeof(name), "record", ordinal)) { ok = 0; break; }
+        size_t n4 = n2 * n2;
+        int64_t valueCount = 0;
+        if (!h5_u64_to_i64((uint64_t)n4, &valueCount) || !block->re || block->record_id < 0) { ok = 0; break; }
+        double *canonicalRe = (double *)malloc(n4 * sizeof(double));
+        double *canonicalIm = block->im ? (double *)malloc(n4 * sizeof(double)) : NULL;
+        if (!canonicalRe || (block->im && !canonicalIm)) { free(canonicalRe); free(canonicalIm); ok = 0; break; }
+        size_t n = (size_t)block->n_active;
+        for (size_t p = 0; p < n; ++p)
+            for (size_t q = 0; q < n; ++q)
+                for (size_t r = 0; r < n; ++r)
+                    for (size_t s = 0; s < n; ++s) {
+                        size_t source = (((p * n + q) * n + r) * n) + s;
+                        size_t canonical = (((p * n + r) * n + q) * n) + s;
+                        canonicalRe[canonical] = block->re[source];
+                        if (canonicalIm) canonicalIm[canonical] = block->im[source];
+                    }
+        double traceReal = 0.0, traceImag = 0.0;
+        for (size_t p = 0; p < n; ++p)
+            for (size_t r = 0; r < n; ++r) {
+                /* Canonical axes are [p,r,q,s]; trace over [p,r,p,r],
+                 * equivalent to source chemist-order P2[p,p,r,r]. */
+                size_t traceIndex = (((p * n + r) * n + p) * n) + r;
+                traceReal += canonicalRe[traceIndex];
+                if (canonicalIm) traceImag += canonicalIm[traceIndex];
+            }
+        int32_t hasExpectedTrace = 0, traceVerified = 0;
+        double expectedTraceReal = 0.0;
+        if (d->active_indices0 && d->rdm1_blocks && d->n_rdm1_blocks > 0 &&
+            d->n_active == block->n_active && d->n_active > 0) {
+            const cq_aimh5_rdm1_block *one = NULL;
+            for (int32_t i = 0; i < d->n_rdm1_blocks; ++i) {
+                const cq_aimh5_rdm1_block *candidate = &d->rdm1_blocks[i];
+                if (candidate->state_id == block->state_id && candidate->kind && block->kind &&
+                    strcmp(candidate->kind, block->kind) == 0 && candidate->dimension > 0 && candidate->re) {
+                    one = candidate;
+                    break;
+                }
+            }
+            if (one && (size_t)one->dimension <= SIZE_MAX / (size_t)one->dimension &&
+                d->n_active <= one->dimension) {
+                double activeElectrons = 0.0;
+                int validActiveMap = 1;
+                for (int32_t a = 0; a < d->n_active; ++a) {
+                    int32_t orbital = d->active_indices0[a];
+                    if (orbital < 0 || orbital >= one->dimension) {
+                        validActiveMap = 0;
+                        break;
+                    }
+                    activeElectrons += one->re[(size_t)orbital * (size_t)one->dimension + (size_t)orbital];
+                }
+                if (validActiveMap && isfinite(activeElectrons)) {
+                    expectedTraceReal = activeElectrons * (activeElectrons - 1.0);
+                    hasExpectedTrace = isfinite(expectedTraceReal) ? 1 : 0;
+                    traceVerified = hasExpectedTrace && isfinite(traceReal) && isfinite(traceImag) &&
+                        fabs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + fabs(expectedTraceReal)) &&
+                        fabs(traceImag) <= 1.0e-8;
+                }
+            }
+        }
+        hid_t g = H5Gcreate2(gt, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (g < 0) { free(canonicalRe); free(canonicalIm); ok = 0; break; }
+        int64_t nAxes = 4;
+        int64_t dims[4] = {block->n_active, block->n_active, block->n_active, block->n_active};
+        int64_t permutation[4] = {0, 2, 1, 3};
+        const char *basis = "chronusq_electron_active_orbitals";
+        hsize_t dimsH5[1] = {4u}, permH5[1] = {4u}, valueH5[1] = {(hsize_t)n4};
+        ok = h5_put_i64_scalar(g, "record_id", block->record_id) &&
+             h5_put_i64_scalar(g, "bra_state_id", block->state_id) &&
+             h5_put_i64_scalar(g, "ket_state_id", block->state_id) &&
+             h5_put_i64_scalar(g, "rank", 2) && h5_put_i64_scalar(g, "n_axes", nAxes) &&
+             h5_put_i64_scalar(g, "value_count", valueCount) &&
+             h5_put_str_scalar(g, "density_kind", block->kind) &&
+             h5_put_str_scalar(g, "normalization", "PARTICLE_COUNTING") &&
+             h5_put_str_scalar(g, "basis_scope", "active_space") &&
+             h5_put_str_scalar(g, "representation", block->im ? "COMPLEX" : "REAL") &&
+             h5_put_str_scalar(g, "index_convention", "aim.rdm.normal_ordered.v1") &&
+             h5_put_str_scalar(g, "source_index_convention", "chronusq.chemist_p2.p_q_r_s") &&
+             h5_put_str_scalar(g, "metric_convention", "orthonormal_delta") &&
+             h5_put_str_scalar(g, "label", "ChronusQ state-specific active 2-RDM") &&
+             h5_put_i32_scalar(g, "has_source_axis_permutation", 1) &&
+             h5_put_i32_scalar(g, "has_imag", block->im ? 1 : 0) &&
+             h5_put_i32_scalar(g, "has_trace", 1) && h5_put_i32_scalar(g, "has_expected_trace", hasExpectedTrace) &&
+             h5_put_i32_scalar(g, "trace_verified", traceVerified) && h5_put_f64_scalar(g, "trace_tolerance", 1.0e-8) &&
+             h5_put_f64_scalar(g, "trace_real", traceReal) && h5_put_f64_scalar(g, "trace_imag", traceImag) &&
+             h5_put_f64_scalar(g, "expected_trace_real", expectedTraceReal) &&
+             h5_put_f64_scalar(g, "expected_trace_imag", 0.0) &&
+             h5_put_i64_arr(g, "dimensions", 1, dimsH5, dims) &&
+             h5_put_i64_arr(g, "source_axis_permutation", 1, permH5, permutation);
+        for (int32_t axis = 0; ok && axis < 4; ++axis) {
+            char aname[40];
+            if (!h5_rdm_name(aname, sizeof(aname), "axis", (size_t)axis)) { ok = 0; break; }
+            hid_t ga = H5Gcreate2(g, aname, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (ga < 0) { ok = 0; break; }
+            ok = h5_put_i32_scalar(ga, "axis_ordinal", axis) &&
+                 h5_put_i64_scalar(ga, "dimension", dims[axis]) &&
+                 h5_put_str_scalar(ga, "species", "electron") &&
+                 h5_put_str_scalar(ga, "basis_id", basis);
+            if (ok && block->spin_component && block->spin_component[0])
+                ok = h5_put_str_scalar(ga, "spin_component", block->spin_component);
+            H5Gclose(ga);
+        }
+        if (ok) ok = h5_put_f64_arr(g, "real_values", 1, valueH5, canonicalRe);
+        if (ok && canonicalIm) ok = h5_put_f64_arr(g, "imag_values", 1, valueH5, canonicalIm);
+        free(canonicalRe);
+        free(canonicalIm);
+        H5Gclose(g);
+    }
+
+    if (gc >= 0) H5Gclose(gc);
+    if (gm >= 0) H5Gclose(gm);
+    if (gr >= 0) H5Gclose(gr);
+    if (gt >= 0) H5Gclose(gt);
+    if (gs >= 0) H5Gclose(gs);
+    return ok;
+}
+
 static int write_unrolled_prims(
     hid_t g_basis, const char *space_name, int32_t n_prim,
     const int32_t *ctr0, const int32_t *lx, const int32_t *ly, const int32_t *lz,
@@ -199,6 +621,53 @@ static int write_unrolled_prims(
              h5_put_i32_arr(gu, "lz", 1, dp, lz) &&
              h5_put_f64_arr(gu, "exponents", 1, dp, exps);
     H5Gclose(gu);
+    H5Gclose(gs);
+    return ok;
+}
+
+static int write_contracted_shells(
+    hid_t g_basis, const char *space_name, const cq_aimh5_data *d) {
+    if (d->n_basis_shells < 0 || d->n_basis_shell_primitives < 0) return 0;
+    if (d->n_basis_shells == 0) return d->n_basis_shell_primitives == 0;
+    if (d->n_basis_shell_primitives <= 0 || !d->basis_shell_center0 || !d->basis_shell_l ||
+        !d->basis_shell_is_cartesian || !d->basis_shell_group ||
+        !d->basis_shell_coefficients_normalized || !d->basis_shell_primitive_offsets ||
+        !d->basis_shell_exponents || !d->basis_shell_contraction_coefficients ||
+        d->basis_shell_primitive_offsets[0] != 0 ||
+        d->basis_shell_primitive_offsets[d->n_basis_shells] != d->n_basis_shell_primitives)
+        return 0;
+    for (int32_t i = 0; i < d->n_basis_shells; ++i) {
+        int32_t p0 = d->basis_shell_primitive_offsets[i];
+        int32_t p1 = d->basis_shell_primitive_offsets[i + 1];
+        if (p0 < 0 || p1 <= p0 || p1 > d->n_basis_shell_primitives ||
+            d->basis_shell_center0[i] < 0 || d->basis_shell_center0[i] >= d->n_atoms ||
+            d->basis_shell_l[i] < 0 ||
+            (d->basis_shell_is_cartesian[i] != 0 && d->basis_shell_is_cartesian[i] != 1) ||
+            d->basis_shell_group[i] < 0 ||
+            (d->basis_shell_coefficients_normalized[i] != 0 &&
+             d->basis_shell_coefficients_normalized[i] != 1)) return 0;
+    }
+
+    hid_t gs = H5Gopen2(g_basis, space_name, H5P_DEFAULT);
+    if (gs < 0) return 0;
+    hid_t gc = H5Gcreate2(gs, "contracted_shells", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (gc < 0) { H5Gclose(gs); return 0; }
+    hsize_t ds[1] = {(hsize_t)d->n_basis_shells};
+    hsize_t doff[1] = {(hsize_t)d->n_basis_shells + 1u};
+    hsize_t dp[1] = {(hsize_t)d->n_basis_shell_primitives};
+    int ok = h5_put_i32_scalar(gc, "n_shell_records", d->n_basis_shells) &&
+             h5_put_i32_scalar(gc, "n_primitives", d->n_basis_shell_primitives) &&
+             h5_put_i32_arr(gc, "center_index", 1, ds, d->basis_shell_center0) &&
+             h5_put_i32_arr(gc, "angular_momentum", 1, ds, d->basis_shell_l) &&
+             h5_put_i32_arr(gc, "is_cartesian", 1, ds, d->basis_shell_is_cartesian) &&
+             h5_put_i32_arr(gc, "group_index", 1, ds, d->basis_shell_group) &&
+             h5_put_i32_arr(gc, "coefficients_are_normalized", 1, ds,
+                            d->basis_shell_coefficients_normalized) &&
+             h5_put_i32_arr(gc, "primitive_offsets", 1, doff, d->basis_shell_primitive_offsets) &&
+             h5_put_f64_arr(gc, "exponents", 1, dp, d->basis_shell_exponents) &&
+             h5_put_f64_arr(gc, "contraction_coefficients", 1, dp,
+                            d->basis_shell_contraction_coefficients);
+    H5Gclose(gc);
     H5Gclose(gs);
     return ok;
 }
@@ -286,13 +755,23 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
     }
 
     /* 3. /basis & 4. /orbitals & 5. /rdm */
+    const char *large_space = d->is_spinor ? "electronic_large" : "electronic_scalar";
     if (ok && d->n_prim_l > 0) {
-        ok = write_unrolled_prims(g_basis, d->is_spinor ? "electronic_large" : "electronic_scalar",
+        ok = write_unrolled_prims(g_basis, large_space,
                                   d->n_prim_l, d->l_center0, d->l_lx, d->l_ly, d->l_lz, d->l_exponents);
     }
+    if (ok) ok = write_contracted_shells(g_basis, large_space, d);
     if (ok && d->is_spinor && d->n_prim_s > 0) {
         ok = write_unrolled_prims(g_basis, "electronic_small", d->n_prim_s,
                                   d->s_center0, d->s_lx, d->s_ly, d->s_lz, d->s_exponents);
+        if (ok && d->small_basis_provenance) {
+            hid_t gs = H5Gopen2(g_basis, "electronic_small", H5P_DEFAULT);
+            if (gs < 0) ok = 0;
+            else {
+                ok = h5_put_str_scalar(gs, "representation_provenance", d->small_basis_provenance);
+                H5Gclose(gs);
+            }
+        }
     }
     if (ok && d->n_mo > 0 && d->n_prim_l > 0) {
         hsize_t dno[1] = {(hsize_t)d->n_mo};
@@ -330,12 +809,14 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 int32_t dim = d->rdm1_blocks[0].dimension;
                 size_t n2 = (size_t)dim * (size_t)dim;
                 int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
                 char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
                 double *mats = (double *)calloc((size_t)nblk * n2, sizeof(double));
-                if (!st_idx || !kbuf || !mats) ok = 0;
+                if (!st_idx || !st_id || !kbuf || !mats) ok = 0;
                 else {
                     for (int32_t b = 0; b < nblk; ++b) {
                         st_idx[b] = d->rdm1_blocks[b].state_index;
+                        st_id[b] = d->rdm1_blocks[b].state_id;
                         snprintf(kbuf + (size_t)b * 32u, 32u, "%s",
                                  d->rdm1_blocks[b].kind ? d->rdm1_blocks[b].kind : "MCSCF");
                         memcpy(mats + (size_t)b * n2, d->rdm1_blocks[b].re, n2 * sizeof(double));
@@ -345,10 +826,11 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                     ok = h5_put_i32_scalar(gss, "block_count", nblk) &&
                          h5_put_i32_scalar(gss, "dimension", dim) &&
                          h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
+                         h5_put_i64_arr(gss, "state_id", 1, db1, st_id) &&
                          h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
                          h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
                 }
-                free(st_idx); free(kbuf); free(mats);
+                free(st_idx); free(st_id); free(kbuf); free(mats);
                 H5Gclose(gss);
             }
         }
@@ -360,22 +842,37 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 size_t na = (size_t)d->n_active;
                 size_t n4 = na * na * na * na;
                 int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
+                int32_t *reconstruction = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
+                char *scope_buf = (char *)calloc((size_t)nblk * 32u, 1u);
                 double *tens = (double *)calloc((size_t)nblk * n4, sizeof(double));
-                if (!st_idx || !tens) ok = 0;
+                if (!st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !tens) ok = 0;
                 else {
                     for (int32_t b = 0; b < nblk; ++b) {
                         st_idx[b] = d->rdm2_blocks[b].state_index;
+                        st_id[b] = d->rdm2_blocks[b].state_id;
+                        reconstruction[b] = d->rdm2_blocks[b].full_space_reconstruction_supported ? 1 : 0;
+                        snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
+                                 d->rdm2_blocks[b].kind ? d->rdm2_blocks[b].kind : "MCSCF");
+                        snprintf(scope_buf + (size_t)b * 32u, 32u, "%s",
+                                 d->rdm2_blocks[b].basis_scope ? d->rdm2_blocks[b].basis_scope : "active_space");
                         memcpy(tens + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
                     }
                     hsize_t da[1] = {na}, db1[1] = {(hsize_t)nblk};
                     hsize_t dt[2] = {(hsize_t)nblk, (hsize_t)n4};
                     ok = h5_put_i32_scalar(ga2, "n_active", d->n_active) &&
                          h5_put_i32_scalar(ga2, "block_count", nblk) &&
+                         h5_put_str_scalar(ga2, "basis_scope", "active_space") &&
                          h5_put_i32_arr(ga2, "active_mo_indices", 1, da, d->active_indices0) &&
                          h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
+                         h5_put_i64_arr(ga2, "state_id", 1, db1, st_id) &&
+                         h5_put_str_arr(ga2, "kind", (size_t)nblk, 64u, kbuf) &&
+                         h5_put_str_arr(ga2, "basis_scope_by_block", (size_t)nblk, 32u, scope_buf) &&
+                         h5_put_i32_arr(ga2, "full_space_reconstruction_supported", 1, db1, reconstruction) &&
                          h5_put_f64_arr(ga2, "tensors", 2, dt, tens);
                 }
-                free(st_idx); free(tens);
+                free(st_idx); free(st_id); free(reconstruction); free(kbuf); free(scope_buf); free(tens);
                 H5Gclose(ga2);
             }
         }
@@ -411,14 +908,16 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 int32_t dim = d->rdm1_blocks[0].dimension;
                 size_t n2 = (size_t)dim * (size_t)dim;
                 int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
                 int32_t *dims_a = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
                 char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
                 double *dre = (double *)calloc((size_t)nblk * n2, sizeof(double));
                 double *dim_arr = (double *)calloc((size_t)nblk * n2, sizeof(double));
-                if (!st_idx || !dims_a || !kbuf || !dre || !dim_arr) ok = 0;
+                if (!st_idx || !st_id || !dims_a || !kbuf || !dre || !dim_arr) ok = 0;
                 else {
                     for (int32_t b = 0; b < nblk; ++b) {
                         st_idx[b] = d->rdm1_blocks[b].state_index;
+                        st_id[b] = d->rdm1_blocks[b].state_id;
                         dims_a[b] = d->rdm1_blocks[b].dimension;
                         snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
                                  d->rdm1_blocks[b].kind ? d->rdm1_blocks[b].kind : "SCF");
@@ -430,12 +929,13 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                     hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)dim, (hsize_t)dim};
                     ok = h5_put_i32_scalar(gk1, "block_count", nblk) &&
                          h5_put_i32_arr(gk1, "state_index", 1, db1, st_idx) &&
+                         h5_put_i64_arr(gk1, "state_id", 1, db1, st_id) &&
                          h5_put_str_arr(gk1, "kind", (size_t)nblk, 64u, kbuf) &&
                          h5_put_i32_arr(gk1, "dimension", 1, db1, dims_a) &&
                          h5_put_f64_arr(gk1, "re", 3, dm3, dre) &&
                          h5_put_f64_arr(gk1, "im", 3, dm3, dim_arr);
                 }
-                free(st_idx); free(dims_a); free(kbuf); free(dre); free(dim_arr);
+                free(st_idx); free(st_id); free(dims_a); free(kbuf); free(dre); free(dim_arr);
                 H5Gclose(gk1);
             }
         }
@@ -447,15 +947,22 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 size_t na = (size_t)d->n_active;
                 size_t n4 = na * na * na * na;
                 int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
+                int32_t *reconstruction = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
                 char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
+                char *scope_buf = (char *)calloc((size_t)nblk * 32u, 1u);
                 double *kre = (double *)calloc((size_t)nblk * n4, sizeof(double));
                 double *kim = (double *)calloc((size_t)nblk * n4, sizeof(double));
-                if (!st_idx || !kbuf || !kre || !kim) ok = 0;
+                if (!st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !kre || !kim) ok = 0;
                 else {
                     for (int32_t b = 0; b < nblk; ++b) {
                         st_idx[b] = d->rdm2_blocks[b].state_index;
+                        st_id[b] = d->rdm2_blocks[b].state_id;
+                        reconstruction[b] = d->rdm2_blocks[b].full_space_reconstruction_supported ? 1 : 0;
                         snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
                                  d->rdm2_blocks[b].kind ? d->rdm2_blocks[b].kind : "MCSCF");
+                        snprintf(scope_buf + (size_t)b * 32u, 32u, "%s",
+                                 d->rdm2_blocks[b].basis_scope ? d->rdm2_blocks[b].basis_scope : "active_space");
                         memcpy(kre + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
                         if (d->rdm2_blocks[b].im)
                             memcpy(kim + (size_t)b * n4, d->rdm2_blocks[b].im, n4 * sizeof(double));
@@ -468,13 +975,38 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                          h5_put_i32_arr(gk2, "active_spinor_map", 1, dam, d->active_indices0) &&
                          h5_put_i32_scalar(gk2, "block_count", nblk) &&
                          h5_put_i32_arr(gk2, "state_index", 1, db1, st_idx) &&
+                         h5_put_i64_arr(gk2, "state_id", 1, db1, st_id) &&
                          h5_put_str_arr(gk2, "kind", (size_t)nblk, 64u, kbuf) &&
+                         h5_put_str_scalar(gk2, "basis_scope", "active_space") &&
+                         h5_put_str_arr(gk2, "basis_scope_by_block", (size_t)nblk, 32u, scope_buf) &&
+                         h5_put_i32_arr(gk2, "full_space_reconstruction_supported", 1, db1, reconstruction) &&
                          h5_put_f64_arr(gk2, "re", 2, d2r, kre) &&
                          h5_put_f64_arr(gk2, "im", 2, d2r, kim);
                 }
-                free(st_idx); free(kbuf); free(kre); free(kim);
+                free(st_idx); free(st_id); free(reconstruction); free(kbuf); free(scope_buf); free(kre); free(kim);
                 H5Gclose(gk2);
             }
+        }
+    }
+
+    if (ok && d->n_state_identities > 0)
+        ok = write_rdm_catalog(g_rdm, d);
+    if (ok) {
+        hid_t gen = H5Gcreate2(g_rdm, "state_ensemble", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (gen < 0) ok = 0;
+        else {
+            ok = h5_put_i32_scalar(gen, "state_average", d->state_average ? 1 : 0) &&
+                 h5_put_i32_scalar(gen, "n_roots", d->n_roots > 0 ? d->n_roots : 1) &&
+                 h5_put_i32_scalar(gen, "n_weights", d->n_sa_weights) &&
+                 h5_put_i32_scalar(gen, "weights_state_mapping_resolved",
+                                   d->n_sa_weights > 0 && d->sa_state_ids ? 1 : 0);
+            if (ok && d->n_sa_weights > 0) {
+                hsize_t dw[1] = {(hsize_t)d->n_sa_weights};
+                ok = d->sa_weights && h5_put_f64_arr(gen, "weights", 1, dw, d->sa_weights);
+                if (ok && d->sa_state_ids)
+                    ok = h5_put_i64_arr(gen, "state_ids", 1, dw, d->sa_state_ids);
+            }
+            H5Gclose(gen);
         }
     }
 
@@ -522,7 +1054,8 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
             }
             hsize_t d_ctr[2] = {(hsize_t)sp->n_prims, 3};
             hsize_t d_1[1] = {(hsize_t)sp->n_prims};
-            ok = h5_put_str_scalar(gs, "symbol", sp->symbol ? sp->symbol : "H") &&
+            ok = h5_put_i64_scalar(gs, "state_id", sp->state_id) &&
+                 h5_put_str_scalar(gs, "symbol", sp->symbol ? sp->symbol : "H") &&
                  h5_put_f64_scalar(gs, "mass_me", sp->mass_me) &&
                  h5_put_f64_scalar(gs, "charge", sp->charge) &&
                  h5_put_f64_scalar(gs, "spin", sp->spin) &&

@@ -24,9 +24,10 @@
 
 #include <aim/aim_export.hpp>
 #include <chronusq_config.hpp>
+#include "aim_pair_reconstruction.hpp"
 
 #ifdef CQ_ENABLE_AIM_DIRECT
-#include "aim.h"
+#include <aim.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -93,6 +94,15 @@ bool runDirectMcAimAnalysis(
     const std::string &wfxPath4c) {
 #ifdef CQ_ENABLE_AIM_DIRECT
   if (snap.quantumSpecies.empty() && snap.nElectrons <= 0) return false;
+  if (snap.selectedStateId < 0) return false;
+  const auto selectedState = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&snap](const StateIdentityRecord &state) {
+        return state.stateId == snap.selectedStateId && state.selected;
+      });
+  if (selectedState == snap.stateIdentities.end() || !selectedState->solved) return false;
+  for (const auto &species : snap.quantumSpecies)
+    if (species.stateId != snap.selectedStateId) return false;
 
   int32_t requestedThreads = nThreads;
 #ifdef _OPENMP
@@ -117,7 +127,41 @@ bool runDirectMcAimAnalysis(
   bool ok = true;
 
   if (snap.isFourComp && !wfxPath4c.empty()) {
-    edens4c = aim_wfx_4c_density_load_state(wfxPath4c.c_str(), 1, "SCF", &status);
+    const auto rdm1Link = std::find_if(
+        selectedState->links.begin(), selectedState->links.end(),
+        [](const RDMBlockLink &link) {
+          return link.rank == 1u && link.storage == "RDM_BLOCK" &&
+              (link.densityKind == "CI_UNRELAXED" || link.densityKind == "ZVEC_RELAXED");
+        });
+    const auto rdm2Link = rdm1Link == selectedState->links.end()
+        ? selectedState->links.end()
+        : std::find_if(selectedState->links.begin(), selectedState->links.end(),
+              [&rdm1Link](const RDMBlockLink &link) {
+                return link.rank == 2u && link.storage == "RDM_BLOCK" &&
+                    link.densityKind == rdm1Link->densityKind;
+              });
+    if (rdm1Link == selectedState->links.end() || rdm1Link->wfxOrdinal < 1 ||
+        rdm1Link->densityKind.empty() ||
+        (rdm2Link != selectedState->links.end() && rdm2Link->wfxOrdinal < 1)) {
+      ok = false;
+    } else {
+      const auto pairBlock = std::find_if(
+          snap.twoRDMs.begin(), snap.twoRDMs.end(),
+          [&snap, &rdm1Link](const RDM2Block &block) {
+            return block.stateId == snap.selectedStateId &&
+                block.kind == rdm1Link->densityKind &&
+                block.fullSpaceReconstructionSupported;
+          });
+      const bool pairCertified = !snap.pairUnavailable &&
+          snap.fullPairReconstructionSupported &&
+          rdm2Link != selectedState->links.end() &&
+          pairBlock != snap.twoRDMs.end() &&
+          pairBlock->recordId == rdm2Link->recordId;
+      const int32_t pairOrdinal = pairCertified ? rdm2Link->wfxOrdinal : 0;
+      edens4c = aim_wfx_4c_density_load_state_pair(
+          wfxPath4c.c_str(), rdm1Link->wfxOrdinal, rdm1Link->densityKind.c_str(),
+          pairOrdinal, &status);
+    }
     if (!edens4c || status != AIM_OK) {
       ok = false;
     } else {
@@ -148,6 +192,51 @@ bool runDirectMcAimAnalysis(
       }
     }
 
+    const auto pairIt = std::find_if(
+        snap.twoRDMs.begin(), snap.twoRDMs.end(),
+        [&snap](const RDM2Block &block) {
+          return block.stateId == snap.selectedStateId && block.kind == "CI_UNRELAXED";
+        });
+    auto oneIt = std::find_if(
+        snap.oneRDMs.begin(), snap.oneRDMs.end(),
+        [&snap, &selectedState](const RDM1Block &block) {
+          return block.stateId == snap.selectedStateId &&
+              block.kind == selectedState->densityKind;
+        });
+    if (oneIt == snap.oneRDMs.end())
+      oneIt = std::find_if(
+          snap.oneRDMs.begin(), snap.oneRDMs.end(),
+          [&snap](const RDM1Block &block) {
+            return block.stateId == snap.selectedStateId && !block.kind.empty();
+          });
+    const RDM1Block *selectedRdm1 = oneIt == snap.oneRDMs.end() ? nullptr : &*oneIt;
+    const auto pairOneIt = pairIt == snap.twoRDMs.end()
+        ? snap.oneRDMs.end()
+        : std::find_if(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+              [&snap, &pairIt](const RDM1Block &block) {
+                return block.stateId == snap.selectedStateId &&
+                    block.kind == pairIt->kind;
+              });
+    const RDM1Block *pairRdm1 = pairOneIt == snap.oneRDMs.end() ? nullptr : &*pairOneIt;
+    auto hasRdmLink = [&selectedState](const RDM1Block *one, const RDM2Block *two,
+                                       uint64_t rank) {
+      if (rank == 1u && !one) return false;
+      if (rank == 2u && !two) return false;
+      const int64_t recordId = rank == 1u ? one->recordId : two->recordId;
+      const std::string &kind = rank == 1u ? one->kind : two->kind;
+      if (recordId < 0 || kind.empty()) return false;
+      return std::any_of(selectedState->links.begin(), selectedState->links.end(),
+          [recordId, rank, &kind](const RDMBlockLink &link) {
+            return link.recordId == recordId && link.rank == rank &&
+                link.storage == "RDM_BLOCK" && link.densityKind == kind &&
+                link.wfxOrdinal > 0;
+          });
+    };
+    const bool attachActivePair = pairIt != snap.twoRDMs.end() && pairRdm1 &&
+        hasCertifiedSelectedScalarFullPair(snap) &&
+        hasRdmLink(pairRdm1, nullptr, 1u) && hasRdmLink(nullptr, &*pairIt, 2u);
+    const RDM1Block *basisRdm1 = attachActivePair ? pairRdm1 : selectedRdm1;
+
     if (loadDeterminantFromWfx) {
       /* The WFX carries Alpha/Beta orbital labels that the raw-primitive
        * constructor does not. Its loader builds exact RHF and UHF determinant
@@ -161,30 +250,50 @@ bool runDirectMcAimAnalysis(
       }
     } else {
       const double *rdm1Opt = nullptr;
+      int32_t directNMO = snap.nMO;
+      const double *directMOPrimRe = snap.moPrimRe.empty() ? nullptr : snap.moPrimRe.data();
+      std::vector<double> directMOOcc;
       size_t nMO2 = 0;
-      if (static_cast<size_t>(snap.nMO) <=
-          std::numeric_limits<size_t>::max() / static_cast<size_t>(snap.nMO)) {
-        nMO2 = static_cast<size_t>(snap.nMO) * static_cast<size_t>(snap.nMO);
-        const auto r1It = std::find_if(
-            snap.oneRDMs.begin(), snap.oneRDMs.end(),
-            [](const RDM1Block &block) { return block.stateIndex0 == 0; });
-        if (r1It != snap.oneRDMs.end() && r1It->dimension == snap.nMO &&
-            r1It->re.size() == nMO2) {
-          bool validRdm1 = r1It->im.empty() || r1It->im.size() == nMO2;
-          for (double x : r1It->re) {
-            if (!std::isfinite(x)) {
-              validRdm1 = false;
-              break;
+      if (basisRdm1 && basisRdm1->dimension > 0) {
+        int32_t rdmNMO = basisRdm1->dimension;
+        bool useExtendedBasis = attachActivePair || rdmNMO != snap.nMO;
+        if (useExtendedBasis && snap.nExtMO == rdmNMO && snap.nExtMO > 0 &&
+            static_cast<size_t>(snap.nExtMO) <=
+                std::numeric_limits<size_t>::max() /
+                    static_cast<size_t>(snap.largePrims.nPrimitives) &&
+            snap.extMoPrimRe.size() == static_cast<size_t>(snap.nExtMO) *
+                    static_cast<size_t>(snap.largePrims.nPrimitives) &&
+            (snap.extMoPrimIm.empty() ||
+             std::all_of(snap.extMoPrimIm.begin(), snap.extMoPrimIm.end(),
+                         [](double x) { return std::isfinite(x) && std::abs(x) <= 1.0e-13; }))) {
+          directNMO = snap.nExtMO;
+          directMOPrimRe = snap.extMoPrimRe.data();
+          directMOOcc.assign(static_cast<size_t>(directNMO), 0.0);
+          const size_t copied = std::min(directMOOcc.size(), snap.moOcc.size());
+          std::copy_n(snap.moOcc.begin(), copied, directMOOcc.begin());
+        } else if (useExtendedBasis) {
+          /* The standard MO payload still defines a usable 1-RDM topology
+           * fallback when the extended state-specific map is unavailable. */
+          basisRdm1 = nullptr;
+        }
+        if (basisRdm1 && directNMO == rdmNMO && directNMO > 0 &&
+            static_cast<size_t>(directNMO) <=
+                std::numeric_limits<size_t>::max() / static_cast<size_t>(directNMO)) {
+          nMO2 = static_cast<size_t>(directNMO) * static_cast<size_t>(directNMO);
+          if (basisRdm1->re.size() == nMO2 &&
+              (basisRdm1->im.empty() || basisRdm1->im.size() == nMO2)) {
+            bool validRdm1 = true;
+            for (double x : basisRdm1->re) {
+              if (!std::isfinite(x)) { validRdm1 = false; break; }
             }
-          }
-          for (double x : r1It->im) {
-            if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
-              validRdm1 = false;
-              break;
+            for (double x : basisRdm1->im) {
+              if (!std::isfinite(x) || std::abs(x) > 1.0e-13) {
+                validRdm1 = false;
+                break;
+              }
             }
+            if (validRdm1) rdm1Opt = basisRdm1->re.data();
           }
-          if (validRdm1)
-            rdm1Opt = r1It->re.data();
         }
       }
       double orthoErr = 0.0;
@@ -195,18 +304,16 @@ bool runDirectMcAimAnalysis(
           snap.coordsBohr.empty() ? nullptr : snap.coordsBohr.data(),
           snap.largePrims.nPrimitives, snap.largePrims.centerIndex0.data(),
           nullptr, snap.largePrims.lxyz.data(),
-          snap.largePrims.exponents.data(), snap.nMO,
-          snap.moOcc.empty() ? nullptr : snap.moOcc.data(),
-          snap.moPrimRe.empty() ? nullptr : snap.moPrimRe.data(), rdm1Opt,
+          snap.largePrims.exponents.data(), directNMO,
+          directMOOcc.empty() ? (snap.moOcc.empty() ? nullptr : snap.moOcc.data()) : directMOOcc.data(),
+          directMOPrimRe, rdm1Opt,
           closedShellDeterminant ? 1 : 0, &orthoErr, &permRepaired, &status);
       if (!ewfn || status != AIM_OK) {
         ok = false;
       } else {
-        if (!snap.twoRDMs.empty()) {
+        if (attachActivePair) {
           const size_t nActSize = snap.activeIndices0.size();
-          const auto r2It = std::find_if(
-              snap.twoRDMs.begin(), snap.twoRDMs.end(),
-              [](const RDM2Block &block) { return block.stateIndex0 == 0; });
+          const auto r2It = pairIt;
           size_t nAct2 = 0;
           size_t nAct4 = 0;
           bool rdm2ImagIsZero = true;
@@ -218,44 +325,45 @@ bool runDirectMcAimAnalysis(
               }
             }
           }
-          bool validActive =
+          bool pairOk =
               nActSize > 0 &&
               nActSize <=
                   static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
               nActSize == static_cast<size_t>(snap.nActive) &&
               nActSize <= std::numeric_limits<size_t>::max() / nActSize;
-          if (validActive) {
+          if (pairOk) {
             nAct2 = nActSize * nActSize;
-            validActive = nAct2 <= std::numeric_limits<size_t>::max() / nAct2;
+            pairOk = nAct2 <= std::numeric_limits<size_t>::max() / nAct2;
           }
-          if (validActive)
+          if (pairOk)
             nAct4 = nAct2 * nAct2;
-          if (!validActive || r2It == snap.twoRDMs.end() ||
+          if (!pairOk ||
               r2It->nActive != static_cast<int32_t>(nActSize) ||
               r2It->re.size() != nAct4 ||
               (!r2It->im.empty() && r2It->im.size() != nAct4) ||
-              !rdm2ImagIsZero || !rdm1Opt || nMO2 == 0) {
-            ok = false;
+              !rdm2ImagIsZero || !rdm1Opt || nMO2 == 0 ||
+              pairRdm1->dimension != directNMO) {
+            pairOk = false;
           } else {
             const int32_t nAct = static_cast<int32_t>(nActSize);
             std::vector<int32_t> inactIdx;
-            std::vector<uint8_t> seen(static_cast<size_t>(snap.nMO), 0u);
+            std::vector<uint8_t> seen(static_cast<size_t>(directNMO), 0u);
             for (int32_t mo : snap.activeIndices0) {
-              if (mo < 0 || mo >= snap.nMO ||
+              if (mo < 0 || mo >= directNMO ||
                   seen[static_cast<size_t>(mo)] != 0u) {
-                ok = false;
+                pairOk = false;
                 break;
               }
               seen[static_cast<size_t>(mo)] = 1u;
             }
-            for (int32_t p = 0; ok && p < snap.nMO; ++p) {
+            for (int32_t p = 0; pairOk && p < directNMO; ++p) {
               if (seen[static_cast<size_t>(p)] == 0u &&
                   p < static_cast<int32_t>(snap.moOcc.size()) &&
                   snap.moOcc[p] > 1.5)
                 inactIdx.push_back(p);
             }
             std::vector<double> rdm1Act(nAct2, 0.0);
-            if (ok) {
+            if (pairOk) {
               for (int32_t i = 0; i < nAct; ++i) {
                 for (int32_t j = 0; j < nAct; ++j) {
                   const size_t row =
@@ -263,24 +371,24 @@ bool runDirectMcAimAnalysis(
                   const size_t col =
                       static_cast<size_t>(snap.activeIndices0[j]);
                   rdm1Act[static_cast<size_t>(i) * nAct + j] =
-                      rdm1Opt[row * snap.nMO + col];
+                      pairRdm1->re[row * directNMO + col];
                 }
               }
               for (double x : r2It->re) {
                 if (!std::isfinite(x)) {
-                  ok = false;
+                  pairOk = false;
                   break;
                 }
               }
             }
-            if (ok) {
-              const int32_t rdmRc = aim_wfn_set_active_2rdm(
+            if (pairOk) {
+              /* Pair construction can be unsupported while the selected
+               * one-RDM remains valid for topology and basin integration. */
+              (void)aim_wfn_set_active_2rdm(
                   ewfn, static_cast<int32_t>(inactIdx.size()),
                   inactIdx.empty() ? nullptr : inactIdx.data(), nAct,
-                  snap.activeIndices0.data(), snap.moPrimRe.data(),
+                  snap.activeIndices0.data(), directMOPrimRe,
                   rdm1Act.data(), r2It->re.data());
-              if (rdmRc != AIM_OK)
-                ok = false;
             }
           }
         }
