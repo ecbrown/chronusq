@@ -2176,6 +2176,9 @@ void autoExportMCWaveFunction(
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
   meta.sourceCalculationCompleted = true;
+  // MCSCF::run aborts when the orbital optimization does not converge, so the CI
+  // diagonalization is the part that can still be unconverged here.
+  meta.sourceCalculationConverged = mcwfn.CIConverged;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
@@ -2200,6 +2203,7 @@ void autoExportPostHartreeFock(
   meta.stem = sanitizeStem(stem);
   meta.densityKind = densityKind;
   meta.sourceCalculationCompleted = true;
+  meta.sourceCalculationConverged = posthf.CIConverged;
   auto snap = extractSnapshotFromPostHartreeFock(posthf, pert, meta);
 #ifdef CQ_ENABLE_AIM_WFX
   std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();

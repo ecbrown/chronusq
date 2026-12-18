@@ -264,6 +264,7 @@ void ConfigurationInteraction<MatsT, IntsT>::solveCI() {
       }
     } 
     CQMemManager::get().free(ciEigenvalues);
+    this->CIConverged = true; // exact diagonalization
 
   } else if (ciSettings.ciAlg == CI_DAVIDSON and (not ciSettings.SparseDavidson)) {
    
@@ -363,6 +364,7 @@ void ConfigurationInteraction<MatsT, IntsT>::solveCI() {
     }
 
     davidson.run();
+    this->CIConverged = davidson.hasConverged();
     
     // copy over eigenvalues and eigenvectors
     auto VR = std::dynamic_pointer_cast<DistributedVectors<MatsT>>(davidson.VR());
@@ -541,6 +543,7 @@ void ConfigurationInteraction<MatsT, IntsT>::solveCI() {
     });
 
     davidson.run();
+    this->CIConverged = davidson.hasConverged();
 
     // copy over eigenvalues and eigenvectors
     auto VR = std::dynamic_pointer_cast<DistributedSparseVectors<MatsT>>(davidson.VR());

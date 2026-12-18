@@ -123,6 +123,10 @@ namespace ChronusQ {
     double InactEnergy = 0.0;
     std::shared_ptr<std::vector<double>> StateEnergy;
 
+    /// The last diagonalization of the CI Hamiltonian met its convergence criterion
+    /// (always true for the full-matrix solver; false until a CI has been solved).
+    bool CIConverged = false;
+
     std::vector<cart_t> SExpectState;
     std::vector<double> SSqState;
     std::vector<cart_t> LExpectState;

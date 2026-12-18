@@ -99,6 +99,7 @@ namespace ChronusQ {
         std::copy_n(EigVec+i*NDet, NDet, CIVecs[i]);
       }
       CQMemManager::get().free(Energy, fullH, EigVec);
+      mcwfn.CIConverged = true; // exact diagonalization
 
     } else if (alg_ == CI_DAVIDSON) {
       
@@ -169,6 +170,7 @@ namespace ChronusQ {
       }
 
       davidson.run();
+      mcwfn.CIConverged = davidson.hasConverged();
 	  
       if (MPIRank(mcwfn.comm) == 0) {
         // copy over eigenvalues and eigenvectors
