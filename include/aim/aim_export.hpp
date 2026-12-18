@@ -271,6 +271,9 @@ namespace ChronusQ {
       bool fullPairReconstructionSupported = false;
       std::string rhfDeterminant1RdmUnavailableReason;
       std::string rhfDeterminant2RdmUnavailableReason;
+      // One electron: there is no electron pair, so no 2-RDM is exported and the rank-2 coverage is
+      // NOT_APPLICABLE (AIM infers the exact zero pair density from that record).
+      bool pairNotApplicable = false;
 
       // Native two-electron operator (four-component only) and native energy manifest
       NativeOperatorRecord nativeOperator;

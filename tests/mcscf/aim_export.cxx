@@ -672,6 +672,16 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_where_no_description_or_manifest
   EXPECT_NE(wfx.find("<Relativistic Hamiltonian>\n 4C-OTHER\n"), std::string::npos);
 }
 
+TEST(AIM_EXPORT_NATIVE_OPERATOR, does_not_call_the_pair_density_of_one_electron_states_unavailable) {
+  auto snap = makeSparseStateSnapshot();
+  EXPECT_NE(formatWfxString(snap).find("<AIM Pair Density Unavailable>"), std::string::npos)
+      << "the three-root snapshot has active-space data without a certified full pair";
+  snap.pairNotApplicable = true;
+  snap.twoRDMs.clear();
+  snap.pairUnavailable = false;
+  EXPECT_EQ(formatWfxString(snap).find("<AIM Pair Density Unavailable>"), std::string::npos);
+}
+
 TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_no_total_energy_for_multicomponent_or_energyless_states) {
   auto snap = makeSparseStateSnapshot();
   double energy = 0.0;

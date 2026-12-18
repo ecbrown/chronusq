@@ -50,7 +50,7 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.is_spinor = snap.isSpinor ? 1 : 0;
   d.is_four_component = snap.isFourComp ? 1 : 0;
   d.is_spin_free = (snap.relHamiltonian == "SF-DYALL") ? 1 : 0;
-  const bool pairDataExpected = snap.nActive > 0 || !snap.twoRDMs.empty();
+  const bool pairDataExpected = !snap.pairNotApplicable && (snap.nActive > 0 || !snap.twoRDMs.empty());
   const bool selectedPairCertified = snap.nC == 1 &&
       hasCertifiedSelectedScalarFullPair(snap);
   d.pair_density_unavailable =

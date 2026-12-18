@@ -402,6 +402,8 @@ void rebuildCorrelatedStateCatalog(
 }
 
 void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
+  snap.pairNotApplicable = snap.nElectrons == 1 && !snap.isKSDFT && snap.quantumSpecies.empty();
+  if (snap.pairNotApplicable) snap.twoRDMs.clear();
   const bool explicitPairUnavailable = snap.pairUnavailable;
   snap.rdmBasisRoots.clear();
   snap.rdmBasisMaps.clear();
@@ -613,10 +615,14 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
         !snap.rhfDeterminant1RdmUnavailableReason.empty()
             ? snap.rhfDeterminant1RdmUnavailableReason
             : "ChronusQ did not provide a state-specific one-RDM for this root"});
-    if (!hasTwo) snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
-        !snap.rhfDeterminant2RdmUnavailableReason.empty()
-            ? snap.rhfDeterminant2RdmUnavailableReason
-            : "ChronusQ did not provide a matching state-specific 2-RDM for this root"});
+    if (!hasTwo && snap.pairNotApplicable)
+      snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_APPLICABLE",
+          "one-electron system: there is no electron pair density"});
+    else if (!hasTwo)
+      snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
+          !snap.rhfDeterminant2RdmUnavailableReason.empty()
+              ? snap.rhfDeterminant2RdmUnavailableReason
+              : "ChronusQ did not provide a matching state-specific 2-RDM for this root"});
   }
 
   const auto selectedPair = std::find_if(
@@ -634,9 +640,10 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   snap.fullPairReconstructionSupported = selectedState != snap.stateIdentities.end() &&
       selectedPair != snap.twoRDMs.end() &&
       selectedPair->fullSpaceReconstructionSupported;
-  if (snap.nActive > 0 || !snap.twoRDMs.empty() ||
-      (selectedState != snap.stateIdentities.end() &&
-       selectedState->densityKind == "HF_DETERMINANT"))
+  if (!snap.pairNotApplicable &&
+      (snap.nActive > 0 || !snap.twoRDMs.empty() ||
+       (selectedState != snap.stateIdentities.end() &&
+        selectedState->densityKind == "HF_DETERMINANT")))
     snap.pairUnavailable = explicitPairUnavailable ||
         !snap.fullPairReconstructionSupported;
 }

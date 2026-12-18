@@ -452,7 +452,7 @@ void writeNativeOperator(std::ostringstream &os, const WavefunctionSnapshot &sna
 }
 
 std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
-  const bool pairDataExpected = snap.nActive > 0 || !snap.twoRDMs.empty();
+  const bool pairDataExpected = !snap.pairNotApplicable && (snap.nActive > 0 || !snap.twoRDMs.empty());
   const bool selectedScalarPairCertified = snap.nC == 1 &&
       hasCertifiedSelectedScalarFullPair(snap);
   const bool fullPairReconstructionSupported = snap.nC == 1
