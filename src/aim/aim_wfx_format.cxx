@@ -461,11 +461,11 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
   const bool pairUnavailable = snap.pairUnavailable ||
       (snap.nC == 1 && pairDataExpected && !selectedScalarPairCertified);
   std::ostringstream os;
-  if (snap.isSpinor) {
+  // The contracted-shell archive, the state catalog and the other AIM records require the AIM
+  // version tag; spinor files carry the PGA tag in addition, as other spinor hosts write both.
+  os << "<AIM Extended WFX Version>\n AIM-WFX-3.0  ChronusQ\n</AIM Extended WFX Version>\n";
+  if (snap.isSpinor)
     os << "<PGA Extended WFX Version>\n PGA-WFX-2.0  ChronusQ\n</PGA Extended WFX Version>\n";
-  } else {
-    os << "<AIM Extended WFX Version>\n AIM-WFX-3.0  ChronusQ\n</AIM Extended WFX Version>\n";
-  }
   os << "<Title>\n " << snap.title << "\n</Title>\n";
   os << "<Keywords>\n " << snap.keywords << "\n</Keywords>\n";
   os << "<Number of Nuclei>\n " << snap.nAtoms << "\n</Number of Nuclei>\n";

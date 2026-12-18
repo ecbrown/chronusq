@@ -659,6 +659,19 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_in_the_wfx) 
   EXPECT_LT(wfx.find("</Relativistic Hamiltonian>"), wfx.find("<AIM Two-Electron Integral Classes>"));
 }
 
+TEST(AIM_EXPORT_NATIVE_OPERATOR, spinor_files_carry_both_extended_wfx_version_tags) {
+  auto snap = makeSparseStateSnapshot();
+  const std::string scalar = formatWfxString(snap);
+  EXPECT_NE(scalar.find("<AIM Extended WFX Version>"), std::string::npos);
+  EXPECT_EQ(scalar.find("<PGA Extended WFX Version>"), std::string::npos);
+  snap.isSpinor = true;
+  snap.isFourComp = true;
+  const std::string spinor = formatWfxString(snap);
+  EXPECT_NE(spinor.find("<AIM Extended WFX Version>\n AIM-WFX-3.0  ChronusQ\n"), std::string::npos)
+      << "the basis-shell archive and the state catalog require the AIM tag";
+  EXPECT_NE(spinor.find("<PGA Extended WFX Version>\n PGA-WFX-2.0  ChronusQ\n"), std::string::npos);
+}
+
 TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_where_no_description_or_manifest_exists) {
   auto snap = makeSparseStateSnapshot();
   snap.isSpinor = true;
