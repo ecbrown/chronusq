@@ -345,6 +345,12 @@ namespace ChronusQ {
     WavefunctionSnapshot extractSnapshotFromPostHartreeFock(
         PostHartreeFockBase &posthf, const EMPerturbation &pert, const ExportMetadata &meta = {});
 
+    /* Total energy of the exported state, the one the selected state record carries: the producer
+     * total that AIM compares native energy terms against (<Energy = T + Vne + Vee + Vnn>,
+     * /system/energy_hartree). Absent for multicomponent states, whose subsystem energy is not the
+     * total, and for states without a reported energy. */
+    bool exportedStateEnergy(const WavefunctionSnapshot &snap, double &energyHartree);
+
     std::string formatWfxString(const WavefunctionSnapshot &snap);
     bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap);
     bool appendTdWfxFrame(const std::string &path, const WavefunctionSnapshot &snap);

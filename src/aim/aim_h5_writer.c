@@ -799,6 +799,8 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                  h5_put_i32_scalar(g_sys, "n_beta_electrons", d->n_beta);
         if (ok && d->rel_hamiltonian && d->rel_hamiltonian[0] && strcmp(d->rel_hamiltonian, "NONE") != 0)
             ok = h5_put_str_scalar(g_sys, "relativistic_hamiltonian", d->rel_hamiltonian);
+        if (ok && d->has_system_energy)
+            ok = h5_put_f64_scalar(g_sys, "energy_hartree", d->system_energy_hartree);
         if (ok && d->has_two_electron_integral_classes) {
             hsize_t d4[1] = {4};
             ok = h5_put_i32_arr(g_sys, "two_electron_integral_classes", 1, d4,

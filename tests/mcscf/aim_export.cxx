@@ -647,6 +647,11 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_in_the_wfx) 
   EXPECT_NEAR(total, sum, 1.0e-12);
   EXPECT_NEAR(total, -75.75, 1.0e-12);
 
+  // The exported state's energy is the one of the selected state record.
+  const auto energy = realArrayValues(wfx, "Energy = T + Vne + Vee + Vnn");
+  ASSERT_EQ(energy.size(), 1u);
+  EXPECT_DOUBLE_EQ(energy[0], -1.1);
+
   // The manifest precedes the relativistic block and the operator description follows the label.
   EXPECT_LT(wfx.find("<AIM Native Energy Terms>"), wfx.find("<Relativistic Hamiltonian>"));
   EXPECT_LT(wfx.find("</Relativistic Hamiltonian>"), wfx.find("<AIM Two-Electron Integral Classes>"));
@@ -664,6 +669,22 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_where_no_description_or_manifest
   EXPECT_EQ(wfx.find("<AIM Small-Small Model>"), std::string::npos);
   EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
   EXPECT_NE(wfx.find("<Relativistic Hamiltonian>\n 4C-OTHER\n"), std::string::npos);
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_no_total_energy_for_multicomponent_or_energyless_states) {
+  auto snap = makeSparseStateSnapshot();
+  double energy = 0.0;
+  EXPECT_TRUE(exportedStateEnergy(snap, energy));
+  EXPECT_DOUBLE_EQ(energy, -1.1);
+
+  auto unsolved = snap;
+  for (auto &state : unsolved.stateIdentities) state.hasEnergy = false;
+  EXPECT_FALSE(exportedStateEnergy(unsolved, energy));
+  EXPECT_EQ(formatWfxString(unsolved).find("<Energy = T + Vne + Vee + Vnn>"), std::string::npos);
+
+  auto multicomponent = snap;
+  multicomponent.quantumSpecies.resize(1);
+  EXPECT_FALSE(exportedStateEnergy(multicomponent, energy));
 }
 #endif
 
@@ -739,6 +760,10 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_to_aimh5) {
   ASSERT_GE(file.id, 0);
   H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
   ASSERT_GE(system.id, 0);
+
+  double systemEnergy = 0.0;
+  ASSERT_TRUE(readH5Scalar(system.id, "energy_hartree", H5T_NATIVE_DOUBLE, systemEnergy));
+  EXPECT_DOUBLE_EQ(systemEnergy, -1.1);
 
   std::vector<int32_t> classes;
   ASSERT_TRUE(readH5Ints(system.id, "two_electron_integral_classes", classes));

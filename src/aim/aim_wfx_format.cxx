@@ -482,6 +482,9 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     os << "<Number of Beta Electrons>\n " << snap.nBeta << "\n</Number of Beta Electrons>\n";
   }
   os << "<Electronic Spin Multiplicity>\n " << snap.multiplicity << "\n</Electronic Spin Multiplicity>\n";
+  if (double energy = 0.0; exportedStateEnergy(snap, energy))
+    os << "<Energy = T + Vne + Vee + Vnn>\n " << std::setprecision(17) << std::scientific << energy
+       << "\n</Energy = T + Vne + Vee + Vnn>\n";
 
   os << "<Nuclear Names>\n";
   for (int32_t a = 0; a < snap.nAtoms; ++a) os << " " << snap.nuclearNames[a] << "\n";
@@ -728,6 +731,16 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
 }
 
 } // namespace
+
+bool exportedStateEnergy(const WavefunctionSnapshot &snap, double &energyHartree) {
+  if (!snap.quantumSpecies.empty()) return false;
+  for (const auto &state : snap.stateIdentities) {
+    if (!state.selected || !state.hasEnergy || !std::isfinite(state.energyHartree)) continue;
+    energyHartree = state.energyHartree;
+    return true;
+  }
+  return false;
+}
 
 int32_t lxyzToKeithType(int32_t lx, int32_t ly, int32_t lz) {
   static const int32_t tab35[35][3] = {

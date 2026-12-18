@@ -244,6 +244,10 @@ typedef struct cq_aimh5_data {
     const int64_t *sa_state_ids;
     const char *small_basis_provenance;
 
+    /* Total energy of the exported state (/system/energy_hartree), written when set. */
+    int32_t has_system_energy;
+    double system_energy_hartree;
+
     /* Native two-electron operator of a four-component SCF (/system): integral classes
      * LL, SL, SS, Gaunt (each 0 or 1) and the small-small model; written only when set. */
     int32_t has_two_electron_integral_classes;

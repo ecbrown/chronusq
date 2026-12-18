@@ -93,6 +93,11 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.small_basis_provenance = snap.smallBasisProvenance.empty()
       ? nullptr : snap.smallBasisProvenance.c_str();
 
+  if (double stateEnergy = 0.0; exportedStateEnergy(snap, stateEnergy)) {
+    d.has_system_energy = 1;
+    d.system_energy_hartree = stateEnergy;
+  }
+
   // Native two-electron operator and energy manifest
   if (snap.nativeOperator.present && snap.isFourComp) {
     d.has_two_electron_integral_classes = 1;
