@@ -384,7 +384,7 @@ namespace ChronusQ {
     };
 
     bool runDirectAimAnalysis(const std::string &inH5Path, const std::string &outH5Path,
-                              const std::string &outWfxPath, int32_t iqaMode = 2,
+                              const std::string &outWfxPath, int32_t bieMode = 2,
                               int32_t populateInts = 1, int32_t nThreads = 0);
 
     bool runDirectMcAimAnalysis(const WavefunctionSnapshot &snap,

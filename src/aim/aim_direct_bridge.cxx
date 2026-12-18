@@ -49,7 +49,7 @@ bool runDirectAimAnalysis(
     const std::string &inH5Path,
     const std::string &outH5Path,
     const std::string &outWfxPath,
-    int32_t iqaMode,
+    int32_t bieMode,
     int32_t populateInts,
     int32_t nThreads) {
 #ifdef CQ_ENABLE_AIM_DIRECT
@@ -69,7 +69,7 @@ bool runDirectAimAnalysis(
 
   int32_t nCps = 0, nAtoms = 0;
   int32_t rc = aim_h5_run_project(
-      ctx, outH5Path.c_str(), iqaMode, populateInts, &nCps, &nAtoms);
+      ctx, outH5Path.c_str(), bieMode, populateInts, &nCps, &nAtoms);
   aim_ctx_destroy(ctx);
   if (rc != AIM_OK) return false;
 
@@ -82,7 +82,7 @@ bool runDirectAimAnalysis(
   (void)inH5Path;
   (void)outH5Path;
   (void)outWfxPath;
-  (void)iqaMode;
+  (void)bieMode;
   (void)populateInts;
   (void)nThreads;
   return false;

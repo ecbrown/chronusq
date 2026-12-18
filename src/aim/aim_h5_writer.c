@@ -757,7 +757,7 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
              h5_put_str_scalar(g_aim, "status", "pending") &&
              h5_put_i32_scalar(g_aim, "has_topology", 0) &&
              h5_put_i32_scalar(g_aim, "has_basins", 0) &&
-             h5_put_i32_scalar(g_aim, "has_iqa", 0) &&
+             h5_put_i32_scalar(g_aim, "has_bie", 0) &&
              h5_put_str_scalar(g_meta, "producer", "ChronusQ") &&
              h5_put_str_scalar(g_meta, "format_version", "1.0.0") &&
              h5_put_str_scalar(g_meta, "wfx_source_tag", src_fmt);
