@@ -4,7 +4,9 @@
 
 This page separates three ChronusQ integration routes: portable WFX files,
 structured `.aimh5` files, and an optional in-process AIM library. The source
-facts below were reviewed at ChronusQ commit `8b9b95b`. They describe code
+facts below were reviewed at ChronusQ commit `8b9b95b`; the correlated
+orbital follow-up below records the later source correction in commit
+`97a96c987bb7d218b35779cfe26ec7e5a5ac7ad1`. These statements describe code
 paths and build options; they do not certify a build, a downstream reader, or
 scientific agreement for every exported state.
 
@@ -79,6 +81,36 @@ record because exchange-correlation is not represented by those four flags.
 The host may still export the wavefunction, but a consumer must not treat an
 absent record as a Dirac-Coulomb declaration.
 
+## Correlated primary orbitals and archived RDMs
+
+The source correction in commit `97a96c9` changes the standard orbital payload
+for a completed, selected one-component closed-shell MCSCF/CI root when its
+state-specific active 1-RDM passes validation. The standard `moOcc` and
+`moPrim*` fields in WFX and `.aimh5` then contain the natural occupations and
+natural orbitals of that selected active 1-RDM: inactive orbitals retain
+occupation 2, and active occupations are in descending order. `moEnergies`
+is omitted because these natural orbitals are not the reference Fock
+eigenvectors.
+
+The implementation is in `src/aim/aim_wfx_export.cxx` and
+`src/aim/aim_wfx_natural_orbitals.hpp` at source commit
+`97a96c987bb7d218b35779cfe26ec7e5a5ac7ad1`.
+
+The extended orbital data stay in ChronusQ's reference basis. `nExtMO` and
+`extMoPrim*` retain the reference electronic MOs, the archived full-space 1-RDM
+retains the inactive block and selected active 1-RDM in that basis, and the
+2-RDM remains in the active space with its explicit basis map to the reference
+orbitals. The natural-orbital rotation changes the standard orbital payload;
+it does not relabel the archived RDM tensors.
+
+Before exporting the natural-orbital payload, the helper checks that the
+selected active 1-RDM is finite and Hermitian, that its trace matches the
+active electron count, that its occupations are in range, and that its
+eigenvectors reconstruct the RDM. It also compares the reference and natural
+orbital AO density matrices to a `1e-10` tolerance. If a selected RDM is
+present but malformed or unreconstructible, `basisExportValid` is cleared and
+both WFX and HDF5 writers refuse the export.
+
 ## Optional in-process AIM route
 
 `CQ_ENABLE_AIM_DIRECT` is off by default. When enabled, the build includes the
@@ -108,12 +140,16 @@ a versioned, qualified host feature.
 
 ## Qualification boundary
 
-The existing exporter tests in `tests/mcscf/aim_export.cxx` exercise
-serialization from constructed snapshots, including state/RDM links, operator
-metadata, energy manifests, and SCF convergence metadata. They do not test
-external WFX consumers or the optional direct bridge end to end. Source
-presence and those unit tests alone do not qualify downstream scientific
-results.
+The exporter tests in `tests/mcscf/aim_export.cxx` exercise serialization from
+constructed snapshots, including state/RDM links, operator metadata, energy
+manifests, and SCF convergence metadata. Commit `97a96c9` adds
+`AIM_EXPORT_STATE_CATALOG.scalar_natural_orbitals_reconstruct_the_selected_rdm_at_probes`,
+a constructed-matrix check of the natural-orbital AO density and a probe. That
+test source has not been built or run here, and it does not read a written WFX
+or `.aimh5` file. These tests do not test external WFX consumers or the
+optional direct bridge end to end. The natural-orbital change remains
+unqualified until the main build/run and file-reader checks pass; source
+presence and test source alone are not qualification evidence.
 
 For the AIM 0.0.4 release, keep ChronusQ comparisons to a small representative
 set of genuinely matched controls: one scalar HF control and a relativistic
