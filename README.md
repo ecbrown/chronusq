@@ -75,6 +75,14 @@ For more details on installation requirements, and running ChronusQ, see the
 and [running ChronusQ](../../wikis/Running-ChronusQ#compiled-from-source)
 wiki pages.
 
+### AIM wavefunction export and analysis
+
+ChronusQ can write standalone WFX and structured `.aimh5` wavefunction files.
+An optional in-process AIM bridge is configured separately. See
+[AIM wavefunction export and optional in-process analysis](docs/aim-export-and-integration.md)
+for runtime controls, state and density limits, and the separate qualification
+scope for these routes.
+
 
 Citing ChronusQ
 ---------------
