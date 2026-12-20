@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -268,6 +269,11 @@ TEST(AIM_EXPORT_STATE_CATALOG, scalar_natural_orbitals_reconstruct_the_selected_
       0.0, 1.0, 0.0,
       0.0, 0.0, 1.0,
   };
+  const std::vector<dcomplex> referenceOverlap = {
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0,
+  };
   const std::vector<dcomplex> referencePrimitive = {
       1.0, 0.0, 0.0, 0.0,
       0.0, 1.0, 0.0, 0.0,
@@ -280,7 +286,7 @@ TEST(AIM_EXPORT_STATE_CATALOG, scalar_natural_orbitals_reconstruct_the_selected_
   ScalarNaturalOrbitals natural;
   ASSERT_TRUE(makeScalarNaturalOrbitals(
       nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
-      referenceAO, referencePrimitive, selectedRDM, natural));
+      referenceAO, referenceOverlap, referencePrimitive, selectedRDM, natural));
   ASSERT_EQ(natural.occupations.size(), nInactive + nActive);
   EXPECT_DOUBLE_EQ(natural.occupations[0], 2.0);
   EXPECT_GT(natural.occupations[1], natural.occupations[2]);
@@ -330,7 +336,7 @@ TEST(AIM_EXPORT_STATE_CATALOG, scalar_natural_orbitals_reconstruct_the_selected_
   ScalarNaturalOrbitals degenerate;
   ASSERT_TRUE(makeScalarNaturalOrbitals(
       nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
-      referenceAO, referencePrimitive, degenerateRDM, degenerate));
+      referenceAO, referenceOverlap, referencePrimitive, degenerateRDM, degenerate));
   EXPECT_DOUBLE_EQ(degenerate.occupations[1], 0.5);
   EXPECT_DOUBLE_EQ(degenerate.occupations[2], 0.5);
   EXPECT_LE(degenerate.maxAODensityResidual, 1.0e-10);
@@ -340,7 +346,72 @@ TEST(AIM_EXPORT_STATE_CATALOG, scalar_natural_orbitals_reconstruct_the_selected_
   ScalarNaturalOrbitals rejected;
   EXPECT_FALSE(makeScalarNaturalOrbitals(
       nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
-      referenceAO, referencePrimitive, nonHermitianRDM, rejected));
+      referenceAO, referenceOverlap, referencePrimitive, nonHermitianRDM, rejected));
+}
+
+TEST(AIM_EXPORT_STATE_CATALOG, rohf_triplet_scalar_rdm_produces_fractional_natural_orbitals) {
+  constexpr size_t nAO = 7;
+  constexpr size_t nPrimitive = 7;
+  constexpr size_t nReferenceMO = 7;
+  constexpr size_t nActive = 7;
+  std::vector<dcomplex> referenceAO(nAO * nReferenceMO, 0.0);
+  std::vector<dcomplex> betaReferenceAO(nAO * nReferenceMO, 0.0);
+  std::vector<dcomplex> referenceOverlap(nAO * nAO, 0.0);
+  std::vector<dcomplex> referencePrimitive(nPrimitive * nReferenceMO, 0.0);
+  for (size_t p = 0; p < nReferenceMO; ++p) {
+    referenceAO[p + p * nAO] = 1.0;
+    betaReferenceAO[p + p * nAO] = 1.0;
+    referenceOverlap[p + p * nAO] = 1.0;
+    referencePrimitive[p + p * nPrimitive] = 1.0;
+  }
+  ASSERT_TRUE(haveSharedSpatialReferenceOrbitals(
+      nAO, nReferenceMO, referenceAO, betaReferenceAO));
+
+  // A spin-summed pure two-electron triplet 1-RDM: trace 2, pair-degenerate
+  // fractional natural occupations below one, and a complex off-diagonal element.
+  std::vector<dcomplex> selectedRDM(nActive * nActive, 0.0);
+  selectedRDM[0] = 0.50;
+  selectedRDM[0 + 2 * nActive] = dcomplex(0.0, 0.30);
+  selectedRDM[2 + 0 * nActive] = dcomplex(0.0, -0.30);
+  selectedRDM[1 + 1 * nActive] = 0.80;
+  selectedRDM[2 + 2 * nActive] = 0.50;
+  selectedRDM[3 + 3 * nActive] = 0.20;
+
+  ScalarNaturalOrbitals natural;
+  ASSERT_TRUE(makeScalarNaturalOrbitals(
+      nAO, nPrimitive, nReferenceMO, 0, nActive, 2.0, referenceAO,
+      referenceOverlap, referencePrimitive, selectedRDM, natural));
+  ASSERT_EQ(natural.occupations.size(), nActive);
+  EXPECT_NEAR(std::accumulate(natural.occupations.begin(), natural.occupations.end(), 0.0),
+              2.0, 1.0e-12);
+  EXPECT_GT(natural.occupations.front(), 0.0);
+  EXPECT_LT(natural.occupations.front(), 1.0);
+  EXPECT_LE(natural.maxAODensityResidual, 1.0e-10);
+
+  double maxAODensityDifference = 0.0;
+  for (size_t mu = 0; mu < nAO; ++mu)
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      dcomplex selectedDensity = 0.0;
+      dcomplex naturalDensity = 0.0;
+      for (size_t p = 0; p < nActive; ++p)
+        for (size_t q = 0; q < nActive; ++q)
+          selectedDensity += referenceAO[mu + p * nAO] * selectedRDM[p + q * nActive] *
+              std::conj(referenceAO[nu + q * nAO]);
+      for (size_t k = 0; k < nActive; ++k)
+        naturalDensity += natural.aoCoefficients[mu + k * nAO] * natural.occupations[k] *
+            std::conj(natural.aoCoefficients[nu + k * nAO]);
+      maxAODensityDifference = std::max(maxAODensityDifference,
+                                         std::abs(selectedDensity - naturalDensity));
+    }
+  EXPECT_LE(maxAODensityDifference, 1.0e-10);
+
+  betaReferenceAO[0] = 0.01;
+  EXPECT_FALSE(haveSharedSpatialReferenceOrbitals(
+      nAO, nReferenceMO, referenceAO, betaReferenceAO));
+  std::fill(referenceOverlap.begin(), referenceOverlap.end(), 0.0);
+  EXPECT_FALSE(makeScalarNaturalOrbitals(
+      nAO, nPrimitive, nReferenceMO, 0, nActive, 2.0, referenceAO,
+      referenceOverlap, referencePrimitive, selectedRDM, natural));
 }
 
 #if defined(CQ_ENABLE_AIM_WFX)

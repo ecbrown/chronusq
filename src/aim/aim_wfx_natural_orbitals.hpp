@@ -40,6 +40,31 @@ struct ScalarNaturalOrbitals {
   double maxAODensityResidual = 0.0;
 };
 
+/* ROHF uses one spatial MO set for both spin channels.  A scalar spatial 1-RDM
+ * can only be attached to that reference when the two exported MO blocks are
+ * in fact the same basis.  UHF orbitals that merely have compatible dimensions
+ * are not interchangeable. */
+inline bool haveSharedSpatialReferenceOrbitals(
+    size_t nAO, size_t nMO, const std::vector<dcomplex> &alphaCoefficients,
+    const std::vector<dcomplex> &betaCoefficients) {
+  constexpr double sharedBasisTolerance = 1.0e-12;
+  if (nAO == 0u || nMO == 0u || nAO > std::numeric_limits<size_t>::max() / nMO ||
+      alphaCoefficients.size() != nAO * nMO || betaCoefficients.size() != nAO * nMO)
+    return false;
+  double scale = 1.0;
+  double maxDifference = 0.0;
+  for (size_t i = 0; i < alphaCoefficients.size(); ++i) {
+    const dcomplex alpha = alphaCoefficients[i];
+    const dcomplex beta = betaCoefficients[i];
+    if (!std::isfinite(std::real(alpha)) || !std::isfinite(std::imag(alpha)) ||
+        !std::isfinite(std::real(beta)) || !std::isfinite(std::imag(beta)))
+      return false;
+    scale = std::max({scale, std::abs(alpha), std::abs(beta)});
+    maxDifference = std::max(maxDifference, std::abs(alpha - beta));
+  }
+  return maxDifference <= sharedBasisTolerance * scale;
+}
+
 /* Diagonalize one selected scalar active-space 1-RDM and form the matching
  * natural-orbital representation.  The native 1-RDM and MO coefficients are
  * in the reference basis; only the standard WFX/HDF5 MO payload is rotated.
@@ -49,6 +74,7 @@ inline bool makeScalarNaturalOrbitals(
     size_t nAO, size_t nPrimitive, size_t nReferenceMO,
     size_t nInactive, size_t nActive, double expectedActiveElectrons,
     const std::vector<dcomplex> &referenceAOCoefficients,
+    const std::vector<dcomplex> &referenceAOOverlap,
     const std::vector<dcomplex> &referencePrimitiveCoefficients,
     const std::vector<dcomplex> &activeOneRDM,
     ScalarNaturalOrbitals &result) {
@@ -65,6 +91,7 @@ inline bool makeScalarNaturalOrbitals(
       nActive > std::numeric_limits<size_t>::max() / nActive ||
       nActive > static_cast<size_t>(std::numeric_limits<int>::max()) ||
       referenceAOCoefficients.size() != nAO * nReferenceMO ||
+      referenceAOOverlap.size() != nAO * nAO ||
       referencePrimitiveCoefficients.size() != nPrimitive * nReferenceMO ||
       activeOneRDM.size() != nActive * nActive ||
       !std::isfinite(expectedActiveElectrons)) return false;
@@ -80,6 +107,39 @@ inline bool makeScalarNaturalOrbitals(
     if (!finiteComplex(value)) return false;
   for (dcomplex value : referencePrimitiveCoefficients)
     if (!finiteComplex(value)) return false;
+
+  /* The selected RDM is expressed in orthonormal reference MOs.  Certify that
+   * basis with the AO overlap carried by the source calculation before using
+   * it to construct the primary WFX orbitals. */
+  double overlapScale = 1.0;
+  double overlapHermiticityDefect = 0.0;
+  for (size_t mu = 0; mu < nAO; ++mu)
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      const dcomplex value = referenceAOOverlap[mu + nu * nAO];
+      const dcomplex transpose = std::conj(referenceAOOverlap[nu + mu * nAO]);
+      if (!finiteComplex(value)) return false;
+      overlapScale = std::max(overlapScale, std::abs(value));
+      overlapHermiticityDefect = std::max(overlapHermiticityDefect,
+                                           std::abs(value - transpose));
+    }
+  if (overlapHermiticityDefect > 1.0e-10 * overlapScale) return false;
+  std::vector<dcomplex> overlapTimesCoefficients(nAO * nReferenceMO, 0.0);
+  std::vector<dcomplex> referenceGram(nReferenceMO * nReferenceMO, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             nAO, nReferenceMO, nAO, dcomplex(1.0, 0.0), referenceAOOverlap.data(), nAO,
+             referenceAOCoefficients.data(), nAO, dcomplex(0.0, 0.0),
+             overlapTimesCoefficients.data(), nAO);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::ConjTrans, blas::Op::NoTrans,
+             nReferenceMO, nReferenceMO, nAO, dcomplex(1.0, 0.0),
+             referenceAOCoefficients.data(), nAO, overlapTimesCoefficients.data(), nAO,
+             dcomplex(0.0, 0.0), referenceGram.data(), nReferenceMO);
+  double metricOrthonormalityDefect = 0.0;
+  for (size_t p = 0; p < nReferenceMO; ++p)
+    for (size_t q = 0; q < nReferenceMO; ++q)
+      metricOrthonormalityDefect = std::max(metricOrthonormalityDefect,
+          std::abs(referenceGram[p + q * nReferenceMO] -
+                   dcomplex(p == q ? 1.0 : 0.0, 0.0)));
+  if (metricOrthonormalityDefect > 1.0e-8) return false;
 
   double trace = 0.0;
   double rdmScale = 1.0;

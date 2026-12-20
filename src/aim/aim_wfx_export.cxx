@@ -97,25 +97,45 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
     const SingleSlater<MatsT, IntsT> &ss,
     int32_t nInactive, int32_t nActive, int32_t nReferenceMO,
     const cqmatrix::Matrix<MatsT> &activeOneRDM) {
-  if (ss.nC != 1 || !ss.iCS || nInactive < 0 || nActive <= 0 || nReferenceMO <= 0 ||
+  const bool isROHF = std::dynamic_pointer_cast<ROFock<MatsT, IntsT>>(ss.fockBuilder) != nullptr;
+  if (ss.nC != 1 || (!ss.iCS && !isROHF) || nInactive < 0 || nActive <= 0 || nReferenceMO <= 0 ||
       nInactive > nReferenceMO || nActive > nReferenceMO - nInactive ||
       activeOneRDM.dimension() != static_cast<size_t>(nActive))
     return ScalarNaturalOrbitalExportStatus::invalid;
   const size_t nAO = ss.mo[0].dimension();
   const size_t nPrim = static_cast<size_t>(snap.largePrims.nPrimitives);
   const size_t nMO = static_cast<size_t>(nReferenceMO);
-  if (nAO == 0u || nPrim == 0u || nMO > nAO ||
+  if (nAO == 0u || nPrim == 0u || nMO > nAO || !ss.aoints_ || !ss.aoints_->overlap ||
+      ss.mo[0].nRows() != nAO || ss.mo[0].nCols() < nMO ||
       nAO > std::numeric_limits<size_t>::max() / nMO ||
+      nAO > std::numeric_limits<size_t>::max() / nAO ||
       nPrim > std::numeric_limits<size_t>::max() / nMO || snap.nExtMO != nReferenceMO ||
       snap.extMoPrimRe.size() != nPrim * nMO ||
       (!snap.extMoPrimIm.empty() && snap.extMoPrimIm.size() != nPrim * nMO))
     return ScalarNaturalOrbitalExportStatus::invalid;
+  const auto &sourceOverlap = ss.aoints_->overlap->matrix();
+  if (sourceOverlap.nRows() != nAO || sourceOverlap.nCols() != nAO)
+    return ScalarNaturalOrbitalExportStatus::invalid;
 
-  std::vector<dcomplex> referenceAO(nAO * nMO), referencePrimitive(nPrim * nMO);
+  std::vector<dcomplex> referenceAO(nAO * nMO), referenceOverlap(nAO * nAO);
+  std::vector<dcomplex> referencePrimitive(nPrim * nMO);
   std::vector<dcomplex> activeRDM(static_cast<size_t>(nActive) * static_cast<size_t>(nActive));
   for (size_t m = 0; m < nMO; ++m)
     for (size_t mu = 0; mu < nAO; ++mu)
       referenceAO[mu + m * nAO] = ss.mo[0](mu, m);
+  for (size_t nu = 0; nu < nAO; ++nu)
+    for (size_t mu = 0; mu < nAO; ++mu)
+      referenceOverlap[mu + nu * nAO] = sourceOverlap(mu, nu);
+  if (isROHF) {
+    if (ss.mo[1].nRows() != nAO || ss.mo[1].nCols() < nMO)
+      return ScalarNaturalOrbitalExportStatus::invalid;
+    std::vector<dcomplex> betaReferenceAO(nAO * nMO);
+    for (size_t m = 0; m < nMO; ++m)
+      for (size_t mu = 0; mu < nAO; ++mu)
+        betaReferenceAO[mu + m * nAO] = ss.mo[1](mu, m);
+    if (!haveSharedSpatialReferenceOrbitals(nAO, nMO, referenceAO, betaReferenceAO))
+      return ScalarNaturalOrbitalExportStatus::invalid;
+  }
   for (size_t i = 0; i < nPrim * nMO; ++i) {
     const double imaginary = snap.extMoPrimIm.empty() ? 0.0 : snap.extMoPrimIm[i];
     referencePrimitive[i] = dcomplex(snap.extMoPrimRe[i], imaginary);
@@ -129,12 +149,16 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
   ScalarNaturalOrbitals naturalOrbitals;
   if (!makeScalarNaturalOrbitals(nAO, nPrim, nMO, static_cast<size_t>(nInactive),
                                  nActiveSize, expectedActiveElectrons, referenceAO,
-                                 referencePrimitive, activeRDM, naturalOrbitals))
+                                 referenceOverlap, referencePrimitive, activeRDM,
+                                 naturalOrbitals))
     return ScalarNaturalOrbitalExportStatus::invalid;
 
   snap.nMO = nInactive + nActive;
   snap.moOcc = std::move(naturalOrbitals.occupations);
   snap.moEnergies.clear();
+  // These are spatial natural orbitals from the exact spin-summed 1-RDM.  The
+  // standard WFX label identifies a shared spatial basis; separate alpha/beta
+  // RDMs and pair data are left to their native export paths and are not inferred.
   snap.moSpin.assign(static_cast<size_t>(snap.nMO), "Alpha and Beta");
   snap.moPrimRe.assign(static_cast<size_t>(snap.nMO) * nPrim, 0.0);
   if (snap.isComplex)
@@ -1735,12 +1759,18 @@ void populateMCWaveFunctionTyped(
       }
     }
     clearIfZero(snap.extMoPrimIm);
-    if (ss.iCS && meta.sourceCalculationCompleted && meta.selectedRoot >= 0 &&
-        static_cast<size_t>(meta.selectedRoot) < mcwfn.oneRDM.size()) {
-      const auto status = populateScalarNaturalOrbitalPayload(
-          snap, ss, nInact, nCorrO, nElecMO,
-          mcwfn.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
-      if (status == ScalarNaturalOrbitalExportStatus::invalid) snap.basisExportValid = false;
+    if (meta.sourceCalculationCompleted && meta.selectedRoot >= 0) {
+      if (static_cast<size_t>(meta.selectedRoot) < mcwfn.oneRDM.size()) {
+        const auto status = populateScalarNaturalOrbitalPayload(
+            snap, ss, nInact, nCorrO, nElecMO,
+            mcwfn.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
+        if (status == ScalarNaturalOrbitalExportStatus::invalid)
+          snap.basisExportValid = false;
+      } else {
+        // A selected correlated scalar state must not silently fall back to
+        // the reference determinant when its selected spatial 1-RDM is absent.
+        snap.basisExportValid = false;
+      }
     }
   } else {
     // Update spinor occupations from state 0 1-RDM
@@ -1890,13 +1920,19 @@ void populatePostHFTyped(
             snap.extMoPrimIm[index] += imVal(coefficient) * map.weight;
         }
       clearIfZero(snap.extMoPrimIm);
-      if (ss.iCS && meta.sourceCalculationCompleted && meta.selectedRoot >= 0 &&
-          static_cast<size_t>(meta.selectedRoot) < posthf.oneRDM.size() &&
-          posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]) {
-        const auto status = populateScalarNaturalOrbitalPayload(
-            snap, ss, nInact, nCorrO, nElecMO,
-            *posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
-        if (status == ScalarNaturalOrbitalExportStatus::invalid) snap.basisExportValid = false;
+      if (meta.sourceCalculationCompleted && meta.selectedRoot >= 0) {
+        if (static_cast<size_t>(meta.selectedRoot) < posthf.oneRDM.size() &&
+            posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]) {
+          const auto status = populateScalarNaturalOrbitalPayload(
+              snap, ss, nInact, nCorrO, nElecMO,
+              *posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
+          if (status == ScalarNaturalOrbitalExportStatus::invalid)
+            snap.basisExportValid = false;
+        } else {
+          // Keep the primary basis unavailable rather than presenting the
+          // ROHF/UHF reference determinant as the selected correlated state.
+          snap.basisExportValid = false;
+        }
       }
     }
   }
