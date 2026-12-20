@@ -261,6 +261,7 @@ typedef struct cq_aimh5_data {
     const char *native_energy_identity;
     const char *const *native_energy_term_names; /* [n_native_energy_terms], at most 31 bytes each */
     const double *native_energy_term_values;     /* [n_native_energy_terms], hartree */
+    const char *native_4c_operator_metadata; /* optional raw body for /system/native_4c_operator_metadata */
 
     /* GAS metadata */
     int32_t n_gas;

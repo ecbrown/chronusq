@@ -809,6 +809,9 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                                    d->small_small_model && d->small_small_model[0] ? d->small_small_model : "NONE");
         }
         if (ok && d->n_native_energy_terms > 0) ok = write_native_energy_terms(g_sys, d);
+        if (ok && d->native_4c_operator_metadata && d->native_4c_operator_metadata[0])
+            ok = h5_put_str_scalar(g_sys, "native_4c_operator_metadata",
+                                   d->native_4c_operator_metadata);
         if (ok)
             ok = h5_put_str_scalar(g_sys, "aim_extended_wfx_version", "AIM-WFX-3.0  ChronusQ");
         if (ok && d->is_spinor)

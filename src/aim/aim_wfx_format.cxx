@@ -441,6 +441,13 @@ void writeNativeEnergyTerms(std::ostringstream &os, const WavefunctionSnapshot &
   os << "</AIM Native Energy Terms>\n";
 }
 
+void writeNative4cOperatorMetadata(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  if (snap.native4cOperatorMetadata.empty()) return;
+  os << "<AIM Native 4C Operator Metadata>\n"
+     << snap.native4cOperatorMetadata
+     << "</AIM Native 4C Operator Metadata>\n";
+}
+
 /* <AIM Two-Electron Integral Classes> (LL SL SS Gaunt) and <AIM Small-Small Model> of a
  * four-component SCF, written inside the relativistic block. */
 void writeNativeOperator(std::ostringstream &os, const WavefunctionSnapshot &snap) {
@@ -577,6 +584,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     }
   }
   writeNativeEnergyTerms(os, snap);
+  writeNative4cOperatorMetadata(os, snap);
   if (snap.isSpinor) {
     os << "<Relativistic 4c and X2C Spinor Blocks>\n</Relativistic 4c and X2C Spinor Blocks>\n";
     os << "<Relativistic Hamiltonian>\n " << snap.relHamiltonian << "\n</Relativistic Hamiltonian>\n";

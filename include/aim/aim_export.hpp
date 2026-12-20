@@ -112,7 +112,7 @@ namespace ChronusQ {
       int64_t nativeRoot = -1;
       int32_t nativeRootIndexBase = -1;
       bool nativeRootResolved = false;
-      std::string symmetry; // empty when ChronusQ supplies no irrep
+      std::string symmetry; // "UNKNOWN" when ChronusQ supplies no irrep label
       std::string spinSector;
       bool hasMultiplicity = false;
       int32_t multiplicity = 0;
@@ -278,6 +278,7 @@ namespace ChronusQ {
       // Native two-electron operator (four-component only) and native energy manifest
       NativeOperatorRecord nativeOperator;
       NativeEnergyManifest nativeEnergy;
+      std::string native4cOperatorMetadata; // exact v1 WFX metadata body, when state-bound and complete or explicitly incomplete
 
       // GAS metadata
       std::vector<GASSubspaceExport> gasSpaces;

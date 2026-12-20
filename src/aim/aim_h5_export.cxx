@@ -117,6 +117,8 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     d.native_energy_term_names = nativeTermNames.data();
     d.native_energy_term_values = nativeTermValues.data();
   }
+  d.native_4c_operator_metadata = snap.native4cOperatorMetadata.empty()
+      ? nullptr : snap.native4cOperatorMetadata.c_str();
   splitLxyz(snap.largePrims, llx, lly, llz);
   d.n_prim_l = snap.largePrims.nPrimitives;
   d.l_center0 = snap.largePrims.centerIndex0.empty() ? nullptr : snap.largePrims.centerIndex0.data();

@@ -321,7 +321,8 @@ void appendPrimaryStateIdentity(WavefunctionSnapshot &snap, const ExportMetadata
   if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
   else if (record.solved && !record.converged)
     appendDataStatus(record, "ChronusQ convergence status was not supplied to the AIM exporter");
-  appendDataStatus(record, "symmetry/irrep unresolved: unavailable from ChronusQ state metadata");
+  record.symmetry = "UNKNOWN";
+  appendDataStatus(record, "point-group adaptation is not used; irrep label is unavailable from ChronusQ");
   appendDataStatus(record, "ChronusQ primary single-Slater state has no separate native root index");
   if (!record.hasMultiplicity)
     appendDataStatus(record, "spin multiplicity unresolved: no scalar-spin state metadata");
@@ -2171,6 +2172,111 @@ void populateMultiParticleMCWaveFunctionTyped(
   }
 }
 
+bool nativeDcbManifestComplete(const WavefunctionSnapshot &snap, const StateIdentityRecord &state) {
+  if (!snap.nativeEnergy.present || snap.nativeEnergy.state.empty() ||
+      snap.nativeOperator.smallSmallModel != "NONE") return false;
+
+  double total = 0.0, oneElectron = 0.0, nuclearRepulsion = 0.0, twoElectron = 0.0;
+  bool hasTotal = false, hasOneElectron = false, hasNuclearRepulsion = false, hasTwoElectron = false;
+  for (const auto &term : snap.nativeEnergy.terms) {
+    if (!std::isfinite(term.value)) return false;
+    if (term.name == "total") {
+      if (hasTotal) return false;
+      total = term.value;
+      hasTotal = true;
+    } else if (term.name == "one_electron") {
+      if (hasOneElectron) return false;
+      oneElectron = term.value;
+      hasOneElectron = true;
+    } else if (term.name == "nuclear_repulsion") {
+      if (hasNuclearRepulsion) return false;
+      nuclearRepulsion = term.value;
+      hasNuclearRepulsion = true;
+    } else if (term.name == "two_electron") {
+      if (hasTwoElectron) return false;
+      twoElectron = term.value;
+      hasTwoElectron = true;
+    } else if (term.value != 0.0) {
+      return false;
+    }
+  }
+  if (!hasTotal || !hasOneElectron || !hasNuclearRepulsion || !hasTwoElectron || !state.hasEnergy)
+    return false;
+  const double componentSum = oneElectron + nuclearRepulsion + twoElectron;
+  return std::abs(total - state.energyHartree) <=
+             1.0e-8 * std::max(1.0, std::abs(state.energyHartree)) &&
+         std::abs(componentSum - total) <= 1.0e-6;
+}
+
+bool nativeMetadataToken(const std::string &value, size_t capacity) {
+  if (value.empty() || value.size() >= capacity) return false;
+  return std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c) == 0; });
+}
+
+void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
+  snap.native4cOperatorMetadata.clear();
+  if (!snap.isFourComp || !snap.quantumSpecies.empty() || snap.relHamiltonian != "4C-DCB" ||
+      !snap.nativeOperator.present || snap.nativeOperator.classes[0] != 1 ||
+      snap.nativeOperator.classes[3] != 1 ||
+      (snap.nativeOperator.classes[1] == 0 && snap.nativeOperator.classes[2] == 1) ||
+      !snap.nativeEnergy.present || snap.selectedStateId < 0 || !std::isfinite(snap.speedOfLightAU) ||
+      !(snap.speedOfLightAU > 0.0)) return;
+
+  const StateIdentityRecord *state = nullptr;
+  for (const auto &candidate : snap.stateIdentities) {
+    if (candidate.stateId != snap.selectedStateId || !candidate.selected) continue;
+    if (state) return;
+    state = &candidate;
+  }
+  if (!state || !state->solved || !state->converged || !state->hasEnergy ||
+      state->hasNativeRoot || state->nativeRootIndexBase != -1 ||
+      state->symmetry != "UNKNOWN" || state->method.empty() || state->spinSector.empty() ||
+      (state->densityKind != "SCF" && state->densityKind != "DHF" &&
+       state->densityKind != "PRIMARY_ORBITALS")) return;
+
+  const RDMBlockLink *oneRdmLink = nullptr;
+  for (const auto &link : state->links) {
+    if (link.rank != 1u || link.storage != "RDM_BLOCK" || link.densityKind != state->densityKind) continue;
+    if (oneRdmLink) return;
+    oneRdmLink = &link;
+  }
+  if (!oneRdmLink || oneRdmLink->wfxOrdinal < 1 ||
+      !nativeMetadataToken(state->densityKind, 64u) ||
+      !nativeMetadataToken(state->method, 64u) ||
+      !nativeMetadataToken(state->symmetry, 64u) ||
+      !nativeMetadataToken(state->spinSector, 32u) ||
+      !nativeMetadataToken(snap.nativeEnergy.state, 128u)) return;
+
+  const bool complete = nativeDcbManifestComplete(snap, *state);
+  std::ostringstream metadata;
+  metadata << "VERSION 1\n"
+           << "OPERATOR 4C-DCB\n"
+           << "KERNEL AIM_4C_BREIT_INSTANTANEOUS_V1\n"
+           << "FREQUENCY_MODEL INSTANTANEOUS\n"
+           << "SIGN_CONVENTION AIM_4C_BIE_V1\n"
+           << "TREATMENT VARIATIONAL\n"
+           << "TERM_SOURCE AIM_NATIVE_ENERGY_TERMS\n"
+           << "WFX_STATE " << oneRdmLink->wfxOrdinal << "\n"
+           << "STATE_ID " << state->stateId << "\n"
+           << "DENSITY_KIND " << state->densityKind << "\n"
+           << "MANIFEST_STATE " << snap.nativeEnergy.state << "\n"
+           << "NATIVE_ROOT NA\n"
+           << "ROOT_INDEX_BASE NA\n"
+           << "METHOD " << state->method << "\n"
+           << "SYMMETRY " << state->symmetry << "\n"
+           << "SPIN_SECTOR " << state->spinSector << "\n"
+           << "STATE_ENERGY_HARTREE " << std::setprecision(17) << std::scientific << state->energyHartree << "\n"
+           << "C_AU " << std::setprecision(17) << std::scientific << snap.speedOfLightAU << "\n"
+           << "SCALE 1\n"
+           << "GAUNT_CURRENT_SCOPE FULL_4C\n"
+           << "RETARDATION_CURRENT_SCOPE FULL_4C\n"
+           << "GAUNT_INCLUDED 1\n"
+           << "RETARDATION_INCLUDED 1\n"
+           << "OPERATOR_MATCH " << (complete ? "EXACT" : "UNKNOWN") << "\n"
+           << "COMPLETE " << (complete ? 1 : 0) << "\n";
+  snap.native4cOperatorMetadata = metadata.str();
+}
+
 } // namespace
 
 WavefunctionSnapshot extractSnapshotFromSingleSlater(
@@ -2189,6 +2295,7 @@ WavefunctionSnapshot extractSnapshotFromSingleSlater(
   else if (auto *p = dynamic_cast<SingleSlater<dcomplex, dcomplex> *>(&ss))
     populateSingleSlaterTyped(snap, *p, pert, meta);
   finalizeStateRdmLinks(snap);
+  attachNative4cOperatorMetadata(snap);
   return snap;
 }
 
