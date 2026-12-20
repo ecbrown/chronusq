@@ -19,9 +19,11 @@
 #include <chronusq_config.hpp>
 #include "../../src/aim/aim_native_operator.hpp"
 #include "../../src/aim/aim_pair_reconstruction.hpp"
+#include "../../src/aim/aim_wfx_natural_orbitals.hpp"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -253,6 +255,92 @@ TEST(AIM_EXPORT_STATE_CATALOG, certifies_only_a_matching_full_space_pair) {
   auto malformed = pair;
   malformed.re[3] = 0.5;
   EXPECT_FALSE(canReconstructScalarFullPair(snap, malformed));
+}
+
+TEST(AIM_EXPORT_STATE_CATALOG, scalar_natural_orbitals_reconstruct_the_selected_rdm_at_probes) {
+  constexpr size_t nAO = 3;
+  constexpr size_t nPrimitive = 4;
+  constexpr size_t nReferenceMO = 3;
+  constexpr size_t nInactive = 1;
+  constexpr size_t nActive = 2;
+  const std::vector<dcomplex> referenceAO = {
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0,
+  };
+  const std::vector<dcomplex> referencePrimitive = {
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 1.0,
+  };
+  const std::vector<dcomplex> selectedRDM = {
+      0.75, dcomplex(3.7e-6, -2.1e-6),
+      dcomplex(3.7e-6, 2.1e-6), 0.25,
+  };
+  ScalarNaturalOrbitals natural;
+  ASSERT_TRUE(makeScalarNaturalOrbitals(
+      nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
+      referenceAO, referencePrimitive, selectedRDM, natural));
+  ASSERT_EQ(natural.occupations.size(), nInactive + nActive);
+  EXPECT_DOUBLE_EQ(natural.occupations[0], 2.0);
+  EXPECT_GT(natural.occupations[1], natural.occupations[2]);
+  EXPECT_LE(natural.maxAODensityResidual, 1.0e-10);
+
+  std::vector<dcomplex> nativeAO(nAO * nAO, 0.0);
+  std::vector<dcomplex> naturalAO(nAO * nAO, 0.0);
+  std::vector<dcomplex> diagonalOnlyAO(nAO * nAO, 0.0);
+  for (size_t mu = 0; mu < nAO; ++mu)
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      for (size_t p = 0; p < nInactive + nActive; ++p)
+        for (size_t q = 0; q < nInactive + nActive; ++q) {
+          dcomplex densityMO = 0.0;
+          dcomplex diagonalDensityMO = 0.0;
+          if (p == q && p < nInactive) densityMO = 2.0;
+          else if (p >= nInactive && q >= nInactive)
+            densityMO = selectedRDM[(p - nInactive) + (q - nInactive) * nActive];
+          if (p == q && p < nInactive) diagonalDensityMO = 2.0;
+          else if (p == q && p >= nInactive)
+            diagonalDensityMO = selectedRDM[(p - nInactive) + (q - nInactive) * nActive];
+          nativeAO[mu + nu * nAO] += referenceAO[mu + p * nAO] * densityMO *
+              std::conj(referenceAO[nu + q * nAO]);
+          diagonalOnlyAO[mu + nu * nAO] += referenceAO[mu + p * nAO] * diagonalDensityMO *
+              std::conj(referenceAO[nu + q * nAO]);
+        }
+      for (size_t k = 0; k < natural.occupations.size(); ++k)
+        naturalAO[mu + nu * nAO] += natural.aoCoefficients[mu + k * nAO] *
+            natural.occupations[k] * std::conj(natural.aoCoefficients[nu + k * nAO]);
+      EXPECT_NEAR(std::abs(nativeAO[mu + nu * nAO] - naturalAO[mu + nu * nAO]), 0.0, 1.0e-10);
+    }
+  double diagonalOnlyResidual = 0.0;
+  for (size_t i = 0; i < nAO * nAO; ++i)
+    diagonalOnlyResidual = std::max(diagonalOnlyResidual, std::abs(nativeAO[i] - diagonalOnlyAO[i]));
+  EXPECT_GT(diagonalOnlyResidual, 1.0e-6);
+
+  const std::array<dcomplex, nAO> probe = {dcomplex(0.4, 0.1), dcomplex(-0.8, 0.2), 1.1};
+  dcomplex nativeDensity = 0.0;
+  dcomplex naturalDensity = 0.0;
+  for (size_t mu = 0; mu < nAO; ++mu)
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      nativeDensity += probe[mu] * nativeAO[mu + nu * nAO] * std::conj(probe[nu]);
+      naturalDensity += probe[mu] * naturalAO[mu + nu * nAO] * std::conj(probe[nu]);
+    }
+  EXPECT_NEAR(std::abs(nativeDensity - naturalDensity), 0.0, 1.0e-10);
+
+  const std::vector<dcomplex> degenerateRDM = {0.5, 0.0, 0.0, 0.5};
+  ScalarNaturalOrbitals degenerate;
+  ASSERT_TRUE(makeScalarNaturalOrbitals(
+      nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
+      referenceAO, referencePrimitive, degenerateRDM, degenerate));
+  EXPECT_DOUBLE_EQ(degenerate.occupations[1], 0.5);
+  EXPECT_DOUBLE_EQ(degenerate.occupations[2], 0.5);
+  EXPECT_LE(degenerate.maxAODensityResidual, 1.0e-10);
+
+  auto nonHermitianRDM = selectedRDM;
+  nonHermitianRDM[1] += 1.0e-4;
+  ScalarNaturalOrbitals rejected;
+  EXPECT_FALSE(makeScalarNaturalOrbitals(
+      nAO, nPrimitive, nReferenceMO, nInactive, nActive, 1.0,
+      referenceAO, referencePrimitive, nonHermitianRDM, rejected));
 }
 
 #if defined(CQ_ENABLE_AIM_WFX)

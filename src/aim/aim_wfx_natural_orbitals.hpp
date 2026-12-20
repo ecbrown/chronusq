@@ -1,0 +1,213 @@
+/*
+ *  This file is part of the Chronus Quantum (ChronusQ) software package
+ *
+ *  Copyright (C) 2014-2026 Li Research Group (University of Washington)
+ *  Copyright (C) 2026 Eric Brown
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+#pragma once
+
+#include <cqlinalg/blas3.hpp>
+#include <cqlinalg/eig.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <limits>
+#include <vector>
+
+namespace ChronusQ::aim {
+
+struct ScalarNaturalOrbitals {
+  std::vector<double> occupations;
+  // Column-major matrices: AO/primitive row, orbital column.
+  std::vector<dcomplex> aoCoefficients;
+  std::vector<dcomplex> primitiveCoefficients;
+  double maxAODensityResidual = 0.0;
+};
+
+/* Diagonalize one selected scalar active-space 1-RDM and form the matching
+ * natural-orbital representation.  The native 1-RDM and MO coefficients are
+ * in the reference basis; only the standard WFX/HDF5 MO payload is rotated.
+ * A full AO density-matrix comparison guards the conversion.  Equality of
+ * those matrices also guarantees equality of the density at every probe. */
+inline bool makeScalarNaturalOrbitals(
+    size_t nAO, size_t nPrimitive, size_t nReferenceMO,
+    size_t nInactive, size_t nActive, double expectedActiveElectrons,
+    const std::vector<dcomplex> &referenceAOCoefficients,
+    const std::vector<dcomplex> &referencePrimitiveCoefficients,
+    const std::vector<dcomplex> &activeOneRDM,
+    ScalarNaturalOrbitals &result) {
+  constexpr double consistencyTolerance = 1.0e-10;
+  constexpr double rdmHermiticityTolerance = 1.0e-10;
+  constexpr double occupationTolerance = 1.0e-8;
+  result = ScalarNaturalOrbitals{};
+  if (nAO == 0u || nPrimitive == 0u || nReferenceMO == 0u || nActive == 0u ||
+      nInactive > nReferenceMO || nActive > nReferenceMO - nInactive ||
+      nInactive > std::numeric_limits<size_t>::max() - nActive ||
+      nAO > std::numeric_limits<size_t>::max() / nReferenceMO ||
+      nAO > std::numeric_limits<size_t>::max() / nAO ||
+      nPrimitive > std::numeric_limits<size_t>::max() / nReferenceMO ||
+      nActive > std::numeric_limits<size_t>::max() / nActive ||
+      nActive > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      referenceAOCoefficients.size() != nAO * nReferenceMO ||
+      referencePrimitiveCoefficients.size() != nPrimitive * nReferenceMO ||
+      activeOneRDM.size() != nActive * nActive ||
+      !std::isfinite(expectedActiveElectrons)) return false;
+
+  const size_t nOrbitals = nInactive + nActive;
+  if (nAO > std::numeric_limits<size_t>::max() / nOrbitals ||
+      nPrimitive > std::numeric_limits<size_t>::max() / nOrbitals ||
+      nOrbitals > std::numeric_limits<size_t>::max() / nOrbitals) return false;
+  auto finiteComplex = [](dcomplex value) {
+    return std::isfinite(std::real(value)) && std::isfinite(std::imag(value));
+  };
+  for (dcomplex value : referenceAOCoefficients)
+    if (!finiteComplex(value)) return false;
+  for (dcomplex value : referencePrimitiveCoefficients)
+    if (!finiteComplex(value)) return false;
+
+  double trace = 0.0;
+  double rdmScale = 1.0;
+  for (size_t p = 0; p < nActive; ++p) {
+    for (size_t q = 0; q < nActive; ++q) {
+      const dcomplex value = activeOneRDM[p + q * nActive];
+      const dcomplex transpose = std::conj(activeOneRDM[q + p * nActive]);
+      if (!finiteComplex(value) || !finiteComplex(transpose)) return false;
+      rdmScale = std::max(rdmScale, std::abs(value));
+      if (std::abs(value - transpose) > rdmHermiticityTolerance * rdmScale) return false;
+    }
+    trace += std::real(activeOneRDM[p + p * nActive]);
+    if (std::abs(std::imag(activeOneRDM[p + p * nActive])) > rdmHermiticityTolerance * rdmScale)
+      return false;
+  }
+  if (std::abs(trace - expectedActiveElectrons) >
+      rdmHermiticityTolerance * (1.0 + std::abs(expectedActiveElectrons))) return false;
+
+  std::vector<dcomplex> eigenvectors = activeOneRDM;
+  std::vector<double> eigenvalues(nActive, 0.0);
+  if (HermitianEigen('V', 'U', static_cast<int>(nActive), eigenvectors.data(),
+                     static_cast<int>(nActive), eigenvalues.data()) != 0) return false;
+
+  double eigenTrace = 0.0;
+  for (double &occupation : eigenvalues) {
+    if (!std::isfinite(occupation) || occupation < -occupationTolerance ||
+        occupation > 2.0 + occupationTolerance) return false;
+    occupation = std::clamp(occupation, 0.0, 2.0);
+    eigenTrace += occupation;
+  }
+  if (std::abs(eigenTrace - expectedActiveElectrons) >
+      rdmHermiticityTolerance * (1.0 + std::abs(expectedActiveElectrons))) return false;
+
+  double maxRDMResidual = 0.0;
+  double maxEigenvectorResidual = 0.0;
+  for (size_t p = 0; p < nActive; ++p)
+    for (size_t q = 0; q < nActive; ++q) {
+      dcomplex reconstructed = 0.0;
+      dcomplex overlap = 0.0;
+      for (size_t k = 0; k < nActive; ++k) {
+        reconstructed += eigenvectors[p + k * nActive] * eigenvalues[k] *
+            std::conj(eigenvectors[q + k * nActive]);
+        overlap += std::conj(eigenvectors[k + p * nActive]) * eigenvectors[k + q * nActive];
+      }
+      maxRDMResidual = std::max(maxRDMResidual,
+          std::abs(reconstructed - activeOneRDM[p + q * nActive]));
+      maxEigenvectorResidual = std::max(maxEigenvectorResidual,
+          std::abs(overlap - dcomplex(p == q ? 1.0 : 0.0, 0.0)));
+    }
+  if (maxRDMResidual > consistencyTolerance * rdmScale ||
+      maxEigenvectorResidual > consistencyTolerance) return false;
+
+  std::vector<dcomplex> referenceUsed(nAO * nOrbitals, 0.0);
+  std::vector<dcomplex> noAO(nAO * nOrbitals, 0.0);
+  std::vector<dcomplex> noPrimitive(nPrimitive * nOrbitals, 0.0);
+  std::vector<dcomplex> nativeMO(nOrbitals * nOrbitals, 0.0);
+  std::vector<dcomplex> naturalMO(nOrbitals * nOrbitals, 0.0);
+  std::vector<double> occupations(nOrbitals, 0.0);
+
+  for (size_t m = 0; m < nInactive; ++m) {
+    occupations[m] = 2.0;
+    nativeMO[m + m * nOrbitals] = 2.0;
+    naturalMO[m + m * nOrbitals] = 2.0;
+    for (size_t mu = 0; mu < nAO; ++mu) {
+      const dcomplex coefficient = referenceAOCoefficients[mu + m * nAO];
+      noAO[mu + m * nAO] = coefficient;
+    }
+    for (size_t primitive = 0; primitive < nPrimitive; ++primitive) {
+      const dcomplex coefficient = referencePrimitiveCoefficients[primitive + m * nPrimitive];
+      noPrimitive[primitive + m * nPrimitive] = coefficient;
+    }
+  }
+  for (size_t p = 0; p < nActive; ++p)
+    for (size_t q = 0; q < nActive; ++q)
+      nativeMO[nInactive + p + (nInactive + q) * nOrbitals] = activeOneRDM[p + q * nActive];
+
+  for (size_t descending = 0; descending < nActive; ++descending) {
+    const size_t eigColumn = nActive - 1u - descending;
+    const size_t outputColumn = nInactive + descending;
+    const double occupation = eigenvalues[eigColumn];
+    occupations[outputColumn] = occupation;
+    naturalMO[outputColumn + outputColumn * nOrbitals] = occupation;
+    for (size_t p = 0; p < nActive; ++p) {
+      const dcomplex rotation = eigenvectors[p + eigColumn * nActive];
+      for (size_t mu = 0; mu < nAO; ++mu) {
+        const dcomplex coefficient = referenceAOCoefficients[mu + (nInactive + p) * nAO];
+        noAO[mu + outputColumn * nAO] += coefficient * rotation;
+      }
+      for (size_t primitive = 0; primitive < nPrimitive; ++primitive) {
+        const dcomplex coefficient = referencePrimitiveCoefficients[
+            primitive + (nInactive + p) * nPrimitive];
+        noPrimitive[primitive + outputColumn * nPrimitive] += coefficient * rotation;
+      }
+    }
+  }
+  for (size_t m = 0; m < nOrbitals; ++m)
+    for (size_t mu = 0; mu < nAO; ++mu)
+      referenceUsed[mu + m * nAO] = referenceAOCoefficients[mu + m * nAO];
+
+  auto makeAODensity = [nAO, nOrbitals](const std::vector<dcomplex> &coefficients,
+                                        const std::vector<dcomplex> &densityMO,
+                                        std::vector<dcomplex> &densityAO) {
+    std::vector<dcomplex> temporary(nAO * nOrbitals, 0.0);
+    densityAO.assign(nAO * nAO, 0.0);
+    blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+               nAO, nOrbitals, nOrbitals, dcomplex(1.0, 0.0), coefficients.data(), nAO,
+               densityMO.data(), nOrbitals, dcomplex(0.0, 0.0), temporary.data(), nAO);
+    blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans,
+               nAO, nAO, nOrbitals, dcomplex(1.0, 0.0), temporary.data(), nAO,
+               coefficients.data(), nAO, dcomplex(0.0, 0.0), densityAO.data(), nAO);
+  };
+  std::vector<dcomplex> nativeAODensity, naturalAODensity;
+  makeAODensity(referenceUsed, nativeMO, nativeAODensity);
+  makeAODensity(noAO, naturalMO, naturalAODensity);
+  double maxDensity = 0.0;
+  double maxResidual = 0.0;
+  for (size_t i = 0; i < nAO * nAO; ++i) {
+    if (!finiteComplex(nativeAODensity[i]) || !finiteComplex(naturalAODensity[i])) return false;
+    maxDensity = std::max(maxDensity, std::abs(nativeAODensity[i]));
+    maxResidual = std::max(maxResidual, std::abs(nativeAODensity[i] - naturalAODensity[i]));
+  }
+  if (maxResidual > consistencyTolerance * (1.0 + maxDensity)) return false;
+
+  result.occupations = std::move(occupations);
+  result.aoCoefficients = std::move(noAO);
+  result.primitiveCoefficients = std::move(noPrimitive);
+  result.maxAODensityResidual = maxResidual;
+  return true;
+}
+
+} // namespace ChronusQ::aim

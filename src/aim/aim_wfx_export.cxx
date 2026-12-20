@@ -26,6 +26,7 @@
 #include <chronusq_config.hpp>
 #include "aim_native_operator.hpp"
 #include "aim_pair_reconstruction.hpp"
+#include "aim_wfx_natural_orbitals.hpp"
 
 #include <singleslater.hpp>
 #include <singleslater/hartreefock.hpp>
@@ -86,6 +87,70 @@ void clearIfZero(std::vector<double> &v) {
     if (x != 0.0) return;
   }
   v.clear();
+}
+
+enum class ScalarNaturalOrbitalExportStatus { valid, invalid };
+
+template <typename MatsT, typename IntsT>
+ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
+    WavefunctionSnapshot &snap,
+    const SingleSlater<MatsT, IntsT> &ss,
+    int32_t nInactive, int32_t nActive, int32_t nReferenceMO,
+    const cqmatrix::Matrix<MatsT> &activeOneRDM) {
+  if (ss.nC != 1 || !ss.iCS || nInactive < 0 || nActive <= 0 || nReferenceMO <= 0 ||
+      nInactive > nReferenceMO || nActive > nReferenceMO - nInactive ||
+      activeOneRDM.dimension() != static_cast<size_t>(nActive))
+    return ScalarNaturalOrbitalExportStatus::invalid;
+  const size_t nAO = ss.mo[0].dimension();
+  const size_t nPrim = static_cast<size_t>(snap.largePrims.nPrimitives);
+  const size_t nMO = static_cast<size_t>(nReferenceMO);
+  if (nAO == 0u || nPrim == 0u || nMO > nAO ||
+      nAO > std::numeric_limits<size_t>::max() / nMO ||
+      nPrim > std::numeric_limits<size_t>::max() / nMO || snap.nExtMO != nReferenceMO ||
+      snap.extMoPrimRe.size() != nPrim * nMO ||
+      (!snap.extMoPrimIm.empty() && snap.extMoPrimIm.size() != nPrim * nMO))
+    return ScalarNaturalOrbitalExportStatus::invalid;
+
+  std::vector<dcomplex> referenceAO(nAO * nMO), referencePrimitive(nPrim * nMO);
+  std::vector<dcomplex> activeRDM(static_cast<size_t>(nActive) * static_cast<size_t>(nActive));
+  for (size_t m = 0; m < nMO; ++m)
+    for (size_t mu = 0; mu < nAO; ++mu)
+      referenceAO[mu + m * nAO] = ss.mo[0](mu, m);
+  for (size_t i = 0; i < nPrim * nMO; ++i) {
+    const double imaginary = snap.extMoPrimIm.empty() ? 0.0 : snap.extMoPrimIm[i];
+    referencePrimitive[i] = dcomplex(snap.extMoPrimRe[i], imaginary);
+  }
+  const size_t nActiveSize = static_cast<size_t>(nActive);
+  for (size_t p = 0; p < nActiveSize; ++p)
+    for (size_t q = 0; q < nActiveSize; ++q)
+      activeRDM[p + q * nActiveSize] = activeOneRDM(p, q);
+
+  const double expectedActiveElectrons = snap.nElectrons - 2.0 * static_cast<double>(nInactive);
+  ScalarNaturalOrbitals naturalOrbitals;
+  if (!makeScalarNaturalOrbitals(nAO, nPrim, nMO, static_cast<size_t>(nInactive),
+                                 nActiveSize, expectedActiveElectrons, referenceAO,
+                                 referencePrimitive, activeRDM, naturalOrbitals))
+    return ScalarNaturalOrbitalExportStatus::invalid;
+
+  snap.nMO = nInactive + nActive;
+  snap.moOcc = std::move(naturalOrbitals.occupations);
+  snap.moEnergies.clear();
+  snap.moSpin.assign(static_cast<size_t>(snap.nMO), "Alpha and Beta");
+  snap.moPrimRe.assign(static_cast<size_t>(snap.nMO) * nPrim, 0.0);
+  if (snap.isComplex)
+    snap.moPrimIm.assign(static_cast<size_t>(snap.nMO) * nPrim, 0.0);
+  else
+    snap.moPrimIm.clear();
+  for (int32_t m = 0; m < snap.nMO; ++m)
+    for (size_t primitive = 0; primitive < nPrim; ++primitive) {
+      const dcomplex coefficient = naturalOrbitals.primitiveCoefficients[
+          primitive + static_cast<size_t>(m) * nPrim];
+      snap.moPrimRe[static_cast<size_t>(m) * nPrim + primitive] = std::real(coefficient);
+      if (snap.isComplex)
+        snap.moPrimIm[static_cast<size_t>(m) * nPrim + primitive] = std::imag(coefficient);
+    }
+  clearIfZero(snap.moPrimIm);
+  return ScalarNaturalOrbitalExportStatus::valid;
 }
 
 std::string stateSpinSector(const WavefunctionSnapshot &snap) {
@@ -1656,19 +1721,9 @@ void populateMCWaveFunctionTyped(
     auto &ss = mcwfn.reference();
     const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), false);
     const int32_t nPrimL = snap.largePrims.nPrimitives;
-    const int32_t nOccCoreAct = nInact + nCorrO;
-    snap.nMO = nOccCoreAct;
     snap.nExtMO = nElecMO;
-    snap.moOcc.assign(nOccCoreAct, 0.0);
-    snap.moEnergies.assign(nOccCoreAct, 0.0);
-    snap.moSpin.assign(nOccCoreAct, "Alpha and Beta");
-    for (int32_t i = 0; i < nInact && i < nOccCoreAct; ++i) snap.moOcc[i] = fc;
-    for (int32_t t = 0; t < nCorrO && !mcwfn.oneRDM.empty(); ++t)
-      snap.moOcc[nInact + t] = std::real(mcwfn.oneRDM[0](t, t));
-    snap.moPrimRe.assign(static_cast<size_t>(nOccCoreAct) * nPrimL, 0.0);
     snap.extMoPrimRe.assign(static_cast<size_t>(nElecMO) * nPrimL, 0.0);
     if (snap.isComplex) {
-      snap.moPrimIm.assign(static_cast<size_t>(nOccCoreAct) * nPrimL, 0.0);
       snap.extMoPrimIm.assign(static_cast<size_t>(nElecMO) * nPrimL, 0.0);
     }
     for (int32_t m = 0; m < nElecMO; ++m) {
@@ -1678,18 +1733,15 @@ void populateMCWaveFunctionTyped(
         if (snap.isComplex)
           snap.extMoPrimIm[static_cast<size_t>(m) * nPrimL + map.primIdx] += imVal(c) * map.weight;
       }
-      if (m < nOccCoreAct) {
-        snap.moEnergies[m] = ss.eps1 ? ss.eps1[m] : 0.0;
-        std::copy_n(&snap.extMoPrimRe[static_cast<size_t>(m) * nPrimL], nPrimL,
-                    &snap.moPrimRe[static_cast<size_t>(m) * nPrimL]);
-        if (snap.isComplex) {
-          std::copy_n(&snap.extMoPrimIm[static_cast<size_t>(m) * nPrimL], nPrimL,
-                      &snap.moPrimIm[static_cast<size_t>(m) * nPrimL]);
-        }
-      }
     }
-    clearIfZero(snap.moPrimIm);
     clearIfZero(snap.extMoPrimIm);
+    if (ss.iCS && meta.sourceCalculationCompleted && meta.selectedRoot >= 0 &&
+        static_cast<size_t>(meta.selectedRoot) < mcwfn.oneRDM.size()) {
+      const auto status = populateScalarNaturalOrbitalPayload(
+          snap, ss, nInact, nCorrO, nElecMO,
+          mcwfn.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
+      if (status == ScalarNaturalOrbitalExportStatus::invalid) snap.basisExportValid = false;
+    }
   } else {
     // Update spinor occupations from state 0 1-RDM
     for (int32_t s = 0; s < nElecMO; ++s) {
@@ -1838,30 +1890,13 @@ void populatePostHFTyped(
             snap.extMoPrimIm[index] += imVal(coefficient) * map.weight;
         }
       clearIfZero(snap.extMoPrimIm);
-
-      if (ss.iCS && nInact <= nElecMO - nCorrO) {
-        const int32_t nOccupiedAndActive = nInact + nCorrO;
-        snap.nMO = nOccupiedAndActive;
-        snap.moOcc.assign(static_cast<size_t>(nOccupiedAndActive), 0.0);
-        snap.moEnergies.assign(static_cast<size_t>(nOccupiedAndActive), 0.0);
-        snap.moSpin.assign(static_cast<size_t>(nOccupiedAndActive), "Alpha and Beta");
-        snap.moPrimRe.assign(static_cast<size_t>(nOccupiedAndActive) * nPrimL, 0.0);
-        if (snap.isComplex)
-          snap.moPrimIm.assign(static_cast<size_t>(nOccupiedAndActive) * nPrimL, 0.0);
-        for (int32_t m = 0; m < nOccupiedAndActive; ++m) {
-          if (m < nInact) {
-            snap.moOcc[m] = 2.0;
-          } else if (!posthf.oneRDM.empty() && posthf.oneRDM[0]) {
-            snap.moOcc[m] = std::real((*posthf.oneRDM[0])(m - nInact, m - nInact));
-          }
-          snap.moEnergies[m] = ss.eps1 ? ss.eps1[m] : 0.0;
-          std::copy_n(&snap.extMoPrimRe[static_cast<size_t>(m) * nPrimL], nPrimL,
-                      &snap.moPrimRe[static_cast<size_t>(m) * nPrimL]);
-          if (snap.isComplex && !snap.extMoPrimIm.empty())
-            std::copy_n(&snap.extMoPrimIm[static_cast<size_t>(m) * nPrimL], nPrimL,
-                        &snap.moPrimIm[static_cast<size_t>(m) * nPrimL]);
-        }
-        clearIfZero(snap.moPrimIm);
+      if (ss.iCS && meta.sourceCalculationCompleted && meta.selectedRoot >= 0 &&
+          static_cast<size_t>(meta.selectedRoot) < posthf.oneRDM.size() &&
+          posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]) {
+        const auto status = populateScalarNaturalOrbitalPayload(
+            snap, ss, nInact, nCorrO, nElecMO,
+            *posthf.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
+        if (status == ScalarNaturalOrbitalExportStatus::invalid) snap.basisExportValid = false;
       }
     }
   }
