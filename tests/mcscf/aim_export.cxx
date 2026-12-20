@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -838,5 +839,45 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_to_aimh5_where_no_description_or
   EXPECT_EQ(H5Lexists(file.id, "/system/two_electron_integral_classes", H5P_DEFAULT), 0);
   EXPECT_EQ(H5Lexists(file.id, "/system/small_small_model", H5P_DEFAULT), 0);
   EXPECT_EQ(H5Lexists(file.id, "/system/native_energy_terms", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_SCF_CONVERGENCE, writes_the_declared_stationary_density_criterion) {
+  auto snap = makeSparseStateSnapshot();
+  snap.hasScfDensityConvergence = true;
+  snap.scfDensityConvergence = 1.0e-7;
+
+#if defined(CQ_ENABLE_AIM_WFX)
+  const std::string wfxPath =
+      (std::filesystem::current_path() / "aim_export_scf_density_convergence.wfx").string();
+  std::error_code wfxRemoveError;
+  std::filesystem::remove(wfxPath, wfxRemoveError);
+  RemoveAtExit wfxCleanup{wfxPath};
+  ASSERT_TRUE(writeWfxFile(wfxPath, snap));
+  std::ifstream wfxInput(wfxPath);
+  ASSERT_TRUE(wfxInput.good());
+  std::ostringstream wfxText;
+  wfxText << wfxInput.rdbuf();
+  const std::string scfTag = "<AIM SCF Density Convergence>\n ";
+  const size_t scfTagPosition = wfxText.str().find(scfTag);
+  ASSERT_NE(scfTagPosition, std::string::npos);
+  const size_t scfValuePosition = scfTagPosition + scfTag.size();
+  EXPECT_NEAR(std::stod(wfxText.str().substr(scfValuePosition)), 1.0e-7, 1.0e-21);
+#endif
+
+#if defined(CQ_ENABLE_AIM_H5)
+  const std::string h5Path =
+      (std::filesystem::current_path() / "aim_export_scf_density_convergence.aimh5").string();
+  std::error_code h5RemoveError;
+  std::filesystem::remove(h5Path, h5RemoveError);
+  RemoveAtExit h5Cleanup{h5Path};
+  ASSERT_TRUE(writeH5File(h5Path, snap));
+  H5Handle file(H5Fopen(h5Path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(system.id, 0);
+  double scfConvergence = 0.0;
+  ASSERT_TRUE(readH5Scalar(system.id, "scf_density_convergence", H5T_NATIVE_DOUBLE, scfConvergence));
+  EXPECT_DOUBLE_EQ(scfConvergence, 1.0e-7);
+#endif
 }
 #endif

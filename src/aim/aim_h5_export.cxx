@@ -97,6 +97,11 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     d.has_system_energy = 1;
     d.system_energy_hartree = stateEnergy;
   }
+  if (snap.hasScfDensityConvergence) {
+    if (!std::isfinite(snap.scfDensityConvergence) || !(snap.scfDensityConvergence > 0.0)) return false;
+    d.has_system_scf_density_convergence = 1;
+    d.system_scf_density_convergence = snap.scfDensityConvergence;
+  }
 
   // Native two-electron operator and energy manifest
   if (snap.nativeOperator.present && snap.isFourComp) {

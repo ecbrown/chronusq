@@ -584,6 +584,12 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     }
   }
   writeNativeEnergyTerms(os, snap);
+  if (snap.hasScfDensityConvergence && std::isfinite(snap.scfDensityConvergence) &&
+      snap.scfDensityConvergence > 0.0) {
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.17e", snap.scfDensityConvergence);
+    os << "<AIM SCF Density Convergence>\n " << value << "\n</AIM SCF Density Convergence>\n";
+  }
   writeNative4cOperatorMetadata(os, snap);
   if (snap.isSpinor) {
     os << "<Relativistic 4c and X2C Spinor Blocks>\n</Relativistic 4c and X2C Spinor Blocks>\n";
@@ -790,7 +796,9 @@ std::string formatWfxString(const WavefunctionSnapshot &snap) {
 }
 
 bool writeWfxFile(const std::string &path, const WavefunctionSnapshot &snap) {
-  if (!snap.basisExportValid) return false;
+  if (!snap.basisExportValid ||
+      (snap.hasScfDensityConvergence &&
+       (!std::isfinite(snap.scfDensityConvergence) || !(snap.scfDensityConvergence > 0.0)))) return false;
   std::error_code ec;
   auto parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);

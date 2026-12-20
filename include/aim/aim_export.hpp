@@ -256,6 +256,8 @@ namespace ChronusQ {
       // State-specific & state-averaged RDMs
       std::vector<RDM1Block> oneRDMs;
       std::vector<StateIdentityRecord> stateIdentities;
+      bool hasScfDensityConvergence = false;
+      double scfDensityConvergence = 0.0;
       std::vector<RDMBasisRoot> rdmBasisRoots;
       std::vector<RDMBasisMap> rdmBasisMaps;
       std::vector<RDMCoverage> rdmCoverage;

@@ -248,6 +248,10 @@ typedef struct cq_aimh5_data {
     int32_t has_system_energy;
     double system_energy_hartree;
 
+    /* Producer-declared density convergence criterion (/system/scf_density_convergence), written when set. */
+    int32_t has_system_scf_density_convergence;
+    double system_scf_density_convergence;
+
     /* Native two-electron operator of a four-component SCF (/system): integral classes
      * LL, SL, SS, Gaunt (each 0 or 1) and the small-small model; written only when set. */
     int32_t has_two_electron_integral_classes;

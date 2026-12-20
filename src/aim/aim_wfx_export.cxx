@@ -2405,6 +2405,12 @@ void autoExportSingleSlater(
   meta.sourceCalculationCompleted = true;
   meta.sourceCalculationConverged = sourceCalculationConverged;
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
+  if (meta.sourceCalculationCompleted && meta.sourceCalculationConverged && !isTDFrame &&
+      dynamic_cast<MultiParticleSSBase *>(&ss) == nullptr &&
+      std::isfinite(ss.scfControls.rmsdPConvTol) && ss.scfControls.rmsdPConvTol > 0.0) {
+    snap.hasScfDensityConvergence = true;
+    snap.scfDensityConvergence = ss.scfControls.rmsdPConvTol;
+  }
   reportWithheldNativeData(snap, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
