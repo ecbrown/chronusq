@@ -73,6 +73,12 @@ else()
 
   FetchContent_MakeAvailable ( Libint2 )
 
+  # The bundled Catch2 uses a constant POSIX alternate signal-stack size.
+  # Current Linux libc may provide MINSIGSTKSZ dynamically.
+  if (TARGET unit_tests-libint2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(unit_tests-libint2 PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
+  endif()
+
   # ALWAYS build libint using unity build by setting UNITY_BUILD for libint2_obj
   # this saves time and works around issues with Libint library being too big for Ninja on MacOS
   if (NOT DEFINED CMAKE_UNITY_BUILD)
