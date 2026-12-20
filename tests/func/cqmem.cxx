@@ -40,10 +40,12 @@ void CQMemManager_TEST(size_t size = 1) {
   size_t  trial_mem = 112e6/sizeof(T);
   CQMemManager::get().malloc<T>(trial_mem);
 
-  size_t find_max = CQMemManager::get().max_avail_allocatable<T>(size);
-  size_t max_mem = (mem - 112e6 - 1024)/(sizeof(T) * size);
+  const size_t allocated_bytes = ((trial_mem * sizeof(T) + blkSize - 1) / blkSize) * blkSize;
+  const size_t max_mem = (mem - allocated_bytes) / (sizeof(T) * size);
+  const size_t request_max = mem / (sizeof(T) * size);
 
-  EXPECT_TRUE(find_max == max_mem);
+  EXPECT_EQ(CQMemManager::get().max_avail_allocatable<T>(size, request_max), max_mem);
+  EXPECT_EQ(CQMemManager::get().max_avail_allocatable<T>(size, max_mem / 2), max_mem / 2);
 
 }
 

@@ -26,7 +26,7 @@ set(FUNC_TEST_SOURCE_ROOT "${TEST_ROOT}/func" )
 set(FUNC_TEST_BINARY_ROOT "${TEST_BINARY_ROOT}/func" )
 
 # Set up compilation of Functionality test exe
-add_library(functest_objs OBJECT ../ut.cxx contract.cxx ordqz.cxx gplhr.cxx davidson.cxx)
+add_library(functest_objs OBJECT ../ut.cxx contract.cxx ordqz.cxx gplhr.cxx davidson.cxx cqmem.cxx)
 
 target_compile_definitions(functest_objs PUBLIC CQ_FUNC_TEST)
 target_include_directories(functest_objs PUBLIC ${FUNC_TEST_SOURCE_ROOT}
@@ -43,7 +43,7 @@ add_cq_test( DIRECT_CONTRACTION functest "DIRECT_CONTRACTION*" )
 add_cq_test( ORDQZ              functest "ORDQZ.*" )
 add_cq_test( GPLHR              functest "GPLHR.*" )
 add_cq_test( DAVIDSON           functest "DAVIDSON.*" )
-add_cq_test( CQMEMMANAGER       functest "CQMEM.*" )
+add_cq_test( CQMEMMANAGER       functest "CQMEMMANAGER.*" )
 
 if( CQ_ENABLE_MPI )
   add_executable(functest_mpi $<TARGET_OBJECTS:functest_objs>)
