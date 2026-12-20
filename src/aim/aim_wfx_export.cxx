@@ -106,7 +106,7 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
   const size_t nPrim = static_cast<size_t>(snap.largePrims.nPrimitives);
   const size_t nMO = static_cast<size_t>(nReferenceMO);
   if (nAO == 0u || nPrim == 0u || nMO > nAO || !ss.aoints_ || !ss.aoints_->overlap ||
-      ss.mo[0].nRows() != nAO || ss.mo[0].nCols() < nMO ||
+      ss.mo[0].dimension() != nAO ||
       nAO > std::numeric_limits<size_t>::max() / nMO ||
       nAO > std::numeric_limits<size_t>::max() / nAO ||
       nPrim > std::numeric_limits<size_t>::max() / nMO || snap.nExtMO != nReferenceMO ||
@@ -114,7 +114,7 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
       (!snap.extMoPrimIm.empty() && snap.extMoPrimIm.size() != nPrim * nMO))
     return ScalarNaturalOrbitalExportStatus::invalid;
   const auto &sourceOverlap = ss.aoints_->overlap->matrix();
-  if (sourceOverlap.nRows() != nAO || sourceOverlap.nCols() != nAO)
+  if (sourceOverlap.dimension() != nAO)
     return ScalarNaturalOrbitalExportStatus::invalid;
 
   std::vector<dcomplex> referenceAO(nAO * nMO), referenceOverlap(nAO * nAO);
@@ -127,7 +127,7 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
     for (size_t mu = 0; mu < nAO; ++mu)
       referenceOverlap[mu + nu * nAO] = sourceOverlap(mu, nu);
   if (isROHF) {
-    if (ss.mo[1].nRows() != nAO || ss.mo[1].nCols() < nMO)
+    if (ss.mo[1].dimension() != nAO)
       return ScalarNaturalOrbitalExportStatus::invalid;
     std::vector<dcomplex> betaReferenceAO(nAO * nMO);
     for (size_t m = 0; m < nMO; ++m)
