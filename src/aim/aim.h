@@ -1,7 +1,7 @@
 /*
 MIT License
 
-Copyright (C) 2026 Eric Brown
+Copyright (C) 2026 Eric C. Brown
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -39,7 +39,7 @@ SOFTWARE.
  *   - Portability: C17 (-std=c17 -Werror=vla) and C++17; zero VLAs, zero _Complex,
  *                  zero <threads.h>, zero mutable global state.
  *
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -47,20 +47,213 @@ SOFTWARE.
 #ifndef AIM_H
 #define AIM_H
 
-/* include/aim/export.h */
+/* include/aim/constants.h */
 /*
- * aim/export.h — Visibility macros, versions, physical constants, enums & status codes
+ * aim/constants.h -- the one definition of every physical constant aim uses
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ *
+ * Source of the numbers: the 2022 CODATA adjustment,
+ *   P. J. Mohr, D. B. Newell, B. N. Taylor, E. Tiesinga, "CODATA recommended values of the fundamental physical
+ *   constants: 2022", Rev. Mod. Phys. 97, 025002 (2025), doi:10.1103/RevModPhys.97.025002, arXiv:2409.03787;
+ *   digits as listed at https://physics.nist.gov/cuu/Constants/ (the 2022 table). The standard uncertainty, in
+ *   the unit of the quantity, is in AIM_CONSTANTS_TABLE at the end of this file.
+ *
+ * Rules (CONVENTIONS.md Section 3.1):
+ *   - A physical constant is defined here and nowhere else. Source files, tools, tests and the manual generator
+ *     use these macros; a second copy of a value is a defect (test c_constants scans for them).
+ *   - A quantity that a file or a state declares for itself (the speed of light in a wavefunction file, the
+ *     masses of a multicomponent state) is read from that state. The values below are aim's own defaults for a
+ *     state that declares nothing, and the values of aim's own calculations.
+ *   - A published CODATA quantity is copied digit for digit from the table. A conversion that CODATA does not
+ *     list is an exact expression of the quantities above it.
+ *   - Atomic units are Gaussian Hartree units unless the name carries a unit (_M, _J, _HZ, _FM, ...).
+ */
+
+#ifndef AIM_CONSTANTS_H
+#define AIM_CONSTANTS_H
+
+/* Stringization of a macro value (default-value text that must follow the number) */
+#define AIM_STRINGIFY_(x) #x
+#define AIM_STRINGIFY(x)  AIM_STRINGIFY_(x)
+
+/* The CODATA adjustment that the values below come from */
+#define AIM_CODATA_EDITION        2022
+
+/* SI defining constants and definitions (exact) */
+#define AIM_SI_C_MPS              299792458.0             /* speed of light in vacuum, m/s */
+#define AIM_SI_H_JS               6.62607015e-34          /* Planck constant, J s */
+#define AIM_SI_E_C                1.602176634e-19         /* elementary charge, C */
+#define AIM_SI_KB_JK              1.380649e-23            /* Boltzmann constant, J/K */
+#define AIM_SI_NA_PER_MOL         6.02214076e23           /* Avogadro constant, 1/mol */
+#define AIM_CAL_J                 4.184                   /* thermochemical calorie, J */
+
+/* Fine-structure constant and speed of light in atomic units */
+#define AIM_ALPHA_INV             137.035999177           /* 1 / alpha */
+#define AIM_C_AU                  AIM_ALPHA_INV           /* c in atomic units */
+#define AIM_LAMBDA_COMPTON_AU     (1.0 / AIM_C_AU)        /* alpha * a_0 = 1 / c */
+
+/* Atomic units of length, energy, mass and time in SI */
+#define AIM_A0_M                  5.29177210544e-11       /* Bohr radius, m */
+#define AIM_EH_J                  4.3597447222060e-18     /* Hartree energy, J */
+#define AIM_ME_KG                 9.1093837139e-31        /* electron mass, kg */
+#define AIM_AU_TIME_S             2.4188843265864e-17     /* hbar / E_h, s */
+#define AIM_AU_DIPOLE_CM          8.4783536198e-30        /* e a_0, C m */
+#define AIM_AU_BFIELD_T           2.35051757077e5         /* hbar / (e a_0^2), T */
+
+/* Particle masses in electron masses (nuclear masses are bare-nucleus masses) */
+#define AIM_M_PROTON_AU           1836.152673426
+#define AIM_M_DEUTERON_AU         3670.482967655
+#define AIM_M_TRITON_AU           5496.92153551
+#define AIM_M_HELION_AU           5495.88527984
+#define AIM_M_ALPHA_AU            7294.29954171
+#define AIM_M_MUON_AU             206.7682827
+#define AIM_ME_U                  5.485799090441e-4       /* electron mass in atomic mass units */
+#define AIM_AMU_AU                (1.0 / AIM_ME_U)        /* atomic mass unit in electron masses */
+
+/* g-factors; the electron value is the magnitude |g_e| (CODATA lists it negative) */
+#define AIM_G_ELECTRON            2.00231930436092
+#define AIM_G_PROTON              5.5856946893
+#define AIM_G_DEUTERON            0.8574382335
+#define AIM_G_TRITON              5.957924930
+#define AIM_G_HELION              (-4.2552506995)
+
+/* Magnetons */
+#define AIM_MU_B_JT               9.2740100657e-24        /* Bohr magneton, J/T */
+#define AIM_MU_N_JT               5.0507837393e-27        /* nuclear magneton, J/T */
+#define AIM_MU_N_OVER_H_MHZ_T     7.6225932188            /* nuclear magneton / h, MHz/T */
+
+/* Root-mean-square nuclear charge radii, fm */
+#define AIM_R_PROTON_FM           0.84075
+#define AIM_R_DEUTERON_FM         2.12778
+
+/* Hartree energy in other units */
+#define AIM_HARTREE_TO_EV         27.211386245981
+#define AIM_HARTREE_TO_HZ         6.5796839204999e15
+#define AIM_HARTREE_TO_MHZ        (AIM_HARTREE_TO_HZ * 1.0e-6)
+#define AIM_HARTREE_TO_KHZ        (AIM_HARTREE_TO_HZ * 1.0e-3)
+#define AIM_HARTREE_TO_PER_M      2.1947463136314e7       /* Hartree energy / (h c), 1/m */
+#define AIM_HARTREE_TO_CM1        (AIM_HARTREE_TO_PER_M * 1.0e-2)
+#define AIM_HARTREE_TO_K          3.1577502480398e5       /* Hartree energy / k_B, K */
+#define AIM_HARTREE_TO_KJMOL      (AIM_EH_J * AIM_SI_NA_PER_MOL * 1.0e-3)
+#define AIM_HARTREE_TO_KCALMOL    (AIM_HARTREE_TO_KJMOL / AIM_CAL_J)
+#define AIM_RYDBERG_HZ            3.2898419602500e15      /* Rydberg constant times c, Hz */
+#define AIM_CM1_TO_MHZ            29979.2458              /* c in cm/us (exact) */
+
+/* Atomic unit of time, dipole moment */
+#define AIM_FS_PER_AU             (AIM_AU_TIME_S * 1.0e15)
+#define AIM_DEBYE_CM              (1.0e-21 / AIM_SI_C_MPS) /* debye, C m (exact) */
+#define AIM_DEBYE_PER_AU          (AIM_AU_DIPOLE_CM / AIM_DEBYE_CM)
+
+/* Length conversions */
+#define AIM_BOHR_TO_ANGSTROM      (AIM_A0_M * 1.0e10)
+#define AIM_ANGSTROM_TO_BOHR      (1.0 / AIM_BOHR_TO_ANGSTROM)
+#define AIM_FM_TO_BOHR            (1.0e-15 / AIM_A0_M)
+#define AIM_R_PROTON_BOHR         (AIM_R_PROTON_FM * AIM_FM_TO_BOHR)
+#define AIM_R_DEUTERON_BOHR       (AIM_R_DEUTERON_FM * AIM_FM_TO_BOHR)
+
+/*
+ * The table of record: X(macro, symbol, unit, kind, standard uncertainty in that unit).
+ * kind 0: exact (SI definition); kind 1: adjusted CODATA quantity; kind 2: derived (an exact expression of
+ * rows above it; no independent uncertainty, listed as 0). A consumer expands the macro name through its own X,
+ * for example { #m, (double)(m), symbol, unit, kind, u }; the manual generator and test c_constants do.
+ * The table is written as two macros, joined at the end, only so that no logical source line is longer than the 4095
+ * characters that ISO C17 (5.2.4.1) guarantees every implementation.
+ */
+#define AIM_CONSTANTS_TABLE_1(X)                                                                            \
+    X(AIM_SI_C_MPS,           "c",                              "m s^-1",        0, 0.0)                    \
+    X(AIM_SI_H_JS,            "h",                              "J s",           0, 0.0)                    \
+    X(AIM_SI_E_C,             "e",                              "C",             0, 0.0)                    \
+    X(AIM_SI_KB_JK,           "k_B",                            "J K^-1",        0, 0.0)                    \
+    X(AIM_SI_NA_PER_MOL,      "N_A",                            "mol^-1",        0, 0.0)                    \
+    X(AIM_CAL_J,              "thermochemical calorie",         "J",             0, 0.0)                    \
+    X(AIM_ALPHA_INV,          "1/alpha = c in atomic units",    "1",             1, 2.1e-8)                 \
+    X(AIM_A0_M,               "a_0",                            "m",             1, 8.2e-21)                \
+    X(AIM_EH_J,               "E_h",                            "J",             1, 4.8e-30)                \
+    X(AIM_ME_KG,              "m_e",                            "kg",            1, 2.8e-40)                \
+    X(AIM_AU_TIME_S,          "hbar/E_h",                       "s",             1, 2.6e-29)                \
+    X(AIM_AU_DIPOLE_CM,       "e a_0",                          "C m",           1, 1.3e-39)                \
+    X(AIM_AU_BFIELD_T,        "hbar/(e a_0^2)",                 "T",             1, 7.3e-5)                 \
+    X(AIM_M_PROTON_AU,        "m_p/m_e",                        "1",             1, 3.2e-8)                 \
+    X(AIM_M_DEUTERON_AU,      "m_d/m_e",                        "1",             1, 6.3e-8)                 \
+    X(AIM_M_TRITON_AU,        "m_t/m_e",                        "1",             1, 2.1e-7)                 \
+    X(AIM_M_HELION_AU,        "m_h/m_e (helion)",               "1",             1, 1.6e-7)                 \
+    X(AIM_M_ALPHA_AU,         "m_alpha/m_e",                    "1",             1, 1.7e-7)                 \
+    X(AIM_M_MUON_AU,          "m_mu/m_e",                       "1",             1, 4.6e-6)                 \
+    X(AIM_ME_U,               "m_e in u",                       "u",             1, 9.7e-15)                \
+    X(AIM_AMU_AU,             "u/m_e",                          "1",             2, 0.0)                    \
+    X(AIM_G_ELECTRON,         "g_e, magnitude",                 "1",             1, 3.6e-13)                \
+    X(AIM_G_PROTON,           "g_p",                            "1",             1, 1.6e-9)                 \
+    X(AIM_G_DEUTERON,         "g_d",                            "1",             1, 2.2e-9)                 \
+    X(AIM_G_TRITON,           "g_t",                            "1",             1, 1.2e-8)                 \
+    X(AIM_G_HELION,           "g_h (3He nucleus)",              "1",             1, 3.4e-9)                 \
+    X(AIM_MU_B_JT,            "mu_B",                           "J T^-1",        1, 2.9e-33)                \
+    X(AIM_MU_N_JT,            "mu_N",                           "J T^-1",        1, 1.6e-36)                \
+    X(AIM_MU_N_OVER_H_MHZ_T,  "mu_N/h",                         "MHz T^-1",      1, 2.4e-9)                 \
+    X(AIM_R_PROTON_FM,        "r_p (rms charge radius)",        "fm",            1, 6.4e-4)                 \
+    X(AIM_R_DEUTERON_FM,      "r_d (rms charge radius)",        "fm",            1, 2.7e-4)
+#define AIM_CONSTANTS_TABLE_2(X)                                                                            \
+    X(AIM_HARTREE_TO_EV,      "E_h in eV",                      "eV",            1, 3.0e-11)                \
+    X(AIM_HARTREE_TO_HZ,      "E_h/h",                          "Hz",            1, 7.2e3)                  \
+    X(AIM_HARTREE_TO_MHZ,     "E_h/h",                          "MHz",           2, 0.0)                    \
+    X(AIM_HARTREE_TO_KHZ,     "E_h/h",                          "kHz",           2, 0.0)                    \
+    X(AIM_HARTREE_TO_PER_M,   "E_h/(h c)",                      "m^-1",          1, 2.4e-5)                 \
+    X(AIM_HARTREE_TO_CM1,     "E_h/(h c)",                      "cm^-1",         2, 0.0)                    \
+    X(AIM_HARTREE_TO_K,       "E_h/k_B",                        "K",             1, 3.4e-7)                 \
+    X(AIM_HARTREE_TO_KJMOL,   "E_h N_A",                        "kJ mol^-1",     2, 0.0)                    \
+    X(AIM_HARTREE_TO_KCALMOL, "E_h N_A / calorie",              "kcal mol^-1",   2, 0.0)                    \
+    X(AIM_RYDBERG_HZ,         "R_inf c",                        "Hz",            1, 3.6e3)                  \
+    X(AIM_CM1_TO_MHZ,         "c",                              "MHz per cm^-1", 0, 0.0)                    \
+    X(AIM_FS_PER_AU,          "atomic unit of time",            "fs",            2, 0.0)                    \
+    X(AIM_DEBYE_CM,           "debye",                          "C m",           0, 0.0)                    \
+    X(AIM_DEBYE_PER_AU,       "e a_0 in debye",                 "D",             2, 0.0)                    \
+    X(AIM_BOHR_TO_ANGSTROM,   "a_0 in angstrom",                "angstrom",      2, 0.0)                    \
+    X(AIM_ANGSTROM_TO_BOHR,   "angstrom in a_0",                "bohr",          2, 0.0)                    \
+    X(AIM_FM_TO_BOHR,         "fm in a_0",                      "bohr",          2, 0.0)                    \
+    X(AIM_R_PROTON_BOHR,      "r_p",                            "bohr",          2, 0.0)                    \
+    X(AIM_R_DEUTERON_BOHR,    "r_d",                            "bohr",          2, 0.0)
+#define AIM_CONSTANTS_TABLE(X) AIM_CONSTANTS_TABLE_1(X) AIM_CONSTANTS_TABLE_2(X)
+
+#endif /* AIM_CONSTANTS_H */
+
+/* include/aim/export.h */
+/*
+ * aim/export.h — Visibility macros, versions, enums & status codes
+ *
+ * Part of the libaim public API (umbrella header: aim.h).
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
 #ifndef AIM_EXPORT_H
 #define AIM_EXPORT_H
 
+/* Floating-point model. aim needs IEEE 754 arithmetic evaluated as the source states it: its isfinite() guards, the NaN
+ * that marks a value that was not computed, its error bounds and the identity of bits between derivative orders do not
+ * survive a fast-math model, which may assume that no NaN or infinity occurs, reorder sums and flush subnormals
+ * (CONVENTIONS.md Section 1.5). A translation unit that includes this header, as the hosted aim.h and aim.c do, is
+ * refused under -ffast-math, -Ofast and -ffinite-math-only (GCC, clang, clang-cl, icx: __FAST_MATH__, and
+ * __FINITE_MATH_ONLY__ when it is 1) and under /fp:fast (MSVC, clang-cl and icx: _M_FP_FAST).
+ * icx is refused in its default model, which is fast: it defines __NO_MATH_ERRNO__ (Linux and Windows) and, on Windows,
+ * _M_FP_FAST, which none of its models -fp-model=precise, strict and consistent (/fp:precise, /fp:strict) defines. Build
+ * with /fp:precise on Windows or -fp-model=precise on Linux; the CMake build passes it to every target. Options that
+ * define no macro (-funsafe-math-optimizations, -fassociative-math, -ffp-model=fast) are rejected by the CMake build and
+ * are not allowed in a host's build of aim.c either; so is contraction across statements: compile with -ffp-contract=off
+ * (the sources also ask for it with #pragma STDC FP_CONTRACT OFF, #pragma GCC optimize and #pragma fp_contract(off),
+ * which an explicit -ffp-contract=fast overrides). The macros of each compiler and mode are in
+ * tests/data/fp_model_table.txt. */
+#if defined(__INTEL_LLVM_COMPILER) && (defined(__NO_MATH_ERRNO__) || defined(_M_FP_FAST))
+#  error "aim requires IEEE floating point: icx's default floating-point model is fast. Build with /fp:precise on Windows or -fp-model=precise on Linux (CONVENTIONS.md Section 1.5)"
+#elif (defined(__FAST_MATH__) && (__FAST_MATH__ + 0)) || (defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ + 0)) || \
+    defined(_M_FP_FAST)
+#  error "aim requires IEEE floating point: do not compile with -ffast-math, -Ofast, -ffinite-math-only, -fp-model=fast or /fp:fast (CONVENTIONS.md Section 1.5)"
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,10 +269,41 @@ extern "C" {
 #  define AIM_API
 #endif
 
-/* Semantic version (mirrors CONVENTIONS.md aim.conventions.v1) */
+/* Version (mirrors CONVENTIONS.md aim.conventions.v1). The macros are plain integer and string literals, so a host
+ * bridge can test them at compile time in the preprocessor (#if) and in static_assert / _Static_assert, in the modular
+ * headers (include/aim.h) and in the hosted bundle (hosted/aim.h) alike:
+ *   AIM_VERSION_MAJOR, _MINOR, _PATCH   the release; 0.0.2 is the core release
+ *   AIM_VERSION_TWEAK                   0 for a release, n for a patch release 0.0.2.n
+ *   AIM_VERSION_NUMBER                  1000000 * MAJOR + 10000 * MINOR + 100 * PATCH + TWEAK, each part below 100:
+ *                                       0.0.2 is 200, 0.0.2.1 is 201, 0.1.0 is 10000, 1.0.0 is 1000000
+ *   AIM_VERSION_ENCODE(ma, mi, pa, tw)  the same encoding of four parts
+ *   AIM_VERSION_AT_LEAST(ma, mi, pa)    1 when this header is of release ma.mi.pa or later, else 0
+ *   AIM_VERSION_STRING                  "0.0.2", or "0.0.2.1" when TWEAK is not 0: the one formatter of the version, which
+ *                                       aim_version_string() returns and every place that prints the version prints
+ * At run time aim_version() returns the AIM_VERSION_NUMBER the library was built with (aim_version_string(), and
+ * aim_version_major/minor/patch/tweak(), the parts): a bridge linked to a shared library compares it with the
+ * AIM_VERSION_NUMBER of the header it was compiled against. */
 #define AIM_VERSION_MAJOR 0
 #define AIM_VERSION_MINOR 0
-#define AIM_VERSION_PATCH 2
+#define AIM_VERSION_PATCH 4
+#define AIM_VERSION_TWEAK 0
+#define AIM_VERSION_ENCODE(major, minor, patch, tweak) \
+    ((major) * 1000000 + (minor) * 10000 + (patch) * 100 + (tweak))
+#define AIM_VERSION_NUMBER \
+    AIM_VERSION_ENCODE(AIM_VERSION_MAJOR, AIM_VERSION_MINOR, AIM_VERSION_PATCH, AIM_VERSION_TWEAK)
+#define AIM_VERSION_AT_LEAST(major, minor, patch) \
+    (AIM_VERSION_NUMBER >= AIM_VERSION_ENCODE(major, minor, patch, 0))
+#define AIM_VERSION_STRING_PART_(x) #x
+#define AIM_VERSION_STRING_PART(x) AIM_VERSION_STRING_PART_(x)
+#if AIM_VERSION_TWEAK > 0
+#  define AIM_VERSION_STRING                                                                   \
+      AIM_VERSION_STRING_PART(AIM_VERSION_MAJOR) "." AIM_VERSION_STRING_PART(AIM_VERSION_MINOR) \
+      "." AIM_VERSION_STRING_PART(AIM_VERSION_PATCH) "." AIM_VERSION_STRING_PART(AIM_VERSION_TWEAK)
+#else
+#  define AIM_VERSION_STRING                                                                   \
+      AIM_VERSION_STRING_PART(AIM_VERSION_MAJOR) "." AIM_VERSION_STRING_PART(AIM_VERSION_MINOR) \
+      "." AIM_VERSION_STRING_PART(AIM_VERSION_PATCH)
+#endif
 
 /* Default integer width model: ILP64 (64-bit) by default, with explicit LP64 hosted compatibility. */
 #if defined(AIM_HOSTED_LP64) && !defined(AIM_INT_MODEL_ILP64)
@@ -93,9 +317,7 @@ typedef int64_t aim_host_int;
 /* Automatic symmetry-preserving Gamma-centered k-point selector sentinel */
 #define AIM_KGRID_AUTO 0
 
-/* Fundamental constants in Gaussian atomic units (CONVENTIONS.md Section 3) */
-#define AIM_C_AU                  137.035999084
-#define AIM_LAMBDA_COMPTON_AU     (1.0 / 137.035999084)   /* alpha * a_0 = 1 / c */
+/* Numerical factors (the physical constants, AIM_C_AU among them, are in aim/constants.h) */
 #define AIM_POISSON_RHS_FACTOR    12.56637061435917295385 /* 4 * pi */
 #define AIM_MAXWELL_ENERGY_DIV    25.13274122871834590770 /* 8 * pi */
 #define AIM_KATO_SLOPE_PER_Z      (-2.0)
@@ -127,9 +349,13 @@ enum aim_exec_backend {
 };
 
 /* Symmetry modes (CONVENTIONS.md Principle 1: Do not compute what you can project). The legacy atom-grid
- * aim_integrate_basins_sym path remains C1. aim_integrate_density_basins_flow_sym can use only exact supported
- * signed-coordinate operations on the represented scalar field; all other molecular paths retain C1 behavior.
- * Crystals keep the octant rule only where the cubic group passes the tests of aim_crystal_integrate_cell_flat. */
+ * aim_integrate_basins_sym path projects orbit representatives of the atoms. aim_integrate_density_basins_flow_sym
+ * takes its group from the symmetry state of the run (one certificate of the density, with the residual of every
+ * operation and a tolerance derived from the convergence the state declares; sym.mode / --symmetry auto|report|off,
+ * --c1 being off) and uses the largest subgroup under which its attractors form complete orbits; a representative
+ * integrates the wedge of its stabilizer (a fundamental domain of its rotations, mirror planes, inversion and
+ * rotoreflections, in any orientation of the molecule). Crystals keep the octant rule
+ * only where the cubic group passes the tests of aim_crystal_integrate_cell_flat. */
 enum aim_sym_mode {
     AIM_SYM_C1      = 0, /* Explicit "dumb way" C1 reference evaluation */
     AIM_SYM_MAXIMAL = 1  /* Exact supported projection for the selected calculation path */
@@ -178,6 +404,13 @@ enum aim_cp_type {
     AIM_CP_CAGE       = 4  /* (3, +3) */
 };
 
+/* The detail of the last failure of a parser or converter on this thread: a sentence naming what was refused (the
+ * section, the line and the reason), "" when the call that set it succeeded. Read it right after a call that returned a
+ * failure; it is replaced by the next call that sets it. A refused or flagged call that is not a parser says it too: the orbital
+ * gradient that a GASSCF stopped at, the shell that a native SCF left split between occupied and virtual orbitals. The string
+ * belongs to the library and is valid until the next call on the thread. */
+AIM_API const char *aim_last_error_detail(void);
+
 #ifdef __cplusplus
 }
 #endif
@@ -189,7 +422,7 @@ enum aim_cp_type {
  * aim/types.h — Fundamental integer, handle, callback, CP & basin result types
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -251,7 +484,16 @@ typedef struct aim_atom_result {
     double  V_BIE;            /* local 3D punctured-Maxwell potential energy; NaN unless BIE was requested */
     double  E_BIE;            /* G(Omega_A) + V_BIE(Omega_A); NaN unless BIE was requested */
     double  dV_surf;          /* interatomic Maxwell surface flux across partial Omega_A */
-    double  lambda_loc;       /* AOM/2-RDM localization index lambda(A); NaN when unavailable */
+    double  lambda_loc;       /* AOM/2-RDM localization index lambda(A); NaN when unavailable; AIM_AOM_STATUS (observables.h) */
+    /* CONVENTIONS.md K3: a basin contains exactly one attractor, and a nucleus belongs to the basin that contains
+     * it. A nucleus whose density has no maximum of its own lies inside the basin of another attractor, which is then a
+     * multi-nuclear basin. Its row keeps the nucleus (atom_index) but is not a basin: it has no population, kinetic
+     * integrals or energy, and no charge, its nuclear terms and its charge being those of the basin that holds it.
+     *   0       this row is a basin (or a non-nuclear attractor);
+     *   h > 0   this row is a nucleus inside the basin of row h - 1 (0-based), and nothing else;
+     *   h < 0   this row is a nucleus that no basin could be shown to contain, as one on a zero-flux surface: it is
+     *           reported, not assigned, and keeps its own nuclear terms so that the energy still closes. */
+    int32_t host_basin;
 } aim_atom_result;
 
 #ifdef __cplusplus
@@ -265,7 +507,7 @@ typedef struct aim_atom_result {
  * aim/ctx.h — Context lifecycle, Three-Tier linear algebra & Boys batch evaluator
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -283,6 +525,11 @@ extern "C" {
 AIM_API int32_t aim_version_major(void);
 AIM_API int32_t aim_version_minor(void);
 AIM_API int32_t aim_version_patch(void);
+AIM_API int32_t aim_version_tweak(void);
+/* AIM_VERSION_NUMBER (export.h) of the library that is running: a bridge compares it with the AIM_VERSION_NUMBER of the
+ * header it was compiled against. aim_version_string() is its AIM_VERSION_STRING, "0.0.2" or "0.0.2.1", a static string. */
+AIM_API int32_t aim_version(void);
+AIM_API const char *aim_version_string(void);
 AIM_API int32_t aim_has_openmp(void);
 AIM_API int32_t aim_has_legacy_literature(void);
 AIM_API int32_t aim_available_cpus(void);
@@ -535,7 +782,7 @@ AIM_API int32_t aim_boys_batch(
  * physical bounds, units, defaults, and practical guidance.
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -632,7 +879,7 @@ AIM_API int32_t aim_ctx_get_param_str(
  * aim/wfn.h — Wavefunctions, WFN/WFX/4C-spinor loaders, EM/freq/frames, state checks & selectors
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -773,7 +1020,19 @@ AIM_API aim_wfn *aim_wfn_create_raw_prims_i64(
  * (with net_charge = 0 and multiplicity = 0 selecting neutral lowest spin automatically),
  * builds a tight-nucleus Spherical-Harmonic GTO basis, evaluates analytical McMurchie-Davidson
  * 1e/2e integrals, solves RHF/ROHF SCF with direct J/K (no nao^4 storage; exact 1e for N_e = 1), and returns
- * aim_wfn*, or NULL if the SCF did not converge. */
+ * aim_wfn*, or NULL if the SCF did not converge or converged to a state that is not aufbau (an occupied orbital above a virtual
+ * one of the effective Fock operator by more than 1e-5 Ha); aim_last_error_detail() says which.
+ *
+ * A closed-shell state whose density occupies the members of a degenerate shell of the core Hamiltonian unlike one another is
+ * a broken symmetry: it is returned, and flagged. The SCF is repeated with whole degenerate levels occupied (the symmetric
+ * configuration); if that is lower it is the state returned. aim_wfn_scf_flag(wfn) and, right after the call,
+ * aim_last_error_detail() give the words ("symmetry-broken solution: the shell of 2 degenerate orbitals ... the symmetric
+ * configuration is higher by 1.09 Ha: genuine broken symmetry"); "" when nothing is flagged.
+ *
+ * The basis is a code-test basis (CONVENTIONS.md, Section 5, item 3,
+ * Molecular Auto Mode): use the result to partition a density and to exercise the code, not for energies, states or
+ * response properties; its lowest RHF state for HF, OH- and HCO+ is a symmetry-broken one. Use a host-computed
+ * wavefunction for chemistry. */
 AIM_API aim_wfn *aim_wfn_from_geometry(
     aim_ctx *ctx,
     int32_t n_atoms,
@@ -782,6 +1041,10 @@ AIM_API aim_wfn *aim_wfn_from_geometry(
     int32_t net_charge,
     int32_t multiplicity,
     double *scf_energy_out);
+
+/* The flag that the native SCF left on a wavefunction (see aim_wfn_from_geometry), "" if there is none or the wavefunction did not
+ * come from the native SCF. The string belongs to the wavefunction. */
+AIM_API const char *aim_wfn_scf_flag(const aim_wfn *wfn);
 
 /* Uniform electric field in atomic units (NULL for zero). The total SCF energy includes the
  * electronic +E.r and nuclear -sum_A Z_A E.R_A terms about the coordinate origin. */
@@ -804,6 +1067,52 @@ AIM_API int32_t aim_wfn_set_edf_primitives(
     const int32_t *edf_type,
     const double *edf_exp,
     const double *edf_coeff);
+
+/* Nuclear charge model of the Hamiltonian the handle was solved with. zeta[a] = 0 is a point nucleus (the default);
+ * zeta[a] > 0 is the Gaussian charge density (zeta/pi)^(3/2) exp(-zeta r^2) of nucleus a, in bohr^-2 (the
+ * Visscher-Dyall model of AIM-WFX <Nuclear Gaussian Exponents>), whose potential is Z erf(sqrt(zeta) r)/r. The model
+ * enters the nuclear attraction integrals, the molecular energy and the nuclear potential and field of the regional
+ * (basin) energies; the nuclear repulsion stays Z_A Z_B / R_AB for distinct centres. A NULL zeta, or one that is zero
+ * everywhere, restores point nuclei. Entries must be finite and not negative; a refused call changes nothing. Set the
+ * model before computing anything from the handle: integral handles created earlier no longer match it
+ * (aim_ints_create_with_provider refuses a handle whose model has a Gaussian nucleus, for the provider ABI carries only
+ * point charges). aim_wfn_get_nuclear_gaussian_exponents writes min(n_atoms, capacity) values (zeros for point
+ * nuclei) and returns the number of atoms in *n_out (nullable). */
+AIM_API int32_t aim_wfn_set_nuclear_gaussian_exponents(aim_wfn *wfn, const double *zeta);
+AIM_API int32_t aim_wfn_get_nuclear_gaussian_exponents(
+    const aim_wfn *wfn, int32_t capacity, double *zeta_out, int32_t *n_out);
+
+/* The one-electron Hamiltonian a state file declares (AIM-WFX <Relativistic Hamiltonian>, first word in upper case,
+ * and <Model>); both empty for a handle that declares none (an API-built or plain scalar handle). AIM evaluates the
+ * nonrelativistic kinetic energy and nuclear attraction, so it evaluates the one-electron term of a host energy only
+ * when no Hamiltonian is declared or the declared one is the Levy-Leblond nonrelativistic limit (LEVY-LEBLOND or
+ * LEVY_LEBLOND). Any other declared Hamiltonian (SF-X2C, 2C-X2C, DKH, ZORA, 2C-ECP, ... or an unknown label), and a
+ * model naming one when no Hamiltonian is declared, has a one-electron operator AIM does not evaluate: the functions
+ * return 0 and write host_one_electron_operator_<family>_not_evaluated (family x2c, dkh, zora, bss, ecp, 4c, or the
+ * declared label in lower case) to reason_out (nullable); they return 1 when the operator is evaluated, a negative
+ * status for bad arguments. A comparison with a host term must not read a mismatch in a term AIM does not evaluate
+ * as a failure, nor a match as a pass (CONVENTIONS.md 4.4). */
+AIM_API int32_t aim_hamiltonian_one_electron_evaluated(
+    const char *label, const char *model, char *reason_out, size_t reason_cap);
+AIM_API int32_t aim_wfn_get_hamiltonian(
+    const aim_wfn *wfn, char *label_out, size_t label_cap, char *model_out, size_t model_cap);
+AIM_API int32_t aim_wfn_one_electron_operator_evaluated(const aim_wfn *wfn, char *reason_out, size_t reason_cap);
+
+/* Role of a centre in the energy accounting. A centre without charge is a ghost, whether or not it carries basis
+ * functions. A centre with charge and no function centred on it (no basis function, large or small component, and
+ * no <EDF> primitive) is an external point charge, as the centres DIRAC marks NOORBT (.NUCLEUS ... NOBASIS, the
+ * *.PC centres of an embedding): its attraction of the electrons and its repulsion with the nuclei are part of the
+ * Hamiltonian, but the repulsion among external point charges is not, in the energy of the host and in AIM's molecular
+ * and basin energies alike (CONVENTIONS.md 4.2). Every other charged centre is a nucleus. A handle assigns the roles
+ * when its functions are known; aim_wfn_center_role returns the role (AIM_CENTER_*) or a negative status for a bad
+ * handle or index. aim_wfn_external_charge_self_energy returns the omitted repulsion, the signed sum over pairs of
+ * external charges of q_k q_l / R_kl (negative for a solvent of opposite charges), and the number of such centres
+ * (nullable); zero for none. */
+#define AIM_CENTER_NUCLEUS 0
+#define AIM_CENTER_GHOST 1
+#define AIM_CENTER_EXTERNAL_CHARGE 2
+AIM_API int32_t aim_wfn_center_role(const aim_wfn *wfn, int32_t atom);
+AIM_API int32_t aim_wfn_external_charge_self_energy(const aim_wfn *wfn, double *energy_out, int32_t *n_external_out);
 
 AIM_API int32_t aim_wfn_set_cumulant_modes(
     aim_wfn *wfn,
@@ -925,8 +1234,9 @@ typedef struct aim_wfx_state_selector {
 } aim_wfx_state_selector;
 
 /* Identity of the selected WFX or AIM-H5 state. state_id and native_root are -1 when unavailable; native_root_resolved
- * is then zero and native_root_index_base is -1. wfx_state is the independent, one-based catalog ordinal;
- * density_kind identifies whether that state uses primary orbitals or a state-specific 1-RDM block. */
+ * is then zero and native_root_index_base is -1. wfx_state and density_kind retain the selected source 1-RDM identity.
+ * In a rewritten WFX, that source ordinal can refer to a block in the input file which is absent from the output; it is
+ * provenance and does not select an RDM block in the output file. */
 typedef struct aim_wfx_state_identity {
     int64_t state_id;
     int64_t native_root;
@@ -968,8 +1278,10 @@ typedef struct aim_wfx_state_identity {
 AIM_API aim_wfn *aim_wfn_load_wfx_state(const char *path, int32_t wfx_state, int32_t density_kind,
                                              int32_t *status_out);
 
-/* Report the 1-RDM source selected during loading. Both outputs are required. When the original file did not
- * supply a selected 1-RDM, both outputs are zero and the function returns AIM_ERR_UNSUPPORTED. */
+/* Report the selected 1-RDM source. Both outputs are required. A rewritten WFX can retain this source as provenance
+ * while carrying its numerical density in primary orbitals; the reported source ordinal need not name a block in that
+ * rewritten file and never causes a missing block to be selected. When neither a selected source nor its provenance is
+ * present, both outputs are zero and the function returns AIM_ERR_UNSUPPORTED. */
 AIM_API int32_t aim_wfn_get_wfx_state(const aim_wfn *wfn, int32_t *wfx_state_out, int32_t *density_kind_out);
 
 /* Select by `<AIM RDM State Catalog>` identity. The returned handle retains native identity and reports the
@@ -1013,6 +1325,10 @@ AIM_API aim_wfx_4c_density *aim_wfx_4c_density_load_state_identity(
  * then state 1 CI_UNRELAXED, then the first block or explicit DHF occupations. */
 AIM_API aim_wfx_4c_density *aim_wfx_4c_density_load_project_state(const char *path, int32_t *status_out);
 AIM_API void aim_wfx_4c_density_destroy(aim_wfx_4c_density *density);
+/* The omitted repulsion among external point charges of a four-component density: as
+ * aim_wfn_external_charge_self_energy (the roles are those of aim_wfn_center_role). */
+AIM_API int32_t aim_wfx_4c_density_external_charge_self_energy(
+    const aim_wfx_4c_density *density, double *energy_out, int32_t *n_external_out);
 /* Return the catalog identity of the density actually loaded. Legacy selection
  * reports identity_record_present == 0 and retains the file ordinal and kind. */
 AIM_API int32_t aim_wfx_4c_density_get_state_identity(
@@ -1358,7 +1674,31 @@ AIM_API int32_t aim_wfx_append_frame(
 
 AIM_API int32_t aim_wfn_nao(const aim_wfn *wfn);
 AIM_API int32_t aim_wfn_natoms(const aim_wfn *wfn);
+
+/* The speed of light, in atomic units, that the state is evaluated with: the value that the state declares (the second
+ * field of <Relativistic Hamiltonian>, <Speed of Light au>, /system/c_au of an aimh5, or a model c of aim's own
+ * calculation) and AIM_C_AU for one that declares none. 0.0 for a NULL handle. Never replaced by AIM_C_AU inside aim
+ * when the state declares another value (CONVENTIONS.md Section 3.2). */
+AIM_API double aim_wfn_speed_of_light(const aim_wfn *wfn);
+
+/* The speed of light that a wavefunction file declares, for a program that tells its user which value is assumed.
+ * wfx_path is a .wfx, an .aimh5 (which always records /system/c_au) or a .json container. relativistic_out: 1 if the
+ * file has spinor (two- or four-component) blocks. declared_out: 1 if it states c (the second field of
+ * <Relativistic Hamiltonian>, <Speed of Light au>, or the aimh5 record), 0 if aim substitutes AIM_C_AU. c_au_out: the
+ * value aim evaluates the file with. Any output may be NULL. AIM_OK, AIM_ERR_ARG, AIM_ERR_IO, AIM_ERR_PARSE (a
+ * declaration that is not a positive number or contradicts another, as when loading). */
+AIM_API int32_t aim_wfx_speed_of_light(
+    const char *wfx_path, int32_t *relativistic_out, int32_t *declared_out, double *c_au_out);
 AIM_API double  aim_wfn_nelec(const aim_wfn *wfn);
+
+/* Whether the pair density of the handle is unavailable, and why: 1 when it is (every BIE request then returns
+ * AIM_ERR_UNSUPPORTED), 0 when the handle carries a pair density, or needs none (one electron). reason_out (nullable)
+ * receives a short name when the loader knows one, "" otherwise. For a one-electron state the pair channel is exact only
+ * for a one-electron Hamiltonian with no exchange-correlation functional and an all-electron potential: the loader names
+ * exchange_correlation_functional (a declared functional other than Hartree-Fock, or a Kohn-Sham model),
+ * pseudopotential (<AIM Potential Family> other than ALL or GHOST), effective_core_potential (an <EDF> core or an ECP
+ * label) and declared_by_host (<AIM Pair Density Unavailable>), CONVENTIONS 4.2. Negative on a null handle. */
+AIM_API int32_t aim_wfn_pair_density_unavailable(const aim_wfn *wfn, char *reason_out, size_t cap);
 AIM_API void    aim_wfn_destroy(aim_wfn *wfn);
 
 /* Flexible .xyz Parser (0, 1, 2, or arbitrary comment/header lines; Angstrom default or Bohr keyword) */
@@ -1404,7 +1744,7 @@ AIM_API aim_wfn *aim_wfn_from_xyz_file(
  * aim/ints.h — Analytical McMurchie-Davidson 1e/2e/3c/DF integrals & external providers
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -1533,7 +1873,8 @@ AIM_API int32_t aim_df_jk(
  * T = 36, erf and upward recursion above). */
 AIM_API int32_t aim_ints_boys(const aim_ints *ints, int32_t m_max, double T, double *F_out);
 
-/* S, T and V_ne (each [nao * nao], nullable) from the handle's provider */
+/* S, T and V_ne (each [nao * nao], nullable) from the handle's provider. V_ne is the attraction of the nuclear
+ * charge model the wavefunction declared: Z/r for a point nucleus, Z erf(sqrt(zeta) r)/r for a Gaussian one. */
 AIM_API int32_t aim_ints_int1e(const aim_ints *ints, double *S_out, double *T_out, double *Vnuc_out);
 
 /* Optional external providers of the shell integrals. The internal engine is the default and the reference; a
@@ -1548,7 +1889,9 @@ AIM_API int32_t aim_ints_int1e(const aim_ints *ints, double *S_out, double *T_ou
  * normalisation is in the weights. Integral blocks are row-major in shell function order: pair_1e writes [na * nb]
  * blocks (nullable), eri_shells writes (ab|cd) into [na * nb * nc * nd]. Both must be callable concurrently on one
  * state and deterministic, and return AIM_OK or an error code. create returns NULL and sets *status on failure;
- * the views are valid only during the call. */
+ * the views are valid only during the call. The ABI carries point nuclear charges only, so a wavefunction that
+ * declares Gaussian nuclei (aim_wfn_set_nuclear_gaussian_exponents) is refused with AIM_ERR_UNSUPPORTED; the internal
+ * engine, whose handles from aim_ints_create follow the declared model, evaluates its nuclear attraction. */
 #define AIM_INTS_PROVIDER_ABI 1u
 
 typedef struct aim_ints_shell_view {
@@ -1646,8 +1989,19 @@ typedef struct aim_energy_breakdown {
     double e_mvd_rel_corr;
     char   provider[40];
     double e_uniform_electric; /* -E dot mu, total electronic and nuclear dipole about the coordinate origin */
+    double e_external_charge_self; /* repulsion among external point charges, signed: NOT in e_Vnn or e_total (aim_wfn_center_role) */
+    int32_t n_external_charges;    /* centres with charge and no function centred on them */
 } aim_energy_breakdown;
 
+/* e_Vnn is the repulsion of the nuclei with each other and with the external point charges; the repulsion among
+ * the external point charges themselves is not part of the Hamiltonian the host solved and is reported apart, as
+ * e_external_charge_self (CONVENTIONS.md 4.2).
+ * AIM_ERR_UNSUPPORTED is not always empty-handed, because a host's energy manifest is compared with the terms that
+ * are determined (aim_h5_audit_native_terms): with the pair density unavailable (a Kohn-Sham state) e_kinetic, e_Vnuc,
+ * e_1e (the one-electron energy of the density), e_Vnn and the external-charge self-energy are set, and e_coulomb_J,
+ * e_xc_or_K, e_2e, e_total, e_mvd_rel_corr and e_uniform_electric are NaN; with an effective-core density, a magnetic
+ * field or vector potential, or no density matrix, only e_Vnn and the external-charge self-energy are set and the
+ * rest is NaN. Any other return leaves out zeroed or unspecified. */
 AIM_API int32_t aim_recompute_total_energy(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -1804,7 +2158,7 @@ AIM_API int32_t aim_gaussian_df_get_options(
  * aim/jet.h — Analytical AO & density jets (orders 0..64) and batch evaluators
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -1895,7 +2249,7 @@ AIM_API int32_t aim_eval_density_jet(
  * aim/topology.h — Critical points, multipole approximate density, persistence & spacetime CPs
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -2580,7 +2934,7 @@ AIM_API int32_t aim_selector_eval_spacetime_hessian4(
  * aim/basin.h — Adaptive ray/BK-flow basin integrators, Zero-ODE IAS & 3D/4c BIE
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -2649,7 +3003,9 @@ AIM_API int32_t aim_eval_maxwell_fields_batch(
  * geometry and wavefunction: under `AIM_SYM_MAXIMAL`, only certified symmetry-unique orbit representatives
  * are integrated, and when `unfold_full_orbit != 0` partner rows are unfolded via exact orthogonal site
  * rotations; under `AIM_SYM_C1`, every atom is integrated independently (`n_unique_computed_out == natoms`).
- * The BK `_flow_sym` entry point likewise enforces an exact coefficient-level certificate. */
+ * The BK `_flow_sym` entry point takes the group of the run's symmetry state (the orbital proof where the state has
+ * orbitals, a sampling certificate with a site sentinel otherwise; the tolerance follows the convergence the state
+ * declares) and projects from the subgroup under which its attractors close. */
 AIM_API int32_t aim_integrate_basins_sym(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -3013,7 +3369,14 @@ AIM_API int32_t aim_integrate_density_basins_bie(
  * AIM_ERR_CONVERGE. The launch check and angular error estimate are sampled
  * numerical diagnostics; neither certifies topology completeness or absence
  * of unresolved angular destination changes. No population closure correction
- * is applied. */
+ * is applied, but the closure is tested: when the integral of the density is
+ * known (a wavefunction that a loader checked against the overlap of its orbitals, with no
+ * core densities), a sum of the populations that misses it by more than the sum of the reported errors,
+ * population_tolerance, and the density below the cutoff (1e4 electrons per unit of density_cutoff) reports every
+ * basin unconverged and returns AIM_ERR_CONVERGE: the estimates are embedded-rule differences and do not see a
+ * part of the angular domain that no node of either rule samples (lithium hydride with a maximum in its
+ * tail: the hydrogen basin claimed 5e-7 at the default tolerance and lacked 5.3e-5 electrons), and the deficit
+ * cannot be given to one basin. The default wrapper then takes the ray path. */
 AIM_API int32_t aim_integrate_density_basins_flow(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -3093,11 +3456,17 @@ AIM_API int32_t aim_wfx_4c_density_eval_current_batch(
     double *j_out3);
 
 /* Explicit symmetry control for the BK path. C1 integrates every searched attractor with mirror sectors disabled.
- * MAXIMAL projects only when exact signed-coordinate operations are certified from the represented primitive basis,
- * occupied scalar/spinor channels, and EDF terms, and the complete attractor list forms matching orbits. Otherwise it
- * falls back to the C1 calculation. A representative fixed by one or two certified coordinate mirrors uses a
- * hemisphere or quarter-sphere sector. Scalar outputs, including the dipole vector, are unfolded to the full basin
- * list; current and tensor fields are outside this certificate. The source basis and wavefunction are not modified.
+ * MAXIMAL takes the group of the run's symmetry state: the operations that the certificate of the density (the
+ * orbital proof, or the sampling stencil for a density without orbitals) accepts at the run's tolerance (ten times the SCF convergence the state declares, 1e-8 if none, sym.state_tol /
+ * --sym-state-tol overriding), and of those the ones that take the searched attractors onto attractors within
+ * sym.site_tol, closed to a group. It projects only when the attractors then form matching orbits; otherwise it falls
+ * back to the C1 calculation, and the state records the operations it left out. A representative whose stabilizer holds
+ * rotations, mirror planes (in any orientation), the inversion or rotoreflections integrates a wedge of it, an exact
+ * fundamental domain that is a rectangle of the flow's chart, proved on streams at run time and reduced to the subgroup
+ * that holds (to the whole sphere if none does). Scalar outputs are those of the sphere; the dipole vector is projected on
+ * the subspace the stabilizer leaves invariant and unfolded to the full basin list; current and tensor fields are outside
+ * this certificate. The source basis and
+ * wavefunction are not modified.
  * On projected partner rows, launch status, beta radius, maximum flow parameter, minimum launch value, and error
  * estimates are inherited from the representative; stream, step, patch, and failure counts are zero. These partner
  * diagnostics are not independent launch checks or integration estimates.
@@ -3200,8 +3569,10 @@ AIM_API int32_t aim_integrate_atom_adaptive_flat(
     double *atom_out14,
     double *report_out9);
 
-/* All atoms without symmetry reuse, adaptive in angle and radius to tol_N electrons and tol_L hartree per atom
- * (with tol_E = 3e-3). */
+/* All atoms, adaptive in angle and radius to tol_N electrons and tol_L hartree per atom (with tol_E = 3e-3). The atoms
+ * that the symmetry state of the run maps onto one another are integrated once, and the others are that atom carried
+ * by the operation (no samples of their own: n_points is 0 in errors_out); with --symmetry off (sym.mode off) every atom
+ * is integrated by itself. */
 AIM_API int32_t aim_integrate_basins_tol(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -3225,7 +3596,7 @@ typedef struct aim_zero_ode_ias_result {
     double  L_defect_2d;       /* -(1/4) oint_{partial(Omega_cup cap B_R)} grad(rho) . n_out dS */
     double  ias_area;          /* 2D area of IAS patch inside B_R (bohr^2) */
     int32_t n_iters;           /* Gauss-Newton / LM collocation iterations (0 if mirror_exact) */
-    int32_t mirror_exact;      /* 1 if closed-form mirror disk used, 0 otherwise; always 0 in 1.7.1 */
+    int32_t mirror_exact;      /* 1 if closed-form mirror disk used, 0 otherwise; from 0.0.2 taken when the symmetry state certifies a mirror exchanging the two atoms */
 } aim_zero_ode_ias_result;
 
 /* Zero-ODE 2D Chebyshev-Fourier IAS Collocation + Bounded-Ball Gauss-Maxwell Surface Flux:
@@ -3233,7 +3604,9 @@ typedef struct aim_zero_ode_ias_result {
  * analytical-Hessian Gauss-Newton collocation, closes partial(Omega_cup cap B_{R_ball}) with the analytical
  * spherical cap on S_{R_ball}, and computes Q(Omega_cup) & N(Omega_cup) from 2D Boys-Hermite electric flux
  * (0 ODEs, 0 3D pts). Up to 1.7.0 a symmetric diatomic took the exact mirror disk in 0 iterations once the density
- * agreed at two points; in 1.7.1 the disk is never taken, because that symmetry is not proven.
+ * agreed at two points; in 1.7.1 the disk was never taken, because that symmetry was not proven; from 0.0.2 it is taken
+ * when the symmetry state of the run (a certificate of the whole density, not two points) certifies a mirror that
+ * exchanges the two atoms.
  * A pair whose bond path does not join its two atoms (a density maximum between the nuclei, as the non-nuclear one
  * midway in Li2, or a third atom on the segment) has no single surface between them. Since 1.7.1 it is refused with
  * AIM_ERR_UNSUPPORTED and res_out zeroed: the bond path of the saddle found must end at both atoms; and when the
@@ -3366,6 +3739,10 @@ typedef struct aim_4c_atom_bie {
     double  V_ee_native;
     double  V_ss_model_half;
     double  E_native;
+    /* K3 (CONVENTIONS.md): 0 for a basin; h > 0 for a nucleus with no attractor of its own that lies in the basin of
+     * row h - 1, whose nuclear terms (V_nn_half, V_ss_model_half and the energies that contain them) are on that basin;
+     * h < 0 for a nucleus that no basin could be shown to contain. As aim_atom_result.host_basin. */
+    int32_t host_basin;
 } aim_4c_atom_bie;
 
 typedef struct aim_4c_bie_report {
@@ -3474,7 +3851,7 @@ AIM_API int32_t aim_integrate_basins_zero_ode_flat(
  * aim/diagnostics.h — Explicit probability-current and force diagnostics
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -3711,7 +4088,7 @@ AIM_API int32_t aim_diagnostic_ehrenfest_force_wfn(
  * multi-molecule, /integrals, /approx_density, /aim & /aim/debug traced paths
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -3854,6 +4231,27 @@ AIM_API int32_t aim_h5_read_aom(
     double *aom_re_out,
     double *aom_im_out);
 
+/* The status of the AOM-derived outputs that a result file holds (AIM_AOM_STATUS, include/aim/observables.h): one entry per
+ * quantity group present: "aom_matrices" (the AOM, /aim/localization/aom and /integrals/atomic_overlap), "localization"
+ * (lambda, percent_loc, variance, AOM quadrupoles), "delocalization" (delta, deloc_total), "xc_pairs" (V_xc(A,B)),
+ * "aromaticity" (the ring indices), "basin_lambda" (/aim/basins/lambda_loc where it is not NaN) and "four_component_aom"
+ * (/aim/bie/4c_lambda_loc and 4c_delta_ab). The status is the string attribute "status" of each dataset, written by whatever
+ * wrote the dataset; for a file that does not record it, recorded is 0 and status is that of the library that reads the file.
+ * groups_out may be NULL (only *n_groups_out is set); more groups than max_groups are counted, not stored. A file without
+ * AOM-derived outputs gives AIM_OK and no groups. AIM_ERR_UNSUPPORTED without HDF5. */
+#define AIM_H5_AOM_STATUS_MAX 16
+typedef struct aim_h5_aom_status_group {
+    char    name[32];       /* the quantity group */
+    char    status[96];     /* the status that the file records for it */
+    char    datasets[256];  /* the datasets it covers, comma separated, as paths below the molecule group */
+    int32_t recorded;       /* 1: the file carries the status attribute; 0: it does not */
+} aim_h5_aom_status_group;
+AIM_API int32_t aim_h5_read_aom_status(
+    const char *h5_path,
+    int32_t max_groups,
+    aim_h5_aom_status_group *groups_out,
+    int32_t *n_groups_out);
+
 /* Compute exact analytical McMurchie-Davidson 1e (S, T, V_ne, H_core = T + V_ne, V_nn) and optional 2e
  * integrals (screened at tau, stored as dense or 8-fold sparse_coo) from wfn into /integrals of h5_path. */
 AIM_API int32_t aim_h5_populate_md_integrals(
@@ -3942,19 +4340,146 @@ typedef struct aim_h5_4c_native_record {
 AIM_API int32_t aim_h5_read_4c_native(const char *h5_path, aim_h5_4c_native_record *out);
 
 /* Host energy manifest (/system/native_energy_terms, AIM-WFX-3.0 <AIM Native Energy Terms>):
- * the host's complete decomposition of its total energy for the named state. */
-#define AIM_NATIVE_ENERGY_TERMS_MAX 32
+ * the host's complete decomposition of its total energy for the named state, any number of terms with names of any
+ * length. Everything in the struct is owned by it: release it with aim_native_energy_terms_free (after a successful
+ * read; a failed read leaves nothing to free). state and identity are the STATE and IDENTITY lines whole, "" when the
+ * manifest has none. */
 typedef struct aim_native_energy_terms {
     int32_t n_terms;
-    char    state[32];
-    char    names[AIM_NATIVE_ENERGY_TERMS_MAX][32];
-    double  values[AIM_NATIVE_ENERGY_TERMS_MAX];
+    char   *state;
+    char   *identity;
+    char  **names;
+    double *values;
 } aim_native_energy_terms;
 AIM_API int32_t aim_h5_read_native_energy_terms(const char *h5_path, aim_native_energy_terms *out);
+AIM_API void aim_native_energy_terms_free(aim_native_energy_terms *terms);
+
+/* A two-electron approximation a host solved with and declared: density fitting (DF), PARI, MOPARI, FMM, a long-range
+ * variant, ADMM, ... AIM evaluates the two-electron energy with exact integrals, so its comparison with a host that
+ * approximated it is not a comparison of equals (CONVENTIONS.md 4.4). AIM-WFX-3.0 <AIM Two-Electron Approximation>:
+ * one block per approximated component, absent for an exact operator; each block is lines of KEY value, with COMPONENT
+ * (COULOMB or EXCHANGE, optional), METHOD, AUXILIARY_BASIS (alias AUX_BASIS: the distinct names of the auxiliary sets,
+ * comma separated, or NONE) and ROBUST (1 for a Coulomb-metric fit, 0 for ADMM and FMM); unknown keys are ignored.
+ * AIM-H5 /system/two_electron_approximation: n_records, component, method, auxiliary_basis, robust as arrays (LSDalton,
+ * and what AIM writes), or method, aux_basis and robust as scalars (BAGEL, PySCF, PyBERTHA); both are read.
+ * The declaration is the presence of a block or of the group, whatever it holds: a block with no METHOD, unknown keys
+ * or a METHOD of NONE still declares an approximation, so that nothing declared is ever read as exact. Fields the
+ * record lacks read as empty (robust -1); the first AIM_TWO_ELECTRON_APPROX_MAX records are returned, n_records
+ * counts all of them. AIM_ERR_UNSUPPORTED when the file declares none (an exact operator, or a file written before the
+ * record existed). */
+#define AIM_TWO_ELECTRON_APPROX_MAX 8
+typedef struct aim_two_electron_approximation {
+    int32_t n_records;
+    char    component[AIM_TWO_ELECTRON_APPROX_MAX][16];
+    char    method[AIM_TWO_ELECTRON_APPROX_MAX][32];
+    char    auxiliary_basis[AIM_TWO_ELECTRON_APPROX_MAX][96];
+    int32_t robust[AIM_TWO_ELECTRON_APPROX_MAX];
+} aim_two_electron_approximation;
+AIM_API int32_t aim_h5_read_two_electron_approximation(const char *h5_path, aim_two_electron_approximation *out);
+
+/* The quantum species of a multicomponent state (/multicomponent, from <Non-BO Quantum Species>): their number. A state
+ * with species has a total energy that includes the species' own terms and their coupling with the electrons, which the
+ * electronic energies of AIM (the molecular terms, the basin energies) do not contain, so no energy comparison with a
+ * host's total is meaningful until the multicomponent operator is consumed. AIM_ERR_UNSUPPORTED when the container
+ * holds no species (an electronic-only state). */
+AIM_API int32_t aim_h5_read_species_count(const char *h5_path, int32_t *n_species_out);
+
+/* Term-by-term comparison of AIM's analytic molecular terms with the host's manifest (CONVENTIONS.md 4.4). aim_terms
+ * are AIM's one_electron, nuclear_repulsion, two_electron and small_small_model in hartree; NaN marks a term AIM does
+ * not supply. one_electron_reason (nullable) names why the one-electron term is NaN when the declared Hamiltonian has
+ * an operator AIM does not evaluate (aim_hamiltonian_one_electron_evaluated); it is reported with the verdict. A
+ * residual above 1e-6 hartree fails. A manifest that is absent, or whose total is not the exported state's energy,
+ * a nonzero host term outside the four, and a nonzero host term AIM did not supply leave the verdict unresolved and
+ * name the term; a term that is compared and fails always fails the verdict. A file that declares a two-electron
+ * approximation (aim_h5_read_two_electron_approximation) is not compared in two_electron, which AIM evaluates
+ * exactly: that term is reported unresolved with two_electron_reason two_electron_approximation_not_evaluated,
+ * whatever the caller supplied, and the other terms are compared as usual; a file that declares none keeps the strict
+ * comparison. residual[] is AIM minus host, NaN where the term was not compared. Returns AIM_OK when a verdict was
+ * reached. */
+#define AIM_NATIVE_TERMS_PASSED 0
+#define AIM_NATIVE_TERMS_FAILED 1
+#define AIM_NATIVE_TERMS_UNRESOLVED 2
+typedef struct aim_native_terms_audit {
+    int32_t status;                /* AIM_NATIVE_TERMS_* */
+    char    reason[64];            /* nothing was compared: host_energy_manifest_absent; state_energy_absent (the file
+                                      states no energy of the exported state); manifest_state_total_absent (the manifest
+                                      lists no total); manifest_state_differs_from_exported_state; empty otherwise */
+    double  manifest_total;        /* the host's total (NaN when the manifest has none) */
+    double  residual[4];           /* AIM minus host; NaN where the term was not compared */
+    char    aim_unavailable[96];   /* nonzero host terms AIM did not supply, comma separated */
+    char    one_electron_reason[96]; /* copy of the argument when the one-electron term was not supplied */
+    char    two_electron_reason[96]; /* two_electron_approximation_not_evaluated when the file declares an approximation */
+    char    approximation[96];     /* the declared approximations, comma separated (COULOMB:DF, EXCHANGE:ADMM, ...); empty when exact */
+    double  approximation_difference; /* AIM minus host two_electron when the file declares an approximation, for information
+                                         only (it is not judged); NaN otherwise or when AIM did not supply the term */
+    char    unevaluated[160];      /* nonzero host terms outside the four AIM compares, comma separated */
+} aim_native_terms_audit;
+AIM_API int32_t aim_h5_audit_native_terms(
+    const char *h5_path, const double aim_terms[4], const char *one_electron_reason, aim_native_terms_audit *out);
+
+/* The symmetry the run used and what it measured (/aim/symmetry): the group of the nuclear frame and the declared
+ * fields, the subgroup that the state certifies, the tolerances and where the state tolerance came from, and the
+ * residual of every operation. mode: 0 auto, 1 report (certified, every stage computed in C1), 2 off (no certificate).
+ * certificate_kind: 0 none, 1 geometry, 2 sampling (a stencil of probe points and a site sentinel; not a proof),
+ * 3 orbital (the representation matrices of the occupied space, a proof: the density and what it determines are
+ * invariant when the matrix of the operation is unitary there and commutes with the occupations). state_tol_source:
+ * 0 default, 1 ten times the SCF convergence that the state declares, 2 set by --sym-state-tol. residual_*: the worst
+ * residual of the rejected operations (relative density and gradient for the sampling certificate; for the orbital one
+ * the leakage of the occupied space out of itself, a first-order measure that is the sine of the largest principal angle
+ * between the space and its image, in worst_rejected_leak, max |U^T U - 1|, the same squared, in worst_rejected_unitary,
+ * and the commutator with the occupations in worst_rejected_occupation),
+ * ratio the largest residual over the tolerance it was held to.
+ * certificate_evaluations is the number of state certificates the run made. AIM_ERR_UNSUPPORTED when the file has no
+ * /aim/symmetry (a run before it was written). */
+typedef struct aim_h5_symmetry_report {
+    int32_t mode;
+    int32_t n_found, n_used, n_rejected, n_near_miss;
+    int32_t certificate_kind, sentinel, residuals_measured, state_tol_source;
+    int32_t n_antiunitary, hamiltonian_pv, closure_repaired;
+    int64_t certificate_evaluations;
+    double  geom_tol, field_tol, state_tol, site_tol, declared_scf_convergence;
+    double  worst_rejected_ratio, worst_rejected_rho, worst_rejected_grad, worst_certified_ratio;
+    char    label_found[16];
+    char    label_used[16];
+    char    summary[768];
+    char    not_evaluated[256];
+    double  worst_rejected_leak, worst_rejected_unitary, worst_rejected_occupation; /* the orbital certificate (0 for the sampling one) */
+    /* the notice (0.0.2): when the certified group is a proper subgroup of the nuclear frame's group and some of the
+     * operations it left out miss their tolerance by less than a factor of 100, the state was certified again at
+     * notice_tol (the sym.state_tol that admits them) and gave notice_n_used operations of the group notice_group.
+     * notice is the sentence the command prints after "NOTICE [SYMMETRY]: "; all of it is empty or 0 when there is no notice. */
+    int32_t notice_n_window;  /* rejected operations within a factor of 100 of their tolerance */
+    int32_t notice_n_used;    /* operations certified at notice_tol */
+    double  notice_ratio;     /* the largest residual over tolerance among them */
+    double  notice_tol;       /* --sym-state-tol that certifies them */
+    char    notice_group[16];
+    char    notice[640];
+} aim_h5_symmetry_report;
+AIM_API int32_t aim_h5_read_symmetry(const char *h5_path, aim_h5_symmetry_report *out);
+
+/* One operation of the nuclear frame with its verdict (/aim/symmetry/operations). worst_observable: 0 frame/fields,
+ * 1 rho, 2 grad rho, 3 Hessian, 4 G, 5 K, 6 current, 7 spin, 8 rho1, 9 pair density, 10 site sentinel, 11 orbital
+ * leakage, 12 orbital occupations (residual_leak, residual_unitary, residual_occupation and residual_closure belong to
+ * the orbital certificate and are 0 for the sampling one). Pass out == NULL to query the count. */
+typedef struct aim_h5_symmetry_op {
+    char    name[24];
+    double  det;
+    int32_t kept, near_miss, lower_bound, worst_observable;
+    double  residual_rho, residual_grad, residual_ratio;
+    double  residual_leak, residual_unitary, residual_occupation, residual_closure;
+} aim_h5_symmetry_op;
+AIM_API int32_t aim_h5_read_symmetry_ops(const char *h5_path, int32_t max_ops, aim_h5_symmetry_op *out, int32_t *n_out);
 
 AIM_API int32_t aim_h5_write_bie(
     const char *h5_path,
     const aim_h5_bie_data *bie);
+
+/* The repulsion among external point charges (centres with charge and no basis function; aim_wfn_center_role), which
+ * the molecular and the basin energies of the same file omit as the host's energy does: /aim/bie/
+ * external_charge_self_energy, the signed sum over pairs of q_k q_l / R_kl in hartree, and n_external_charges.
+ * AIM_ERR_UNSUPPORTED when the file records no basin energies (or was written before the term was recorded). */
+AIM_API int32_t aim_h5_read_external_charge_self_energy(
+    const char *h5_path, double *energy_out, int32_t *n_external_out);
 
 /* Read "e_intra" ([n_atoms, 1]) or any [n_atoms, n_atoms] BIE dataset from /aim/bie.
  * Pass out == NULL to query *n_row_out and *n_col_out. */
@@ -4027,6 +4552,92 @@ AIM_API int32_t aim_h5_read_eval_mode(
     const char *h5_path,
     int32_t *df_mode_out,
     int32_t *research_grade_out);
+
+/* CONVENTIONS.md K3: a basin that contains more than one nucleus is a multi-nuclear basin; it is reported as such and
+ * never divided. The nucleus that has no attractor of its own lies in the basin of another (aim_atom_result.host_basin).
+ * This lists those basins from the stored basin table: the row of the basin, the nuclei it contains (0-based, the one
+ * whose attractor it holds first, when it holds one), a name made of the element symbols and 1-based indices of the
+ * nuclei joined by '+' (for example "O9+H3"), the sum of their charges, the population and the charge Z - N of the
+ * basin. A nucleus that is on a zero-flux surface (host_basin < 0) belongs to no basin and is not listed here.
+ * At most `capacity` entries are written; *n_out is the number of multi-nuclear basins in the file, which may exceed
+ * the capacity (pass capacity 0 and out NULL to count). A file without such a basin gives 0. */
+#define AIM_MULTINUCLEAR_MAX_NUCLEI 8
+typedef struct aim_multinuclear_basin {
+    int32_t basin_row;
+    int32_t n_nuclei;                                /* all of them; at most AIM_MULTINUCLEAR_MAX_NUCLEI are listed */
+    int32_t nuclei[AIM_MULTINUCLEAR_MAX_NUCLEI];
+    char    name[96];
+    double  nuclear_charge;
+    double  N;
+    double  q;
+    /* The cusp test at the nuclei the basin holds, parallel to nuclei[] (0 .. min(n_nuclei, MAX) - 1). A nonrelativistic
+     * wavefunction has the Kato cusp rho(r) ~ rho(0) (1 - 2 Z r) at a nucleus, so the density has a maximum there when
+     * the rest of it slopes less steeply than the cusp, 2 Z rho > |grad rho|, and the Gaussian basis, which has no cusp,
+     * lacks that maximum: the basin is multi-nuclear by an artifact of the basis. Where 2 Z rho <= |grad rho| an exact
+     * density has no maximum either. rho, grad (the norm of the gradient) and two_z_rho are those of the stored
+     * wavefunction at the nucleus, NAN where not evaluated; cusp[k] is 0 for the nucleus whose attractor the basin
+     * holds, 1 when 2 Z rho > |grad rho| (an exact density would have a maximum at the nucleus), 2 when
+     * 2 Z rho <= |grad rho|, and -1 when it was not evaluated (the stored state is not a nonrelativistic wavefunction
+     * that can be loaded from the file). */
+    double  rho[AIM_MULTINUCLEAR_MAX_NUCLEI];
+    double  grad[AIM_MULTINUCLEAR_MAX_NUCLEI];
+    double  two_z_rho[AIM_MULTINUCLEAR_MAX_NUCLEI];
+    int32_t cusp[AIM_MULTINUCLEAR_MAX_NUCLEI];
+} aim_multinuclear_basin;
+
+AIM_API int32_t aim_h5_read_multinuclear_basins(
+    const char *h5_path, int32_t capacity, aim_multinuclear_basin *out, int32_t *n_out);
+
+/* The partition of the energy that the per-basin V_BIE / E_BIE of a project file are rows of. The energy of the molecule is
+ * one number, and every partition below sums to it (up to the integration error); how it is assigned to the basins is not
+ * one thing, so the rows of different partitions are not comparable, basin by basin, and a table must say which one it is.
+ *
+ *  "punctured_maxwell_ray"       The canonical BIE of CONVENTIONS.md Section 3: the energy of a basin is its kinetic energy G
+ *                                plus the electrostatic field energy located in the basin, (8 pi)^-1 integral over the basin
+ *                                of |E_tot|^2 minus the self fields of the nuclei, with the nucleus of the basin punctured
+ *                                (and the exchange-correlation field energy). The energy follows the field in space, not the
+ *                                charges. Integrated by the adaptive ray integrator (aim refine --basins, a molecule of two
+ *                                atoms with a maximum on each).
+ *  "topological_component_sum"   The energy follows the charges, with the electron as the owner of what it feels: G plus the
+ *                                attraction of the electrons of the basin to all the nuclei in full, one half of their
+ *                                Hartree energy with all the electrons, their exchange-correlation energy, and one half of
+ *                                the nuclear repulsion of each nucleus in the basin (with every other nucleus). Integrated
+ *                                on the natural-flow basins (Biegler-Koenig) of the topological integrator: the default of
+ *                                a molecule of more than two atoms, with a non-nuclear attractor or a multi-nuclear basin,
+ *                                of a density cutoff, of a DF-only density, and of the four-component states.
+ * Written by the project run (aim_h5_run_project, aim refine) as the attribute "partition" of the groups /aim/basins and
+ * /aim/bie, and carried by the WFX <AIM Results Summary> (bie_partition) and the JSON preview. A project without energies
+ * has none. */
+#define AIM_BIE_PARTITION_PUNCTURED_MAXWELL_RAY    "punctured_maxwell_ray"
+#define AIM_BIE_PARTITION_TOPOLOGICAL_COMPONENT_SUM "topological_component_sum"
+
+/* Sets the partition of a project file, or removes it when partition is NULL or empty (a file with no energies). Any other
+ * name than the two above is AIM_ERR_ARG. AIM_ERR_PARSE when the file has no basin table to label. */
+AIM_API int32_t aim_h5_write_bie_partition(const char *h5_path, const char *partition);
+
+/* Reads it into out (capacity at least 32). AIM_OK, with *inferred_out 0, when the file records it. A file written before
+ * the partition was recorded, which has energies, gets the one that its datasets imply and *inferred_out 1: the component
+ * datasets V_ne_electron..., or the four-component ones, only the topological integrator writes; a table of e_intra
+ * alone is the ray integrator's. AIM_ERR_UNSUPPORTED, with out empty, when the file has no energies. inferred_out may be
+ * NULL. */
+AIM_API int32_t aim_h5_read_bie_partition(
+    const char *h5_path, char *out, size_t capacity, int32_t *inferred_out);
+
+/* A density with no isolated attractor has no basin: CONVENTIONS.md K3 asks a basin to contain exactly one attractor, and
+ * a continuum of maxima, as the spherical shell around a cage at the nucleus of a one-electron ion in a p-only basis, is
+ * none. aim_h5_run_project_selected then returns AIM_ERR_UNSUPPORTED after writing the critical-point graph, with
+ * /aim/status "refused", /aim/refusal_code (here "no_isolated_attractor"), /aim/refusal_reason (a sentence naming the
+ * cause, for the shell "degenerate maximum manifold") and /aim/refusal_degenerate_points (the number of degenerate zeros
+ * of the gradient that the search reached). No basin table is written: an empty one with a generic status would read as
+ * a molecule of N = 0.
+ * This reads them. AIM_OK when the project was refused, AIM_ERR_UNSUPPORTED when it was not (any other status),
+ * AIM_ERR_RANGE when a buffer is too small. Either text buffer may be NULL with capacity 0; n_degenerate_out may be
+ * NULL. */
+AIM_API int32_t aim_h5_read_project_refusal(
+    const char *h5_path,
+    char *code_out, size_t code_capacity,
+    char *reason_out, size_t reason_capacity,
+    int32_t *n_degenerate_out);
 
 /* Read effective /aim/density_cutoff, /aim/population_tolerance, /aim/scale_factor, and override flags
  * (any output pointer may be NULL; at least one output pointer must be non-NULL). */
@@ -4131,6 +4742,40 @@ AIM_API int32_t aim_h5_read_periodic_electron_count(
 AIM_API int32_t aim_h5_eval_periodic_density(
     const char *aimh5_path, aim_int n_pts, const double *xyz_bohr,
     int32_t deriv_order, double *rho_out, double *grad_out, double *hess_out);
+
+/* Route status of a density-grid run (/aim/route). In aim 0.0.2 both density-grid routes, the periodic cell
+ * (/periodic/rho_grid, "periodic_scalar") and the isolated box (/fields/uniform_grid, "uniform_grid_scalar"), are
+ * EXPERIMENTAL, and every run says so with the named reasons in the file, in the CLI summary and in the JSON:
+ *   B18 (periodic only): the run returns AIM_ERR_CONVERGE for every input. The critical-point search is a sampled multistart
+ *       and is never declared exhaustive in this release (nothing certifies its completeness; chi = 0 is necessary, not
+ *       sufficient). unmet lists the criteria of this run that were not met, each with its value and its limit.
+ *   B19 (both routes): the evaluator takes the samples as B-spline coefficients and so low-pass filters the density at grid
+ *       scale, and a nuclear cusp is not representable on a uniform grid. Densities, gradients and Laplacians near the nuclei
+ *       are unreliable and the populations of the route are not qualified. nuclear_* is what was measured: the evaluator
+ *       minus the stored sample at the eight grid nodes around each nucleus, relative to the sample (NAN, with
+ *       nuclear_evaluated = 0, when it was not evaluated). Not evaluated, and said so in summary: the cusp and core
+ *       aliasing of an all-electron density, and the interpolation error between nodes.
+ * grid_minus_count is the integral of the stored samples minus the electron count that the producer reported (NAN when
+ * it reported none, or for the box). AIM_ERR_UNSUPPORTED when the file has no /aim/route (no run of a grid route, a run
+ * before 0.0.2, or a build without HDF5). summary is the line the CLI prints; the file carries the same text; a text
+ * that would not fit ends in " ... (truncated)" and is never cut silently. */
+typedef struct aim_h5_grid_route {
+    int32_t present;
+    int32_t b18;                    /* the route cannot return AIM_OK (periodic) */
+    int32_t b19;                    /* the nuclear-region density of the spline is unreliable (both) */
+    int32_t nuclear_evaluated;
+    int32_t nuclear_atom;           /* 0-based nucleus with the largest relative mismatch, or -1 */
+    double  nuclear_relative_max;   /* max over nuclei and the 8 nodes of |evaluator - sample| / |sample| */
+    double  nuclear_absolute_max;   /* max over nuclei and the 8 nodes of |evaluator - sample| (electrons/bohr^3) */
+    double  grid_minus_count;
+    char    route[32];              /* "periodic_scalar" | "uniform_grid_scalar" */
+    char    status[16];             /* "experimental" */
+    char    release[16];            /* "0.0.2" */
+    char    blockers[32];           /* "B18,B19" | "B19" */
+    char    unmet[1536];            /* B18: the unmet criteria of this run, named with values; empty for the box */
+    char    summary[4096];
+} aim_h5_grid_route;
+AIM_API int32_t aim_h5_read_grid_route(const char *h5_path, aim_h5_grid_route *out);
 
 /* Periodic T^3 crystal zero-flux IAS integration strategy (crystal.ias_mode / --crystal-ias). */
 enum aim_crystal_ias_mode {
@@ -4343,7 +4988,7 @@ AIM_API int32_t aim_h5_run_project_diagnostics(
  *                     Delocalization (lambda / delta), & Energy-Tied Ring Aromaticity
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -4403,7 +5048,26 @@ AIM_API int32_t aim_eval_observables_batch(
     int32_t include_esp,
     aim_point_observables *out);
 
-/* Per-basin Atomic Overlap Matrix (AOM) & Fermion Localization / Delocalization summary. */
+/* Status of every AOM-derived output in 0.0.2.
+ *
+ * What is built from the atomic overlap matrices (the AOM and its populations, lambda(A), delta(A,B), the AOM quadrupoles,
+ * V_xc(A,B), the ring indices, the four-component lambda and delta, the basin-resolved terms of the NMR couplings that are
+ * traced with the AOM, and the AOM weights of the GASSCF active-space plan) is an approximation: the quadrature of an integrand
+ * that is discontinuous at the zero-flux surfaces has no error estimate in this release. The adaptive quadrature with an error
+ * estimate is planned for a later release. Every such output is labelled with this string: in the summary lines of the command line, in the
+ * JSON ("approximation", one field per quantity group), and as the attribute "status" of the datasets of the .aimh5
+ * (aim_h5_read_aom_status lists them). Nothing is changed numerically.
+ *
+ * Measured scatter (native RHF, default settings), the only bound there is until there is an estimate:
+ *   - between the quadrature tolerance settings 1e-3, 1e-4 and 1e-5 of the same run (water, methane) a population changes by
+ *     up to 1.5e-2 (1.3e-2 on the symmetric grids), lambda(A) by up to 1.3e-2 and delta(A,B) by up to 1.7e-3;
+ *   - against --symmetry off, which tunes its own grid, the populations differ by 5.4e-4 (water), 1.5e-3 (ammonia) and
+ *     5.8e-3 (methane), lambda(A) by 5.8e-4, 1.6e-3 and 4.7e-3, and delta(A,B) by 3.6e-5 to 5.6e-4;
+ *   - on the same grid, with and without the symmetry reduction of the AOM, they agree to 1e-13. */
+#define AIM_AOM_STATUS "approximate: no error estimate in 0.0.2"
+AIM_API const char *aim_aom_status(void);
+
+/* Per-basin Atomic Overlap Matrix (AOM) & Fermion Localization / Delocalization summary. All of it carries AIM_AOM_STATUS. */
 typedef struct aim_aom_atom_result {
     int32_t atom_index;
     double  N;                     /* basin population N(Omega_A) from AOM trace */
@@ -4523,8 +5187,11 @@ typedef struct aim_gasscf_spec {
     int32_t gas_norb[AIM_GASSCF_MAX_SPACES]; /* active MOs in each GAS shell */
     int32_t cum_min[AIM_GASSCF_MAX_SPACES];  /* cumulative minimum electrons in GAS 0..g */
     int32_t cum_max[AIM_GASSCF_MAX_SPACES];  /* cumulative maximum electrons in GAS 0..g */
-    int32_t max_iterations;                  /* <= 0 selects 40 macroiterations */
-    double  grad_tol;                        /* <= 0 selects 1e-5 Hartree */
+    int32_t max_iterations;                  /* <= 0 selects 200 macroiterations */
+    double  grad_tol;                        /* <= 0 selects 1e-5 Hartree: the largest element of the orbital gradient */
+    int32_t accept_unconverged;              /* 0: a solve whose orbital gradient is still above grad_tol after max_iterations returns
+                                              * NULL (the report says why); nonzero: it returns the wavefunction of the last step, and
+                                              * the report still says converged = 0 and status = AIM_ERR_CONVERGE */
 } aim_gasscf_spec;
 
 typedef struct aim_gasscf_solve_report {
@@ -4543,9 +5210,25 @@ typedef struct aim_gasscf_solve_report {
     double  correlation_energy_ha;
     double  s2_expectation;                  /* exact S(S+1) on spin-pure GASSCF state */
     double  spin_contamination;              /* |s2_expectation - S*(S+1)| (< 1e-10) */
-    double  orbital_grad_max;
+    double  orbital_grad_max;                /* of the orbitals that are returned (the last step's, not the one before) */
+    int32_t status;                          /* AIM_OK; AIM_ERR_CONVERGE: not converged (the numbers above are those of the last step);
+                                              * another code: nothing was solved */
+    char    detail[200];                     /* "" or what status says, in words; aim_last_error_detail() returns the same text */
+    /* What the point group did to the optimization. A symmetry-adapted GASSCF (--symmetry auto, the default) is a CONSTRAINED optimization:
+     * the orbitals carry the irreps of the point group under which the orbital spaces are closed and the step keeps them, so the
+     * result is the best symmetric solution. Where the C1 optimum breaks the symmetry it can be lower (the default space of CH3 by
+     * 2.5 mEh, the triplet O2 CAS(6,6) by 23 mEh); --symmetry off is the unconstrained optimum. */
+    int32_t sym_constrained;                 /* 1: constrained to a point group; 0: a C1 optimization */
+    char    sym_group[16];                   /* the group of the integrals ("C1": none) */
+    char    sym_subgroup[16];                /* the Abelian subgroup whose irreps label the orbitals ("": they are not labelled) */
+    int32_t sym_ops_projected;               /* operations that the orbital step was projected on beyond the labels (0: none) */
+    int32_t sym_ci_dim;                      /* determinants that the CI is solved in (n_det: not reduced) */
+    char    sym_constraint[256];             /* the same in words, e.g. "constrained to D3h (full group projection of the orbital step on 12
+                                              * operations; ...)" or "unconstrained: --symmetry off, a C1 optimization" */
 } aim_gasscf_solve_report;
 
+/* aim_wfn_run_gasscf and aim_wfn_gasscf_from_geometry return NULL when the solve did not converge (unless the specification
+ * accepts it) as well as when it could not be set up; the report's status and detail tell which. */
 AIM_API aim_wfn *aim_wfn_run_gasscf(
     aim_ctx *ctx,
     const aim_wfn *seed_wfn,
@@ -4678,6 +5361,14 @@ typedef struct aim_electric_response_report {
     double  closure_error_charge_deriv;
     double  smallest_rotation_curvature_ha;
     int32_t n_negative_rotation_curvatures;
+    /* A refusal with AIM_ERR_PRECISION because the rotation Hessian has a mode that the data cannot tell from a null mode
+     * (|eigenvalue| not above 1e-8 of the largest) fills smallest_rotation_curvature_ha and names the mode here: the
+     * occupied orbital and the virtual orbital (from 0, the first virtual being 0) with the largest weight in it, its
+     * eigenvalue in hartree and its ratio to the largest eigenvalue. A response that succeeds sets the two indices to -1. */
+    int32_t null_mode_occupied;
+    int32_t null_mode_virtual;
+    double  null_mode_eigenvalue_ha;
+    double  null_mode_ratio;
 } aim_electric_response_report;
 
 AIM_API int32_t aim_eval_electric_response(
@@ -4988,7 +5679,7 @@ AIM_API int32_t aim_eval_nmr_abx_molecule(
  *               (Interactive Web JS, JSON, Publication SVG, Binary ECMA-363 U3D for 3D-PDF)
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -5099,7 +5790,7 @@ AIM_API int32_t aim_scene_export_u3d(
  * aim/crystal.h — Periodic Bloch crystals, automatic k-mesh selector & torus topology
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -5211,7 +5902,7 @@ AIM_API int32_t aim_crystal_integrate_cell_flat(
  * aim/ga_lchem.h — G_{4,4,0} Schwinger-Bader algebra, sector plugins, 15-rung L_chem & MC-AIM
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -5726,7 +6417,13 @@ AIM_API int32_t aim_mc_state_eval_species_ea_coulomb(
     double *energy_out);
 
 /* Expose Gamma_MC = sum_s (m_e/m_s) rho_s^(1) and total mass-weighted kinetic (G_mc, K_mc)
- * as standard thread-safe AIM callbacks for CP search, BK flow, and multipole approx density. */
+ * as standard thread-safe AIM callbacks for CP search, BK flow, and multipole approx density.
+ * The source and the kinetic callback are views of mc, not copies: the user pointer of the source is mc, its center_xyz is
+ * the state's own array and its n_scratch is the state's scratch size. A call that changes the state
+ * (aim_mc_state_attach_electrons_wfn, aim_mc_state_attach_electrons_source, aim_mc_state_add_species_gto,
+ * aim_mc_state_add_species_source) frees that array and builds it again, and may change the scratch size: take the source
+ * and the scratch size of the kinetic callback again after such a call, and do not read the old ones. The same holds
+ * after aim_mc_state_destroy, which frees the array for good. */
 AIM_API int32_t aim_mc_state_as_density_source(
     const aim_mc_state *mc,
     aim_density_source *source_out);
@@ -5783,7 +6480,7 @@ AIM_API int32_t aim_mc_integrate_basins(
  * contracts two-body Coulomb integrals over the large components only.
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -5813,7 +6510,7 @@ typedef struct aim_fci_config {
     double  e_field_au[3];         /* uniform static electric field (Fx, Fy, Fz) */
     double  b_field_au[3];         /* uniform static magnetic induction (Bx, By, Bz) */
     double  gauge_origin_bohr[3];
-    double  c_au;                  /* <= 0 uses 137.035999084 when enable_relativistic == 1; >= 1e7 forces NR limit */
+    double  c_au;                  /* <= 0 uses AIM_C_AU when enable_relativistic == 1; >= 1e7 forces NR limit */
     int32_t clamped_bo;            /* 1 = lab-frame charges; 0 = CM-effective dipole charges. NEO basis sites stay lab-pinned */
     int32_t enable_neo_fci;        /* 1 = quantize Z == 1 nuclei in exact tensor-product NEO-FCI */
     int32_t enable_relativistic;   /* enum aim_fci_relativistic_model */
@@ -5858,7 +6555,7 @@ typedef struct aim_eto_dm_config {
     double  Z_B;                   /* set 0.0 for isolated one-center atom */
     double  mass_A_me;             /* <= 0 uses proton mass for Z=1 */
     double  mass_B_me;             /* <= 0 uses proton mass for Z=1 */
-    double  c_au;                  /* <= 0 uses 137.035999084; >= 1e7 uses c -> inf Pauli limit */
+    double  c_au;                  /* <= 0 uses AIM_C_AU; >= 1e7 uses c -> inf Pauli limit */
     int32_t finite_nucleus;        /* 0 = point nucleus, 1 = Visscher-Dyall Gaussian erf(sqrt(zeta) r)/r */
     int32_t clamped_bo;            /* 1 = clamped nuclei, 0 = CM-frame effective charges + reduced mass */
     int32_t m_max;                 /* <= 0 -> 1 when transverse fields/B nonzero, else 0 */
@@ -5948,6 +6645,17 @@ typedef struct aim_stark_closure_report {
     double  T_elec_ha;
     double  T_nuc_ha;
     double  cusp_slope_ratio;
+    /* A one-electron density that a diffuse basis makes change sign far out has zero surfaces. The zero-flux surface
+     * between the two atoms ends where it meets one, and the regions beyond are not atoms (CONVENTIONS.md, K3 and
+     * Principle 5): their population and responses are reported here and added to the sums of the closure, never
+     * assigned to an atom. All are 0 and u_zero_surface is NaN when the density has no zero surface; alpha_par_outer
+     * is NaN for a multicomponent density. alpha_par_aim_sum is the sum over the two atoms and the outer regions;
+     * alpha_par_ct is the charge transfer between the two atoms, so alpha_par_pol = alpha_par_aim_sum - alpha_par_ct
+     * contains alpha_par_outer. */
+    double  N_outer;           /* electrons in the regions beyond the zero surfaces */
+    double  dN_outer_dFz;      /* their first-order response to F_z */
+    double  alpha_par_outer;   /* their share of alpha_par_aim_sum */
+    double  u_zero_surface;    /* prolate u where the interatomic surface meets a zero surface, else NaN */
 } aim_stark_closure_report;
 
 AIM_API void aim_fci_config_default(aim_fci_config *cfg);
@@ -6134,9 +6842,15 @@ AIM_API int32_t aim_eval_h2p_hd_series(
     const char *neo_basis_name,
     aim_h2p_series_report *out);
 
+/* Constants set of the H2+/HD+ precision benchmark. CODATA2018 is the default: the set of the literature tables
+ * (Korobov et al.) whose frequencies are the benchmark's references, so the comparison with them is meaningful;
+ * CODATA2014 is the set of the earlier tables. CODATA2022 is aim's own set (aim/constants.h): no published reference
+ * frequency exists for it, so nu01_nr_ref_mhz, nu01_korobov_ref_mhz and nu01_diff_korobov_mhz are NaN there. The
+ * command line prints the shift of the fundamental frequency from the set in use to CODATA2022 on a line of its own. */
 typedef enum aim_ion_constants_preset {
     AIM_ION_CONSTANTS_CODATA2018 = 0,
-    AIM_ION_CONSTANTS_CODATA2014 = 1
+    AIM_ION_CONSTANTS_CODATA2014 = 1,
+    AIM_ION_CONSTANTS_CODATA2022 = 2
 } aim_ion_constants_preset;
 
 typedef struct aim_ion_precision_config {
@@ -6312,7 +7026,7 @@ AIM_API int32_t aim_eval_ion_precision_benchmark(
  * aim/rdm.h — Species-labelled dense reduced-density-matrix archive
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 
@@ -6519,7 +7233,7 @@ AIM_API int32_t aim_wfn_rdm_archive_copy(const aim_wfn *wfn, aim_rdm_archive **o
  * AIM_ENABLE_LEGACY_LITERATURE and explicit caller opt-in.
  *
  * Part of the libaim public API (umbrella header: aim.h).
- * Copyright (C) 2026 Eric Brown
+ * Copyright (C) 2026 Eric C. Brown
  * SPDX-License-Identifier: MIT
  */
 

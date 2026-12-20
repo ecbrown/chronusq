@@ -3,9 +3,13 @@ Copyright (C) 2026 Eric C. Brown
 Vendored AIM hosted library (single-file ISO C17 amalgamation), MIT licensed (LICENSE.aim).
 Do not edit aim.c or aim.h here: regenerate them from AIM and replace both files together.
 
-source      AIM release-0.0.2
-commit      4541497e6a024f919663405ce1142a5f230a2757
-generated   build-dev/hosted/aim.{h,c} of that tree, 2026-12-18
-aim.h       sha256 e5500cdfb2d50e0e8b5fcc208a68068a9bc998d8fdfa720a048be83ac5f08bc8
-aim.c       sha256 0e72bf2f5be2692bf3a7c27b1444b18ce36a30fec6234272071af737415c3221
-version     AIM_VERSION 0.0.2
+source      AIM 0.0.4 development candidate
+commit      1480c365108d9b433754bbe24ce642b9a6d54281
+source tag  none (pinned development commit; not the final 0.0.4 release)
+generated   build-0.0.4-dev/hosted/aim.{h,c}, 2026-12-20
+hosted inputs manifest build-0.0.4-dev/hosted/aim_bundle_inputs.txt
+manifest    sha256 4e083cc2e98cf648a6ce8e6b83f493ff1a5aa3e7c42c8bc26114bad66ae82e8c
+aim.h       sha256 781510be79ee99071a1fefdd49b1c32080bf90c0078c9b90770186b05796dcce
+aim.c       sha256 36475c717b3c451abbb29e3be7914dd537c5877b333cddafb64310aed8fa95c6
+LICENSE.aim sha256 6bca793eb61f4efe3a513a03e0e7425c66a05d168228e818829e983a825afb17
+version     AIM_VERSION 0.0.4
