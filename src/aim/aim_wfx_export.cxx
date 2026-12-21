@@ -1182,8 +1182,8 @@ std::string nativeEnergyWithholdReason(
 template <typename MatsT, typename IntsT>
 NativeEnergyManifest scfEnergyManifest(
     SingleSlater<MatsT, IntsT> &ss, WavefunctionSnapshot &snap, const ExportMetadata &meta) {
-  snap.twoElectronApproximations =
-      describeTwoElectronApproximations<IntsT>(ss.aoints_ ? ss.aoints_->TPI : nullptr);
+  recordTwoElectronApproximationProvenance<IntsT>(
+      snap, ss.aoints_ ? ss.aoints_->TPI : nullptr);
   NativeEnergyManifest m;
   m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta);
   if (!m.withheldReason.empty()) return m;
@@ -1235,9 +1235,15 @@ template <typename MatsT, typename IntsT>
 void attachCorrelatedEnergyManifest(
     WavefunctionSnapshot &snap, MCWaveFunction<MatsT, IntsT> &mcwfn, const ExportMetadata &meta,
     const std::string &densityKind) {
+  auto &reference = mcwfn.reference();
+  recordTwoElectronApproximationProvenance<IntsT>(
+      snap, reference.aoints_ ? reference.aoints_->TPI : nullptr);
   snap.nativeEnergy = NativeEnergyManifest{};
-  auto withhold = [&snap](const std::string &why) { snap.nativeEnergy.withheldReason = why; };
-  if (const std::string why = nativeEnergyWithholdReason(mcwfn.reference(), snap, meta); !why.empty())
+  auto withhold = [&snap, &reference](const std::string &why) {
+    withholdCorrelatedEnergyManifest<IntsT>(
+        snap, reference.aoints_ ? reference.aoints_->TPI : nullptr, why);
+  };
+  if (const std::string why = nativeEnergyWithholdReason(reference, snap, meta); !why.empty())
     return withhold(why);
   if (snap.selectedStateId < 0 || !mcwfn.StateEnergy ||
       static_cast<size_t>(snap.selectedStateId) >= mcwfn.StateEnergy->size())
@@ -1249,7 +1255,7 @@ void attachCorrelatedEnergyManifest(
   if (!correlatedOneElectronEnergy(mcwfn, root, e1))
     return withhold("the one-electron energy of the selected root could not be evaluated");
   const double total = mcwfn.StateEnergy->at(root);
-  const double nuclear = mcwfn.reference().molecule().nucRepEnergy;
+  const double nuclear = reference.molecule().nucRepEnergy;
   snap.nativeEnergy = makeNativeEnergyManifest(
       densityKind + "_ROOT_" + std::to_string(root),
       {{"nuclear_repulsion", nuclear},
@@ -2013,9 +2019,10 @@ void populatePostHFTyped(
   rebuildCorrelatedStateCatalog(snap, meta, kind, posthf.NStates, &posthf.StateEnergy,
                                 posthf.SAWeight, posthf.StateAverage,
                                 posthf.SSqState, posthf.SExpectState);
-  snap.nativeEnergy = NativeEnergyManifest{};
-  snap.nativeEnergy.withheldReason =
-      "[CI] root: the reference determinant's energy terms do not describe a correlated root";
+  auto &reference = *posthf.reference();
+  withholdCorrelatedEnergyManifest<IntsT>(
+      snap, reference.aoints_ ? reference.aoints_->TPI : nullptr,
+      "[CI] root: the reference determinant's energy terms do not describe a correlated root");
   /* finalizeStateRdmLinks verifies the retained MO map and the exact
    * inactive-plus-active reconstruction before publishing pair availability. */
   if (posthf.reference() && posthf.reference()->nC == 2) {

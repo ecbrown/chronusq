@@ -208,6 +208,24 @@ std::vector<TwoElectronApproximationRecord> describeTwoElectronApproximations(
   return records;
 }
 
+/* Refresh the state-level provenance from the TPI object that supplies the exported state's
+ * reference operator. Correlated exporters call this at their own manifest boundary instead of
+ * relying on the preceding reference-SCF export having populated the snapshot as a side effect. */
+template <typename IntsT>
+void recordTwoElectronApproximationProvenance(
+    WavefunctionSnapshot &snap, const std::shared_ptr<TwoPInts<IntsT>> &tpi) {
+  snap.twoElectronApproximations = describeTwoElectronApproximations(tpi);
+}
+
+template <typename IntsT>
+void withholdCorrelatedEnergyManifest(
+    WavefunctionSnapshot &snap, const std::shared_ptr<TwoPInts<IntsT>> &tpi,
+    const std::string &reason) {
+  recordTwoElectronApproximationProvenance(snap, tpi);
+  snap.nativeEnergy = NativeEnergyManifest{};
+  snap.nativeEnergy.withheldReason = reason;
+}
+
 /* Why the one-electron operator of this SCF is not kinetic energy plus nuclear attraction (what a
  * consumer evaluating the one-electron energy assumes), or an empty string when it is. */
 inline std::string nonStandardOneElectronOperator(const HamiltonianOptions &h) {

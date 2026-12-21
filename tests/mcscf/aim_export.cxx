@@ -918,6 +918,30 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_fac
   EXPECT_TRUE(describeTwoElectronApproximations(exactTPI).empty());
 }
 
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION,
+     correlated_withheld_energy_keeps_reference_runtime_provenance) {
+  auto cd = std::make_shared<ChronusQ::InCoreCholeskyRIERI<double>>(
+      1, 1.0e-4, ChronusQ::CHOLESKY_ALG::SPAN_FACTOR_REUSE);
+  std::shared_ptr<ChronusQ::TwoPInts<double>> tpi = cd;
+  auto snap = makeSparseStateSnapshot();
+  withholdCorrelatedEnergyManifest(
+      snap, tpi, "RI/Cholesky two-electron integrals: correlated root terms are withheld");
+
+  ASSERT_EQ(snap.twoElectronApproximations.size(), 1u);
+  EXPECT_EQ(snap.twoElectronApproximations[0].method, "CD_SPAN_FACTOR_REUSE");
+  EXPECT_EQ(snap.twoElectronApproximations[0].auxiliaryBasis, "NONE");
+  EXPECT_EQ(snap.nativeEnergy.withheldReason,
+            "RI/Cholesky two-electron integrals: correlated root terms are withheld");
+
+#if defined(CQ_ENABLE_AIM_WFX)
+  const std::string wfx = formatWfxString(snap);
+  ASSERT_EQ(countTag(wfx, "<AIM Two-Electron Approximation>"), 1u);
+  EXPECT_NE(wfx.find(" METHOD CD_SPAN_FACTOR_REUSE\n AUXILIARY_BASIS NONE\n"),
+            std::string::npos);
+  EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
+#endif
+}
+
 #if defined(CQ_ENABLE_AIM_H5)
 namespace {
 
@@ -1060,6 +1084,39 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, writes_matching_runtime_declaration_
   EXPECT_EQ(methods[0], "DF");
   EXPECT_EQ(auxiliaryBases[0], "cc-pVDZ-RIFIT");
   EXPECT_EQ(robust[0], 1);
+  EXPECT_EQ(H5Lexists(system.id, "native_energy_terms", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION,
+     correlated_withheld_energy_keeps_reference_runtime_provenance_in_aimh5) {
+  const std::string path = (std::filesystem::current_path() /
+      "aim_export_correlated_two_electron_approximation.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto cd = std::make_shared<ChronusQ::InCoreCholeskyRIERI<double>>(
+      1, 1.0e-4, ChronusQ::CHOLESKY_ALG::SPAN_FACTOR_REUSE);
+  std::shared_ptr<ChronusQ::TwoPInts<double>> tpi = cd;
+  auto snap = makeSparseStateSnapshot();
+  withholdCorrelatedEnergyManifest(
+      snap, tpi, "RI/Cholesky two-electron integrals: correlated root terms are withheld");
+  ASSERT_TRUE(writeH5File(path, snap));
+
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(system.id, 0);
+  H5Handle approximation(
+      H5Gopen2(system.id, "two_electron_approximation", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(approximation.id, 0);
+  std::vector<std::string> methods, auxiliaryBases;
+  ASSERT_TRUE(readH5Strings(approximation.id, "method", methods));
+  ASSERT_TRUE(readH5Strings(approximation.id, "auxiliary_basis", auxiliaryBases));
+  ASSERT_EQ(methods.size(), 1u);
+  ASSERT_EQ(auxiliaryBases.size(), 1u);
+  EXPECT_EQ(methods[0], "CD_SPAN_FACTOR_REUSE");
+  EXPECT_EQ(auxiliaryBases[0], "NONE");
   EXPECT_EQ(H5Lexists(system.id, "native_energy_terms", H5P_DEFAULT), 0);
 }
 
