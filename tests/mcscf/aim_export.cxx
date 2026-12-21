@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <memmanager.hpp>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -912,6 +913,9 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_fac
   EXPECT_EQ(cdRecord[0].auxiliaryBasis, "NONE");
   EXPECT_EQ(cdRecord[0].robust, -1);
 
+  // This exporter-only test does not pass through the normal input path that
+  // initializes CQMemManager before constructing in-core integrals.
+  ChronusQ::CQMemManager::get().initialize(ChronusQ::CQMemBackendType::OS_DIRECT);
   auto exact = std::make_shared<ChronusQ::InCore4indexTPI<double>>(1);
   std::shared_ptr<ChronusQ::TwoPInts<double>> exactTPI = exact;
   EXPECT_FALSE(usesApproximateTwoElectronIntegrals(exactTPI));
