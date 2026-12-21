@@ -356,11 +356,11 @@ namespace ChronusQ {
 
     // Create all the temp storage for saving the mol object
     auto atomNums = cqmatrix::NDArray<size_t>({nAtoms});
-    auto nucCharges = cqmatrix::NDArray<size_t>({nAtoms});
+    auto nucCharges = cqmatrix::NDArray<double>({nAtoms});
     auto massNums = cqmatrix::NDArray<size_t>({nAtoms});
-    auto atomMass = cqmatrix::NDArray<size_t>({nAtoms});
-    auto slatRads = cqmatrix::NDArray<size_t>({nAtoms});
-    auto atomCords = cqmatrix::NDArray<size_t>({nAtoms, 3});
+    auto atomMass = cqmatrix::NDArray<double>({nAtoms});
+    auto slatRads = cqmatrix::NDArray<double>({nAtoms});
+    auto atomCords = cqmatrix::NDArray<double>({nAtoms, 3});
 
     for (size_t i = 0ul; i < nAtoms; i++) {
       atomNums(i) = atoms[i].atomicNumber;
@@ -372,11 +372,11 @@ namespace ChronusQ {
     }
 
     savfile.safeWriteData(prefix + "ATOMICNUMBERS", atomNums.pointer(), {nAtoms});
-    savfile.safeWriteData(prefix + "NUCLEARCHARGES", nucCharges.pointer(), {nAtoms});
+    savfile.safeWriteData(prefix + "NUCLEARCHARGES", nucCharges.pointer(), {nAtoms}, true);
     savfile.safeWriteData(prefix + "MASSNUMBERS", massNums.pointer(), {nAtoms});
-    savfile.safeWriteData(prefix + "ATOMICMASS", atomMass.pointer(), {nAtoms});
-    savfile.safeWriteData(prefix + "SLATERRADIUS", slatRads.pointer(), {nAtoms});
-    savfile.safeWriteData(prefix + "COORDINATES", atomCords.pointer(), {nAtoms, 3});
+    savfile.safeWriteData(prefix + "ATOMICMASS", atomMass.pointer(), {nAtoms}, true);
+    savfile.safeWriteData(prefix + "SLATERRADIUS", slatRads.pointer(), {nAtoms}, true);
+    savfile.safeWriteData(prefix + "COORDINATES", atomCords.pointer(), {nAtoms, 3}, true);
 
   }
   

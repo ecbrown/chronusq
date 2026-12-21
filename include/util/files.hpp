@@ -122,19 +122,20 @@ namespace cqmatrix {
       /**
        *
        @brief Safely find or recreate a dataset with given name and dimensions.
-       *        If the dataset exists and has the correct dimensions, it is returned.
-       *        If it exists but has different dimensions, it is deleted and recreated.
+       *        If requested, a dataset with a different type is also recreated.
        *        If it does not exist, it is created.
        *
        * @tparam T The data type of the dataset.
        * @param name The name of the dataset.
        * @param dims The desired dimensions of the dataset.
+       * @param recreateOnTypeMismatch Whether to recreate a same-shaped dataset with a different type.
        * @return HighFive::DataSet The found or newly created dataset.
        */
       template <typename T>
       HighFive::DataSet safeFindOrRecreate(
           const std::string& name,
-          const std::vector<size_t>& dims
+          const std::vector<size_t>& dims,
+          bool recreateOnTypeMismatch = false
       ) {
         HighFive::File file(fName_, HighFive::File::OpenOrCreate);
 
@@ -145,7 +146,10 @@ namespace cqmatrix {
 
         HighFive::DataSet dset = file.getDataSet(name);
 
-        if (dset.getDimensions() == dims) {
+        const bool dimensionsMatch = dset.getDimensions() == dims;
+        const bool typeMatches = !recreateOnTypeMismatch ||
+            dset.getDataType() == HighFive::create_and_check_datatype<T>();
+        if (dimensionsMatch && typeMatches) {
           return dset;
         }
 
@@ -268,7 +272,8 @@ namespace cqmatrix {
 
       template <typename T>
       void safeWriteData(const std::string &dataSet, T* data,
-        const std::vector<size_t> &dims) {
+        const std::vector<size_t> &dims,
+        bool recreateOnTypeMismatch = false) {
         #ifdef DEBUG_HDF5
           std::cout << "In safeWriteData: " << std::endl;
            std::cout << "dataSet" << std::endl;
@@ -279,7 +284,8 @@ namespace cqmatrix {
             }
             std::cout << std::endl;
         #endif
-          HighFive::DataSet dataset = safeFindOrRecreate<T>(dataSet, dims);
+          HighFive::DataSet dataset = safeFindOrRecreate<T>(
+              dataSet, dims, recreateOnTypeMismatch);
           dataset.write_raw(data);
       };
 
