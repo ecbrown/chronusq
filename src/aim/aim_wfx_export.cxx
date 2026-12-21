@@ -215,6 +215,40 @@ void appendDataStatus(StateIdentityRecord &record, const std::string &status) {
   }
 }
 
+void prioritizeDataStatus(StateIdentityRecord &record, const std::string &status) {
+  if (status.empty() || record.dataStatus.find(status) != std::string::npos) return;
+  const std::string previous = record.dataStatus;
+  record.dataStatus.clear();
+  appendDataStatus(record, status);
+  if (previous.empty()) return;
+  if (record.dataStatus.size() + 2u + previous.size() <= kStateTextMax) {
+    record.dataStatus += "; " + previous;
+    return;
+  }
+
+  const std::string omitted = "additional state details omitted";
+  const std::string omissionWithSeparator = "; " + omitted;
+  const bool previousHadOmission = previous == omitted ||
+      (previous.size() >= omissionWithSeparator.size() &&
+       previous.compare(previous.size() - omissionWithSeparator.size(), omissionWithSeparator.size(),
+                        omissionWithSeparator) == 0);
+  std::string previousDetails = previous;
+  if (previous == omitted)
+    previousDetails.clear();
+  else if (previousHadOmission)
+    previousDetails.resize(previous.size() - omissionWithSeparator.size());
+
+  /* Keep complete earlier notes that fit, then record the omission explicitly. */
+  const size_t previousBudget = kStateTextMax - record.dataStatus.size() - 4u - omitted.size();
+  size_t previousLength = previousDetails.size();
+  if (previousLength > previousBudget) {
+    const size_t separator = previousDetails.rfind("; ", previousBudget);
+    previousLength = separator == std::string::npos ? 0u : separator;
+  }
+  if (previousLength != 0u) record.dataStatus += "; " + previousDetails.substr(0, previousLength);
+  record.dataStatus += omissionWithSeparator;
+}
+
 std::string correlatedDensityKind(const ExportMetadata &meta) {
   if (meta.densityKind.empty() || meta.densityKind == "MCSCF") return "CI_UNRELAXED";
   return meta.densityKind;
@@ -2530,6 +2564,22 @@ void autoExportMCWaveFunction(
   // diagonalization is the part that can still be unconverged here.
   meta.sourceCalculationConverged = mcwfn.CIConverged;
   auto snap = extractSnapshotFromMCWaveFunction(mcwfn, pert, meta);
+  /* MCSCF::run prints its footer before this post-run auto export. For 2c states,
+   * MCWaveFunction::printMOInfo clears the reference EPS1 array first; keep the
+   * format-required numeric fields unchanged and identify the zero placeholders. */
+  const bool selectedTwoComponentCi = mcwfn.getnC() == 2 &&
+      std::any_of(snap.stateIdentities.begin(), snap.stateIdentities.end(),
+                  [](const StateIdentityRecord &state) {
+                    return state.selected && state.densityKind == "CI_UNRELAXED";
+                  });
+  const bool spinorEnergiesClearedByMCSCFPrint = selectedTwoComponentCi && !snap.spinorEnergies.empty() &&
+      std::all_of(snap.spinorEnergies.begin(), snap.spinorEnergies.end(),
+                  [](double energy) { return energy == 0.0; });
+  if (spinorEnergiesClearedByMCSCFPrint) {
+    for (auto &state : snap.stateIdentities)
+      if (state.selected && state.densityKind == "CI_UNRELAXED")
+        prioritizeDataStatus(state, "spinor energy zeros = unavailable");
+  }
   reportWithheldNativeData(snap, meta);
   std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
