@@ -130,6 +130,9 @@ int main(int argc, char **argv) {
   if (smpValue != nullptr)
     ChronusQ::SetNumThreads(static_cast<size_t>(smpThreads));
   ChronusQ::SetLAThreads(static_cast<size_t>(laThreads));
+  if (smpValue != nullptr || laValue != nullptr)
+    std::cout << "ChronusQ test threads: OpenMP=" << ChronusQ::GetNumThreads()
+              << " BLAS=" << ChronusQ::GetLAThreads() << std::endl;
 
 #if defined(_CQ_GENERATE_TESTS) && defined(CQ_FUNC_TEST)
   // Register contraction environment
