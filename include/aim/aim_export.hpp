@@ -65,7 +65,7 @@ namespace ChronusQ {
       std::vector<int32_t> angularMomentum;         // [nShells]
       std::vector<int32_t> isCartesian;             // [nShells], 0 spherical, 1 Cartesian
       std::vector<int32_t> groupIndex;              // [nShells], repeated per native general contraction
-      std::vector<int32_t> coefficientsAreNormalized; // [nShells], libint2 normalized shell coefficients
+      std::vector<int32_t> coefficientsAreNormalized; // [nShells], zero: Libint2 coeffs already include primitive norms
       std::vector<int32_t> primitiveOffsets;        // [nShells + 1]
       std::vector<double> exponents;                // [nPrimitives]
       std::vector<double> contractionCoefficients;  // [nPrimitives]

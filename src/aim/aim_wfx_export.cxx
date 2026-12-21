@@ -868,7 +868,10 @@ UnfoldedBasisData unfoldBasis(const Molecule &mol, const BasisSet &basis, bool b
       data.largeShells.angularMomentum.push_back(L);
       data.largeShells.isCartesian.push_back(contraction.pure ? 0 : 1);
       data.largeShells.groupIndex.push_back(static_cast<int32_t>(shellIdx));
-      data.largeShells.coefficientsAreNormalized.push_back(1);
+      // Libint2::Shell embeds primitive radial normalization in contr.coeff
+      // during construction. AIM's contracted-shell evaluator applies that
+      // factor when this flag is 1, so zero prevents applying it twice.
+      data.largeShells.coefficientsAreNormalized.push_back(0);
       for (size_t k = 0; k < sh.alpha.size(); ++k) {
         data.largeShells.exponents.push_back(sh.alpha[k]);
         data.largeShells.contractionCoefficients.push_back(contraction.coeff[k]);
