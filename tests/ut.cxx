@@ -28,6 +28,9 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#if defined(CHRONUSQ_TEST_USE_MKL)
+#include <mkl_service.h>
+#endif
 // Workaround to intel compiler bug that breaks libint ERIs
 #if !LIBINT2_CONSTEXPR_STATICS
   #include <libint2/statics_definition.h>
@@ -130,9 +133,19 @@ int main(int argc, char **argv) {
   if (smpValue != nullptr)
     ChronusQ::SetNumThreads(static_cast<size_t>(smpThreads));
   ChronusQ::SetLAThreads(static_cast<size_t>(laThreads));
-  if (smpValue != nullptr || laValue != nullptr)
+  if (smpValue != nullptr || laValue != nullptr) {
+#if defined(CHRONUSQ_TEST_USE_MKL)
+    mkl_set_num_threads(laThreads);
+    std::cout << "ChronusQ test threads: OpenMP=" << ChronusQ::GetNumThreads()
+              << " BLAS=" << mkl_get_max_threads() << std::endl;
+#elif defined(_CQ_OPENBLAS)
     std::cout << "ChronusQ test threads: OpenMP=" << ChronusQ::GetNumThreads()
               << " BLAS=" << ChronusQ::GetLAThreads() << std::endl;
+#else
+    std::cout << "ChronusQ test threads: OpenMP=" << ChronusQ::GetNumThreads()
+              << " BLAS=unreported" << std::endl;
+#endif
+  }
 
 #if defined(_CQ_GENERATE_TESTS) && defined(CQ_FUNC_TEST)
   // Register contraction environment

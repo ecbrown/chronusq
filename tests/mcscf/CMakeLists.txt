@@ -36,6 +36,10 @@ target_include_directories(mcscftest PUBLIC ${MCSCF_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(mcscftest PUBLIC cq)
 target_link_libraries(mcscftest PUBLIC gtest)
+if(CQ_AIM_MKL_CBLAS_INCLUDE_DIR AND BLAS_LIBRARIES MATCHES "[Mm][Kk][Ll]")
+  target_include_directories(mcscftest PRIVATE "${CQ_AIM_MKL_CBLAS_INCLUDE_DIR}")
+  target_compile_definitions(mcscftest PRIVATE CHRONUSQ_TEST_USE_MKL=1)
+endif()
 
 # Generate directories
 file(MAKE_DIRECTORY ${MCSCF_TEST_BINARY_ROOT}/serial/cas)
