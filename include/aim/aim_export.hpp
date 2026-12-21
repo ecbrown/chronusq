@@ -350,6 +350,8 @@ namespace ChronusQ {
        * convergence stays false unless the host reports it. */
       bool sourceCalculationCompleted = false;
       bool sourceCalculationConverged = false;
+      /* True when SCF/ALG=SKIP left the supplied orbitals or density as an initial guess. */
+      bool sourceCalculationSkipped = false;
     };
 
     int32_t lxyzToKeithType(int32_t lx, int32_t ly, int32_t lz);
@@ -420,6 +422,12 @@ namespace ChronusQ {
                                 const std::string &stem, bool isTDFrame = false,
                                 double timeAU = 0.0, int32_t timeStepIndex = 0,
                                 bool sourceCalculationConverged = false);
+
+    /* A skipped SCF produces a usable initial guess, not a stationary converged state. */
+    inline constexpr bool singleSlaterExportConverged(bool driverReportedConverged,
+                                                       bool scfWasSkipped) noexcept {
+      return driverReportedConverged && !scfWasSkipped;
+    }
 
     void autoExportMCWaveFunction(MCWaveFunctionBase &mcwfn, const EMPerturbation &pert,
                                   const std::string &stem, const std::string &densityKind = "");

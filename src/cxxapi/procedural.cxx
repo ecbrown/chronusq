@@ -515,8 +515,11 @@ namespace ChronusQ {
             conventionalSCF->run(emPert);
             if(cube) ss->runCube(cubes);
 #if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
-            /* ConventionalSCFNew::run raises on non-convergence and returns only for a converged state. */
-            aim::autoExportSingleSlater(*ss, emPert, inFileName, false, 0.0, 0, true);
+            /* ConventionalSCFNew::run raises on iterative non-convergence; SKIP only preserves a guess. */
+            const bool scfWasSkipped = ss->scfControls.scfAlg == _SKIP_SCF;
+            aim::autoExportSingleSlater(
+                *ss, emPert, inFileName, false, 0.0, 0,
+                aim::singleSlaterExportConverged(true, scfWasSkipped));
 #endif
           }
         }

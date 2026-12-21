@@ -408,15 +408,20 @@ void appendPrimaryStateIdentity(WavefunctionSnapshot &snap, const ExportMetadata
   if (!meta.sourceCalculationCompleted)
     appendDataStatus(record, "source calculation completion was not asserted; state remains unresolved");
   if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
-  else if (record.solved && !record.converged)
-    appendDataStatus(record, "ChronusQ convergence status was not supplied to the AIM exporter");
+  if (meta.sourceCalculationSkipped) {
+    record.dataStatus = "SCF skipped; exported density is an initial guess, not a stationary state";
+  } else if (record.solved && !record.converged) {
+    appendDataStatus(record, "source calculation convergence was not established");
+  }
   record.symmetry = "UNKNOWN";
-  appendDataStatus(record, "point-group adaptation is not used; irrep label is unavailable from ChronusQ");
-  appendDataStatus(record, "ChronusQ primary single-Slater state has no separate native root index");
-  if (!record.hasMultiplicity)
-    appendDataStatus(record, "spin multiplicity unresolved: no scalar-spin state metadata");
-  if (!record.hasSpinProjection)
-    appendDataStatus(record, "spin projection unresolved: no scalar-spin state metadata");
+  if (!meta.sourceCalculationSkipped) {
+    appendDataStatus(record, "point-group adaptation is not used; irrep label is unavailable from ChronusQ");
+    appendDataStatus(record, "ChronusQ primary single-Slater state has no separate native root index");
+    if (!record.hasMultiplicity)
+      appendDataStatus(record, "spin multiplicity unresolved: no scalar-spin state metadata");
+    if (!record.hasSpinProjection)
+      appendDataStatus(record, "spin projection unresolved: no scalar-spin state metadata");
+  }
   snap.selectedStateId = record.selected ? 0 : -1;
   appendStateIdentity(snap, std::move(record));
 }
@@ -2486,7 +2491,9 @@ void autoExportSingleSlater(
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
   meta.sourceCalculationCompleted = true;
-  meta.sourceCalculationConverged = sourceCalculationConverged;
+  meta.sourceCalculationSkipped = !isTDFrame && ss.scfControls.scfAlg == _SKIP_SCF;
+  meta.sourceCalculationConverged =
+      singleSlaterExportConverged(sourceCalculationConverged, meta.sourceCalculationSkipped);
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);
   if (meta.sourceCalculationCompleted && meta.sourceCalculationConverged && !isTDFrame &&
       dynamic_cast<MultiParticleSSBase *>(&ss) == nullptr &&

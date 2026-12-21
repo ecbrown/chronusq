@@ -1185,4 +1185,65 @@ TEST(AIM_EXPORT_SCF_CONVERGENCE, writes_the_declared_stationary_density_criterio
   EXPECT_DOUBLE_EQ(scfConvergence, 1.0e-7);
 #endif
 }
+
+TEST(AIM_EXPORT_SCF_CONVERGENCE, skip_is_not_stationary_even_when_the_driver_returns) {
+  EXPECT_FALSE(singleSlaterExportConverged(true, true));
+  EXPECT_TRUE(singleSlaterExportConverged(true, false));
+  EXPECT_FALSE(singleSlaterExportConverged(false, false));
+}
+
+TEST(AIM_EXPORT_SCF_CONVERGENCE, writes_a_skipped_guess_as_nonstationary_without_scf_tolerance) {
+  auto snap = makeSparseStateSnapshot();
+  ASSERT_GE(snap.selectedStateId, 0);
+  ASSERT_LT(snap.selectedStateId, static_cast<int64_t>(snap.stateIdentities.size()));
+  auto &selected = snap.stateIdentities[static_cast<size_t>(snap.selectedStateId)];
+  selected.solved = true;
+  selected.converged = false;
+  selected.dataStatus = "SCF skipped; exported density is an initial guess, not a stationary state";
+  snap.hasScfDensityConvergence = false;
+
+#if defined(CQ_ENABLE_AIM_WFX)
+  const std::string wfxPath =
+      (std::filesystem::current_path() / "aim_export_scf_skipped_guess.wfx").string();
+  std::error_code wfxRemoveError;
+  std::filesystem::remove(wfxPath, wfxRemoveError);
+  RemoveAtExit wfxCleanup{wfxPath};
+  ASSERT_TRUE(writeWfxFile(wfxPath, snap));
+  std::ifstream wfxInput(wfxPath);
+  ASSERT_TRUE(wfxInput.good());
+  std::ostringstream wfxText;
+  wfxText << wfxInput.rdbuf();
+  const std::string record = stateRecord(wfxText.str(), snap.selectedStateId);
+  ASSERT_FALSE(record.empty());
+  EXPECT_NE(record.find("<AIM State Solved>\n 1"), std::string::npos);
+  EXPECT_NE(record.find("<AIM State Converged>\n 0"), std::string::npos);
+  EXPECT_NE(record.find("SCF skipped; exported density is an initial guess, not a stationary state"),
+            std::string::npos);
+  EXPECT_EQ(wfxText.str().find("<AIM SCF Density Convergence>"), std::string::npos);
+#endif
+
+#if defined(CQ_ENABLE_AIM_H5)
+  const std::string h5Path =
+      (std::filesystem::current_path() / "aim_export_scf_skipped_guess.aimh5").string();
+  std::error_code h5RemoveError;
+  std::filesystem::remove(h5Path, h5RemoveError);
+  RemoveAtExit h5Cleanup{h5Path};
+  ASSERT_TRUE(writeH5File(h5Path, snap));
+  H5Handle file(H5Fopen(h5Path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle state(H5Gopen2(file.id,
+      "/rdm/state_catalog/state_00000000000000000001", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(state.id, 0);
+  int32_t solved = 0, converged = 1;
+  std::string status;
+  ASSERT_TRUE(readH5Scalar(state.id, "solved", H5T_NATIVE_INT32, solved));
+  ASSERT_TRUE(readH5Scalar(state.id, "converged", H5T_NATIVE_INT32, converged));
+  ASSERT_TRUE(readH5String(state.id, "data_status", status));
+  EXPECT_EQ(solved, 1);
+  EXPECT_EQ(converged, 0);
+  EXPECT_NE(status.find("SCF skipped; exported density is an initial guess, not a stationary state"),
+            std::string::npos);
+  EXPECT_EQ(H5Lexists(file.id, "/system/scf_density_convergence", H5P_DEFAULT), 0);
+#endif
+}
 #endif
