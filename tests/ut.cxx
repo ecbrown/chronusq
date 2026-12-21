@@ -23,6 +23,11 @@
  */
 #include <cxxapi/boilerplate.hpp>
 #include <physcon.hpp>
+
+#include <cerrno>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
 // Workaround to intel compiler bug that breaks libint ERIs
 #if !LIBINT2_CONSTEXPR_STATICS
   #include <libint2/statics_definition.h>
@@ -60,10 +65,71 @@ struct PhysicalConstantsReset : public ::testing::EmptyTestEventListener {
 
 };
 
+namespace {
+
+bool parseTestThreadCount(const char *name, const char *text, int &count) {
+
+  if (text == nullptr || *text == '\0') {
+    std::cerr << "Invalid " << name
+              << ": expected a base-10 integer in [1, INT_MAX]."
+              << std::endl;
+    return false;
+  }
+
+  for (const char *digit = text; *digit != '\0'; ++digit) {
+    if (*digit < '0' || *digit > '9') {
+      std::cerr << "Invalid " << name << "='" << text
+                << "': expected a base-10 integer in [1, INT_MAX]."
+                << std::endl;
+      return false;
+    }
+  }
+
+  errno = 0;
+  char *end = nullptr;
+  const unsigned long parsed = std::strtoul(text, &end, 10);
+  if (errno == ERANGE || end == text || *end != '\0' || parsed == 0 ||
+      parsed > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+    std::cerr << "Invalid " << name << "='" << text
+              << "': expected a base-10 integer in [1, INT_MAX]."
+              << std::endl;
+    return false;
+  }
+
+  count = static_cast<int>(parsed);
+  return true;
+}
+
+} // namespace
+
 int main(int argc, char **argv) {
+
+  // CHRONUSQ_TEST_THREADS overrides scalar OMP_NUM_THREADS for test jobs.
+  // With both unset, initialize() retains its serial default of one thread.
+  const char *smpValue = std::getenv("CHRONUSQ_TEST_THREADS");
+  const char *smpName = "CHRONUSQ_TEST_THREADS";
+  if (smpValue == nullptr) {
+    smpValue = std::getenv("OMP_NUM_THREADS");
+    smpName = "OMP_NUM_THREADS";
+  }
+
+  const char *laValue = std::getenv("CHRONUSQ_TEST_BLAS_THREADS");
+  int smpThreads = 1;
+  int laThreads = 1;
+  if (smpValue != nullptr && !parseTestThreadCount(smpName, smpValue, smpThreads))
+    return EXIT_FAILURE;
+  if (laValue != nullptr &&
+      !parseTestThreadCount("CHRONUSQ_TEST_BLAS_THREADS", laValue, laThreads))
+    return EXIT_FAILURE;
 
   // Call CQ::initialize only once
   ChronusQ::initialize();
+
+  // Keep the upstream serial default unless a test-thread override is explicit.
+  // Set BLAS independently because SetNumThreads also changes the BLAS pool.
+  if (smpValue != nullptr)
+    ChronusQ::SetNumThreads(static_cast<size_t>(smpThreads));
+  ChronusQ::SetLAThreads(static_cast<size_t>(laThreads));
 
 #if defined(_CQ_GENERATE_TESTS) && defined(CQ_FUNC_TEST)
   // Register contraction environment
