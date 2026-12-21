@@ -34,6 +34,13 @@ configure_file(
 #find_package( GTest REQUIRED )
 include( HandleGTest )
 
+function(cq_enable_mkl_test_thread_query target)
+  if(CQ_AIM_MKL_CBLAS_INCLUDE_DIR AND BLAS_LIBRARIES MATCHES "[Mm][Kk][Ll]")
+    target_include_directories(${target} PRIVATE "${CQ_AIM_MKL_CBLAS_INCLUDE_DIR}")
+    target_compile_definitions(${target} PRIVATE CHRONUSQ_TEST_USE_MKL=1)
+  endif()
+endfunction()
+
 add_subdirectory(scf)
 add_subdirectory(mp)
 add_subdirectory(rt)

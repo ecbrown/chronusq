@@ -33,6 +33,7 @@ target_include_directories(dasscftest PUBLIC ${DASSCF_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(dasscftest PUBLIC cq)
 target_link_libraries(dasscftest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(dasscftest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${DASSCF_TEST_BINARY_ROOT}/serial/cas)

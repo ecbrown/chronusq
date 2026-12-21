@@ -33,6 +33,7 @@ target_include_directories(mptest PUBLIC ${MP_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(mptest PUBLIC cq)
 target_link_libraries(mptest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(mptest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${MP_TEST_BINARY_ROOT}/serial/mp2)

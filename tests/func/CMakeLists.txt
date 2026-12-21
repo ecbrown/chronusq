@@ -34,6 +34,7 @@ target_include_directories(functest_objs PUBLIC ${FUNC_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(functest_objs PUBLIC cq)
 target_link_libraries(functest_objs PUBLIC gtest)
+cq_enable_mkl_test_thread_query(functest_objs)
 
 add_executable(functest $<TARGET_OBJECTS:functest_objs>)
 target_link_libraries(functest PUBLIC functest_objs)

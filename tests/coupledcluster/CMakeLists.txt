@@ -33,6 +33,7 @@ target_include_directories(cctest PUBLIC ${CC_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(cctest PUBLIC cq)
 target_link_libraries(cctest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(cctest)
 
 file(MAKE_DIRECTORY ${CC_TEST_BINARY_ROOT}/serial/ccsd)
 file(MAKE_DIRECTORY ${CC_TEST_BINARY_ROOT}/serial/rccsd)

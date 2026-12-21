@@ -33,6 +33,7 @@ target_include_directories(pttest PUBLIC ${PT_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(pttest PUBLIC cq)
 target_link_libraries(pttest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(pttest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${PT_TEST_BINARY_ROOT}/serial)

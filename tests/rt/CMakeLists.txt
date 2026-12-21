@@ -32,6 +32,7 @@ target_include_directories(rttest PUBLIC ${RT_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(rttest PUBLIC cq)
 target_link_libraries(rttest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(rttest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${RT_TEST_BINARY_ROOT}/serial/rrt)
@@ -77,6 +78,7 @@ target_include_directories(tdci_machinery PUBLIC ${RT_TEST_SOURCE_ROOT}
 
 target_link_libraries(tdci_machinery PUBLIC cq)
 target_link_libraries(tdci_machinery PUBLIC gtest)
+cq_enable_mkl_test_thread_query(tdci_machinery)
 
 add_cq_test(TDCI_MACHINERY tdci_machinery "TDCI_MACHINERY.*")
 

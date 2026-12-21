@@ -32,6 +32,7 @@ target_include_directories(dynamicstest_objs PUBLIC ${DYNAMICS_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(dynamicstest_objs PUBLIC cq)
 target_link_libraries(dynamicstest_objs PUBLIC gtest)
+cq_enable_mkl_test_thread_query(dynamicstest_objs)
 
 add_executable(dynamicstest $<TARGET_OBJECTS:dynamicstest_objs>)
 target_link_libraries(dynamicstest PUBLIC dynamicstest_objs)

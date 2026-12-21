@@ -38,10 +38,7 @@ target_include_directories(resptest PUBLIC ${RESP_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(resptest PUBLIC cq)
 target_link_libraries(resptest PUBLIC gtest)
-if(CQ_AIM_MKL_CBLAS_INCLUDE_DIR AND BLAS_LIBRARIES MATCHES "[Mm][Kk][Ll]")
-  target_include_directories(resptest PRIVATE "${CQ_AIM_MKL_CBLAS_INCLUDE_DIR}")
-  target_compile_definitions(resptest PRIVATE CHRONUSQ_TEST_USE_MKL=1)
-endif()
+cq_enable_mkl_test_thread_query(resptest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${RESP_TEST_BINARY_ROOT}/serial/rresp)

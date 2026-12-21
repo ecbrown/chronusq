@@ -33,6 +33,7 @@ target_include_directories(detfactorytest PUBLIC ${DETFACTORY_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(detfactorytest PUBLIC cq)
 target_link_libraries(detfactorytest PUBLIC gtest)
+cq_enable_mkl_test_thread_query(detfactorytest)
 
 # Generate directories
 file(MAKE_DIRECTORY ${DETFACTORY_TEST_BINARY_ROOT}/serial/cas)

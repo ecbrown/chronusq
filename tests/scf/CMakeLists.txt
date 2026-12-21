@@ -40,6 +40,7 @@ target_include_directories(scftest_objs PUBLIC ${SCF_TEST_SOURCE_ROOT}
   ${TEST_BINARY_ROOT})
 target_link_libraries(scftest_objs PUBLIC cq)
 target_link_libraries(scftest_objs PUBLIC gtest)
+cq_enable_mkl_test_thread_query(scftest_objs)
 
 add_executable(scftest $<TARGET_OBJECTS:scftest_objs>)
 target_link_libraries(scftest PUBLIC scftest_objs)
