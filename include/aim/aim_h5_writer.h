@@ -295,6 +295,14 @@ typedef struct cq_aimh5_data {
     /* optional raw WFX provenance for wfx_passthrough */
     const char *raw_wfx_buf;
     size_t raw_wfx_len;
+
+    /* Native two-electron approximation records (/system/two_electron_approximation), matching
+     * AIM-WFX-3.0 <AIM Two-Electron Approximation>. Empty component and robust=-1 are unknown. */
+    int32_t n_two_electron_approximations;
+    const char *const *two_electron_approximation_components;
+    const char *const *two_electron_approximation_methods;
+    const char *const *two_electron_approximation_auxiliary_bases;
+    const int32_t *two_electron_approximation_robust;
 } cq_aimh5_data;
 
 /* Returns 0 on success, non-zero on HDF5 or argument error. */

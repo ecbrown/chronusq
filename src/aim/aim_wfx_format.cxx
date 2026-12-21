@@ -441,6 +441,26 @@ void writeNativeEnergyTerms(std::ostringstream &os, const WavefunctionSnapshot &
   os << "</AIM Native Energy Terms>\n";
 }
 
+bool isSingleLineApproximationText(const std::string &value, size_t capacity) {
+  return !value.empty() && value.size() < capacity &&
+         value.find_first_of("\r\n") == std::string::npos;
+}
+
+void writeTwoElectronApproximations(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  for (const auto &record : snap.twoElectronApproximations) {
+    os << "<AIM Two-Electron Approximation>\n";
+    if (isSingleLineApproximationText(record.component, 16u))
+      os << " COMPONENT " << record.component << "\n";
+    if (isSingleLineApproximationText(record.method, 32u))
+      os << " METHOD " << record.method << "\n";
+    if (isSingleLineApproximationText(record.auxiliaryBasis, 96u))
+      os << " AUXILIARY_BASIS " << record.auxiliaryBasis << "\n";
+    if (record.robust == 0 || record.robust == 1)
+      os << " ROBUST " << record.robust << "\n";
+    os << "</AIM Two-Electron Approximation>\n";
+  }
+}
+
 void writeNative4cOperatorMetadata(std::ostringstream &os, const WavefunctionSnapshot &snap) {
   if (snap.native4cOperatorMetadata.empty()) return;
   os << "<AIM Native 4C Operator Metadata>\n"
@@ -584,6 +604,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     }
   }
   writeNativeEnergyTerms(os, snap);
+  writeTwoElectronApproximations(os, snap);
   if (snap.hasScfDensityConvergence && std::isfinite(snap.scfDensityConvergence) &&
       snap.scfDensityConvergence > 0.0) {
     char value[64];

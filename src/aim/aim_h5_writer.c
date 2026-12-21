@@ -653,6 +653,75 @@ static int write_native_energy_terms(hid_t g_sys, const cq_aimh5_data *d) {
     return ok;
 }
 
+/* /system/two_electron_approximation: records from AIM-WFX-3.0 <AIM Two-Electron Approximation>. */
+static int copy_approximation_field(char *dst, size_t width, const char *src) {
+    if (!src) return 1;
+    const size_t len = strlen(src);
+    if (len >= width || strchr(src, '\n') || strchr(src, '\r')) return 0;
+    memcpy(dst, src, len);
+    return 1;
+}
+
+static int write_two_electron_approximations(hid_t g_sys, const cq_aimh5_data *d) {
+    enum { COMPONENT_WIDTH = 16, METHOD_WIDTH = 32, AUXILIARY_BASIS_WIDTH = 96 };
+    const int32_t n = d->n_two_electron_approximations;
+    if (n < 0) return 0;
+    if (n == 0) return 1;
+    if (!d->two_electron_approximation_components || !d->two_electron_approximation_methods ||
+        !d->two_electron_approximation_auxiliary_bases || !d->two_electron_approximation_robust)
+        return 0;
+    const size_t count = (size_t)n;
+    if (count > SIZE_MAX / COMPONENT_WIDTH || count > SIZE_MAX / METHOD_WIDTH ||
+        count > SIZE_MAX / AUXILIARY_BASIS_WIDTH) return 0;
+    char *components = (char *)calloc(count, COMPONENT_WIDTH);
+    char *methods = (char *)calloc(count, METHOD_WIDTH);
+    char *auxiliaryBases = (char *)calloc(count, AUXILIARY_BASIS_WIDTH);
+    if (!components || !methods || !auxiliaryBases) {
+        free(components);
+        free(methods);
+        free(auxiliaryBases);
+        return 0;
+    }
+    int ok = 1;
+    for (int32_t k = 0; ok && k < n; ++k) {
+        const size_t i = (size_t)k;
+        ok = copy_approximation_field(components + i * COMPONENT_WIDTH, COMPONENT_WIDTH,
+                                      d->two_electron_approximation_components[k]) &&
+             copy_approximation_field(methods + i * METHOD_WIDTH, METHOD_WIDTH,
+                                      d->two_electron_approximation_methods[k]) &&
+             copy_approximation_field(auxiliaryBases + i * AUXILIARY_BASIS_WIDTH,
+                                      AUXILIARY_BASIS_WIDTH,
+                                      d->two_electron_approximation_auxiliary_bases[k]) &&
+             d->two_electron_approximation_robust[k] >= -1 &&
+             d->two_electron_approximation_robust[k] <= 1;
+    }
+    if (!ok) {
+        free(components);
+        free(methods);
+        free(auxiliaryBases);
+        return 0;
+    }
+
+    hid_t g = H5Gcreate2(g_sys, "two_electron_approximation", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (g < 0) {
+        free(components);
+        free(methods);
+        free(auxiliaryBases);
+        return 0;
+    }
+    hsize_t dn[1] = {(hsize_t)n};
+    ok = h5_put_i32_scalar(g, "n_records", n) &&
+         h5_put_str_arr(g, "component", count, COMPONENT_WIDTH, components) &&
+         h5_put_str_arr(g, "method", count, METHOD_WIDTH, methods) &&
+         h5_put_str_arr(g, "auxiliary_basis", count, AUXILIARY_BASIS_WIDTH, auxiliaryBases) &&
+         h5_put_i32_arr(g, "robust", 1, dn, d->two_electron_approximation_robust);
+    H5Gclose(g);
+    free(components);
+    free(methods);
+    free(auxiliaryBases);
+    return ok;
+}
+
 static int write_unrolled_prims(
     hid_t g_basis, const char *space_name, int32_t n_prim,
     const int32_t *ctr0, const int32_t *lx, const int32_t *ly, const int32_t *lz,
@@ -813,6 +882,7 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                                    d->small_small_model && d->small_small_model[0] ? d->small_small_model : "NONE");
         }
         if (ok && d->n_native_energy_terms > 0) ok = write_native_energy_terms(g_sys, d);
+        if (ok) ok = write_two_electron_approximations(g_sys, d);
         if (ok && d->native_4c_operator_metadata && d->native_4c_operator_metadata[0])
             ok = h5_put_str_scalar(g_sys, "native_4c_operator_metadata",
                                    d->native_4c_operator_metadata);

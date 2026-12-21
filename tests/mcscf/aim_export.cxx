@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -843,7 +844,21 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_where_no_description_or_manifest
   EXPECT_EQ(wfx.find("<AIM Two-Electron Integral Classes>"), std::string::npos);
   EXPECT_EQ(wfx.find("<AIM Small-Small Model>"), std::string::npos);
   EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
+  EXPECT_EQ(wfx.find("<AIM Two-Electron Approximation>"), std::string::npos);
   EXPECT_NE(wfx.find("<Relativistic Hamiltonian>\n 4C-OTHER\n"), std::string::npos);
+}
+
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, writes_a_runtime_declaration_in_wfx_without_exact_terms) {
+  auto snap = makeSparseStateSnapshot();
+  snap.twoElectronApproximations.push_back({"", "CD_SPAN_FACTOR_REUSE", "NONE", -1});
+  const std::string wfx = formatWfxString(snap);
+
+  ASSERT_EQ(countTag(wfx, "<AIM Two-Electron Approximation>"), 1u);
+  EXPECT_EQ(between(wfx, "<AIM Two-Electron Approximation>\n", "\n</AIM Two-Electron Approximation>"),
+            " METHOD CD_SPAN_FACTOR_REUSE\n AUXILIARY_BASIS NONE");
+  EXPECT_EQ(wfx.find(" ROBUST "), std::string::npos);
+  EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
+  ASSERT_EQ(realArrayValues(wfx, "Energy = T + Vne + Vee + Vnn").size(), 1u);
 }
 
 TEST(AIM_EXPORT_NATIVE_OPERATOR, does_not_call_the_pair_density_of_one_electron_states_unavailable) {
@@ -872,6 +887,36 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_no_total_energy_for_multicomponent_or_en
   EXPECT_FALSE(exportedStateEnergy(multicomponent, energy));
 }
 #endif
+
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_facts) {
+  auto auxiliaryBasis = std::make_shared<ChronusQ::BasisSet>();
+  auxiliaryBasis->basisName = "cc-pVDZ-RIFIT";
+  auto df = std::make_shared<ChronusQ::InCoreAuxBasisRIERI<double>>(1, auxiliaryBasis);
+  std::shared_ptr<ChronusQ::TwoPInts<double>> dfTPI = df;
+  EXPECT_TRUE(usesApproximateTwoElectronIntegrals(dfTPI));
+  const auto dfRecord = describeTwoElectronApproximations(dfTPI);
+  ASSERT_EQ(dfRecord.size(), 1u);
+  EXPECT_TRUE(dfRecord[0].component.empty());
+  EXPECT_EQ(dfRecord[0].method, "DF");
+  EXPECT_EQ(dfRecord[0].auxiliaryBasis, "cc-pVDZ-RIFIT");
+  EXPECT_EQ(dfRecord[0].robust, 1);
+
+  auto cd = std::make_shared<ChronusQ::InCoreCholeskyRIERI<double>>(
+      1, 1.0e-4, ChronusQ::CHOLESKY_ALG::SPAN_FACTOR_REUSE);
+  std::shared_ptr<ChronusQ::TwoPInts<double>> cdTPI = cd;
+  EXPECT_TRUE(usesApproximateTwoElectronIntegrals(cdTPI));
+  const auto cdRecord = describeTwoElectronApproximations(cdTPI);
+  ASSERT_EQ(cdRecord.size(), 1u);
+  EXPECT_TRUE(cdRecord[0].component.empty());
+  EXPECT_EQ(cdRecord[0].method, "CD_SPAN_FACTOR_REUSE");
+  EXPECT_EQ(cdRecord[0].auxiliaryBasis, "NONE");
+  EXPECT_EQ(cdRecord[0].robust, -1);
+
+  auto exact = std::make_shared<ChronusQ::InCore4indexTPI<double>>(1);
+  std::shared_ptr<ChronusQ::TwoPInts<double>> exactTPI = exact;
+  EXPECT_FALSE(usesApproximateTwoElectronIntegrals(exactTPI));
+  EXPECT_TRUE(describeTwoElectronApproximations(exactTPI).empty());
+}
 
 #if defined(CQ_ENABLE_AIM_H5)
 namespace {
@@ -977,6 +1022,45 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_descriptor_and_manifest_to_aimh5) {
   EXPECT_EQ(names[4], "exchange_correlation");
   EXPECT_NEAR(values[0], values[1] + values[2] + values[3] + values[4], 1.0e-12);
   EXPECT_DOUBLE_EQ(values[1], 9.25);
+  EXPECT_EQ(H5Lexists(file.id, "/system/two_electron_approximation", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, writes_matching_runtime_declaration_to_aimh5) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_two_electron_approximation.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.twoElectronApproximations.push_back({"", "DF", "cc-pVDZ-RIFIT", 1});
+  ASSERT_TRUE(writeH5File(path, snap));
+
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(system.id, 0);
+  H5Handle approximation(H5Gopen2(system.id, "two_electron_approximation", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(approximation.id, 0);
+
+  int32_t nRecords = 0;
+  ASSERT_TRUE(readH5Scalar(approximation.id, "n_records", H5T_NATIVE_INT32, nRecords));
+  EXPECT_EQ(nRecords, 1);
+  std::vector<std::string> components, methods, auxiliaryBases;
+  std::vector<int32_t> robust;
+  ASSERT_TRUE(readH5Strings(approximation.id, "component", components));
+  ASSERT_TRUE(readH5Strings(approximation.id, "method", methods));
+  ASSERT_TRUE(readH5Strings(approximation.id, "auxiliary_basis", auxiliaryBases));
+  ASSERT_TRUE(readH5Ints(approximation.id, "robust", robust));
+  ASSERT_EQ(components.size(), 1u);
+  ASSERT_EQ(methods.size(), 1u);
+  ASSERT_EQ(auxiliaryBases.size(), 1u);
+  ASSERT_EQ(robust.size(), 1u);
+  EXPECT_TRUE(components[0].empty());
+  EXPECT_EQ(methods[0], "DF");
+  EXPECT_EQ(auxiliaryBases[0], "cc-pVDZ-RIFIT");
+  EXPECT_EQ(robust[0], 1);
+  EXPECT_EQ(H5Lexists(system.id, "native_energy_terms", H5P_DEFAULT), 0);
 }
 
 TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_to_aimh5_where_no_description_or_manifest_exists) {
@@ -998,6 +1082,7 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_nothing_to_aimh5_where_no_description_or
   EXPECT_EQ(H5Lexists(file.id, "/system/two_electron_integral_classes", H5P_DEFAULT), 0);
   EXPECT_EQ(H5Lexists(file.id, "/system/small_small_model", H5P_DEFAULT), 0);
   EXPECT_EQ(H5Lexists(file.id, "/system/native_energy_terms", H5P_DEFAULT), 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/two_electron_approximation", H5P_DEFAULT), 0);
 }
 
 TEST(AIM_EXPORT_SCF_CONVERGENCE, writes_the_declared_stationary_density_criterion) {

@@ -1181,7 +1181,9 @@ std::string nativeEnergyWithholdReason(
 
 template <typename MatsT, typename IntsT>
 NativeEnergyManifest scfEnergyManifest(
-    SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+    SingleSlater<MatsT, IntsT> &ss, WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+  snap.twoElectronApproximations =
+      describeTwoElectronApproximations<IntsT>(ss.aoints_ ? ss.aoints_->TPI : nullptr);
   NativeEnergyManifest m;
   m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta);
   if (!m.withheldReason.empty()) return m;

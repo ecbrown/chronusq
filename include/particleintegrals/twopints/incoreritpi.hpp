@@ -418,6 +418,7 @@ namespace ChronusQ {
 
     void setTau( double tau ) { tau_ = tau; }
     double tau() const { return tau_; }
+    CHOLESKY_ALG algorithm() const { return alg_; }
     //std::vector<size_t> pivots() { return pivots_; }// List of selected pivots
     void setPivots(const std::vector<size_t>& pivots) { pivots_ = pivots; }
     const std::vector<size_t>& pivots() const { return pivots_; }// List of selected pivots

@@ -192,6 +192,17 @@ namespace ChronusQ {
       std::string withheldReason;          // why no manifest is exported (not written)
     };
 
+    /* Approximation used to construct the host's two-electron operator
+     * (<AIM Two-Electron Approximation>, /system/two_electron_approximation).
+     * Empty component means the approximation is known at operator level but its Coulomb/exchange
+     * split is not established. robust = -1 means the schema does not describe it. */
+    struct TwoElectronApproximationRecord {
+      std::string component;
+      std::string method;
+      std::string auxiliaryBasis;
+      int32_t robust = -1;
+    };
+
     struct WavefunctionSnapshot {
       std::string title = "ChronusQ Calculation";
       std::string sourceFormat = "AIM-WFX-3.0";
@@ -277,9 +288,10 @@ namespace ChronusQ {
       // NOT_APPLICABLE (AIM infers the exact zero pair density from that record).
       bool pairNotApplicable = false;
 
-      // Native two-electron operator (four-component only) and native energy manifest
+      // Native two-electron operator (four-component only), approximation, and energy manifest
       NativeOperatorRecord nativeOperator;
       NativeEnergyManifest nativeEnergy;
+      std::vector<TwoElectronApproximationRecord> twoElectronApproximations;
       std::string native4cOperatorMetadata; // exact v1 WFX metadata body, when state-bound and complete or explicitly incomplete
 
       // GAS metadata

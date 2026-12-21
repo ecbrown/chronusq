@@ -28,6 +28,7 @@
 
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -121,6 +122,29 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     d.native_energy_identity = snap.nativeEnergy.identity.c_str();
     d.native_energy_term_names = nativeTermNames.data();
     d.native_energy_term_values = nativeTermValues.data();
+  }
+  std::vector<const char *> approximationComponents;
+  std::vector<const char *> approximationMethods;
+  std::vector<const char *> approximationAuxiliaryBases;
+  std::vector<int32_t> approximationRobust;
+  if (!snap.twoElectronApproximations.empty()) {
+    if (snap.twoElectronApproximations.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+      return false;
+    approximationComponents.reserve(snap.twoElectronApproximations.size());
+    approximationMethods.reserve(snap.twoElectronApproximations.size());
+    approximationAuxiliaryBases.reserve(snap.twoElectronApproximations.size());
+    approximationRobust.reserve(snap.twoElectronApproximations.size());
+    for (const auto &record : snap.twoElectronApproximations) {
+      approximationComponents.push_back(record.component.c_str());
+      approximationMethods.push_back(record.method.c_str());
+      approximationAuxiliaryBases.push_back(record.auxiliaryBasis.c_str());
+      approximationRobust.push_back(record.robust);
+    }
+    d.n_two_electron_approximations = static_cast<int32_t>(approximationMethods.size());
+    d.two_electron_approximation_components = approximationComponents.data();
+    d.two_electron_approximation_methods = approximationMethods.data();
+    d.two_electron_approximation_auxiliary_bases = approximationAuxiliaryBases.data();
+    d.two_electron_approximation_robust = approximationRobust.data();
   }
   d.native_4c_operator_metadata = snap.native4cOperatorMetadata.empty()
       ? nullptr : snap.native4cOperatorMetadata.c_str();

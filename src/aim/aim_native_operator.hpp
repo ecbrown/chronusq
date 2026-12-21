@@ -21,10 +21,10 @@
 #pragma once
 
 /*
- * Description of the native two-electron operator and of the native energy of an exported state,
- * in the terms AIM-WFX-3.0 uses (<AIM Two-Electron Integral Classes>, <AIM Small-Small Model>,
- * <AIM Native Energy Terms>). A consumer that evaluates "the same operator" needs both: which
- * integral classes the SCF kept, and how the reported total splits into terms.
+ * Description of the native two-electron operator, its approximation, and the native energy of an
+ * exported state, in the terms AIM-WFX-3.0 uses. A consumer that evaluates "the same operator"
+ * needs the integral classes, any approximation used to construct them, and the reported energy
+ * decomposition when that decomposition is established.
  */
 
 #include <aim/aim_export.hpp>
@@ -40,6 +40,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ChronusQ::aim {
@@ -133,6 +134,78 @@ bool usesApproximateTwoElectronIntegrals(const std::shared_ptr<TwoPInts<IntsT>> 
     }
   }
   return false;
+}
+
+inline std::string choleskyApproximationMethod(CHOLESKY_ALG algorithm) {
+  switch (algorithm) {
+    case CHOLESKY_ALG::TRADITIONAL: return "CD_TRADITIONAL";
+    case CHOLESKY_ALG::DYNAMIC_ALL: return "CD_DYNAMIC_ALL";
+    case CHOLESKY_ALG::SPAN_FACTOR: return "CD_SPAN_FACTOR";
+    case CHOLESKY_ALG::SPAN_FACTOR_REUSE: return "CD_SPAN_FACTOR_REUSE";
+    case CHOLESKY_ALG::DYNAMIC_ERI: return "CD_DYNAMIC_ERI";
+    case CHOLESKY_ALG::READ_PIVOTS: return "CD_READ_PIVOTS";
+  }
+  return {};
+}
+
+inline void appendTwoElectronApproximation(
+    const std::shared_ptr<TwoPInts<double>> &tpi,
+    std::vector<TwoElectronApproximationRecord> &records,
+    std::vector<const void *> &seen) {
+  if (!tpi || std::find(seen.begin(), seen.end(), tpi.get()) != seen.end()) return;
+
+  TwoElectronApproximationRecord record;
+  if (const auto cd = std::dynamic_pointer_cast<InCoreCholeskyRIERI<double>>(tpi)) {
+    record.method = choleskyApproximationMethod(cd->algorithm());
+    record.auxiliaryBasis = "NONE";
+    seen.push_back(tpi.get());
+    records.push_back(std::move(record));
+    return;
+  }
+  if (const auto df = std::dynamic_pointer_cast<InCoreAuxBasisRIERI<double>>(tpi)) {
+    record.method = "DF";
+    record.robust = 1; // InCoreAuxBasisRIERI constructs the Coulomb two-center metric.
+    if (const auto basis = df->auxbasisSet()) {
+      const std::string &name = basis->basisName;
+      if (name.size() < 96u && name.find_first_of("\r\n") == std::string::npos)
+        record.auxiliaryBasis = name;
+    }
+    seen.push_back(tpi.get());
+    records.push_back(std::move(record));
+    return;
+  }
+  if (std::dynamic_pointer_cast<InCoreRITPI<double>>(tpi)) {
+    // The RI base class proves an approximation but does not establish its variant or auxiliary set.
+    seen.push_back(tpi.get());
+    records.push_back(std::move(record));
+  }
+}
+
+/* Describe only runtime facts carried by the concrete integral object. The AIM record has no
+ * Coulomb/exchange split for an ERI object, and no threshold field; leave those claims absent. */
+template <typename IntsT>
+std::vector<TwoElectronApproximationRecord> describeTwoElectronApproximations(
+    const std::shared_ptr<TwoPInts<IntsT>> &tpi) {
+  std::vector<TwoElectronApproximationRecord> records;
+  if constexpr (std::is_same_v<IntsT, double>) {
+    std::vector<const void *> seen;
+    if (const auto rel = std::dynamic_pointer_cast<InCoreRelERI<double>>(tpi)) {
+      appendTwoElectronApproximation(rel->LLLL_term(), records, seen);
+      if (const auto dc = std::dynamic_pointer_cast<IncoreDCRITPIList<double>>(rel->DC_terms()))
+        appendTwoElectronApproximation(dc->LLLL_term(), records, seen);
+      if (const auto ssss = std::dynamic_pointer_cast<IncoreSSSSRITPIList<double>>(rel->SSSS_terms()))
+        if (const auto dc = ssss->DC_term()) appendTwoElectronApproximation(dc->LLLL_term(), records, seen);
+    } else {
+      appendTwoElectronApproximation(tpi, records, seen);
+    }
+    // Keep an empty declaration if a runtime RI subclass is detected by the boolean guard above
+    // but does not expose a concrete method or auxiliary basis through the current schema.
+    if (records.empty() && usesApproximateTwoElectronIntegrals(tpi)) {
+      TwoElectronApproximationRecord record;
+      records.push_back(std::move(record));
+    }
+  }
+  return records;
 }
 
 /* Why the one-electron operator of this SCF is not kinetic energy plus nuclear attraction (what a
