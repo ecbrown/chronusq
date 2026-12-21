@@ -24,6 +24,8 @@
 
 #include <func.hpp>
 
+#include <cxxapi/input.hpp>
+#include <cxxapi/options.hpp>
 #include <molecule.hpp>
 
 #include <array>
@@ -35,6 +37,11 @@
 using namespace ChronusQ;
 
 TEST(MOLECULE_SAVE, preserves_continuous_atom_fields) {
+
+  // Functional tests clear persistent constants before each case.
+  CQInputFile input(FUNC_INPUT "contract_ref.inp");
+  input.parse();
+  CQPhysConSetOptions(std::cout, input);
 
   const std::string fileName = CQTestOut("molecule-save", ".h5");
   std::remove(fileName.c_str());
