@@ -41,6 +41,7 @@ TEST(MOLECULE_SAVE, preserves_continuous_atom_fields) {
   // Functional tests clear persistent constants before each case.
   CQInputFile input(FUNC_INPUT "contract_ref.inp");
   input.parse();
+  CQMiscOptions(std::cout, input);
   CQPhysConSetOptions(std::cout, input);
 
   const std::string fileName = CQTestOut("molecule-save", ".h5");
