@@ -1672,4 +1672,176 @@ TEST(AIM_EXPORT_SPINOR_PAIR, td_frames_emit_full_frame_marker_and_load_in_aim) {
   if (w1) aim_wfn_destroy(w1);
   if (wf) aim_wfn_destroy(wf);
 }
+
+TEST(AIM_EXPORT_SPINOR_PAIR,
+     unrestricted_complex_td_natural_orbitals_reconstruct_density_and_load_in_aim) {
+  constexpr size_t nAO = 3;
+  const double alpha = 1.0;
+  const double pi = std::acos(-1.0);
+  const double normS = std::pow(2.0 * alpha / pi, 0.75);
+  const std::array<std::array<double, 3>, nAO> centers = {{
+      {{0.0, 0.0, -1.0}},
+      {{0.0, 0.0, 1.0}},
+      {{0.0, 0.0, 0.0}},
+  }};
+
+  std::vector<dcomplex> overlapAO(nAO * nAO, 0.0);
+  for (size_t i = 0; i < nAO; ++i) {
+    for (size_t j = 0; j < nAO; ++j) {
+      const double dx = centers[i][0] - centers[j][0];
+      const double dy = centers[i][1] - centers[j][1];
+      const double dz = centers[i][2] - centers[j][2];
+      overlapAO[i + j * nAO] = std::exp(-0.5 * alpha * (dx * dx + dy * dy + dz * dz));
+    }
+  }
+
+  std::vector<dcomplex> sMat = overlapAO;
+  std::vector<double> sEig(nAO, 0.0);
+  ASSERT_EQ(ChronusQ::HermitianEigen('V', 'U', static_cast<int>(nAO), sMat.data(),
+                                     static_cast<int>(nAO), sEig.data()), 0);
+  std::vector<dcomplex> sInvHalf(nAO * nAO, 0.0);
+  for (size_t k = 0; k < nAO; ++k) {
+    const double inv = 1.0 / std::sqrt(sEig[k]);
+    for (size_t i = 0; i < nAO; ++i)
+      for (size_t j = 0; j < nAO; ++j)
+        sInvHalf[i + j * nAO] += inv * sMat[i + k * nAO] * std::conj(sMat[j + k * nAO]);
+  }
+
+  // Orthonormal complex vectors (u_a0, u_a1) for N_alpha = 2 and u_b0 for N_beta = 1.
+  const double invSqrt2 = 1.0 / std::sqrt(2.0);
+  const double invSqrt3 = 1.0 / std::sqrt(3.0);
+  const std::vector<dcomplex> uAlpha = {
+      dcomplex(invSqrt2, 0.0), dcomplex(0.0, invSqrt2), dcomplex(0.0, 0.0),
+      dcomplex(0.0, invSqrt3), dcomplex(invSqrt3, 0.0), dcomplex(invSqrt3, 0.0),
+  };
+  const std::vector<dcomplex> uBeta = {
+      dcomplex(invSqrt3, 0.0), dcomplex(0.0, -invSqrt3), dcomplex(invSqrt3, 0.0),
+  };
+  auto toAODensity = [&](const std::vector<dcomplex> &u, size_t nOcc) {
+    std::vector<dcomplex> cAO(nAO * nOcc, 0.0);
+    for (size_t m = 0; m < nOcc; ++m)
+      for (size_t mu = 0; mu < nAO; ++mu)
+        for (size_t k = 0; k < nAO; ++k)
+          cAO[mu + m * nAO] += sInvHalf[mu + k * nAO] * u[k + m * nAO];
+    std::vector<dcomplex> pAO(nAO * nAO, 0.0);
+    for (size_t mu = 0; mu < nAO; ++mu)
+      for (size_t nu = 0; nu < nAO; ++nu)
+        for (size_t m = 0; m < nOcc; ++m)
+          pAO[mu + nu * nAO] += cAO[mu + m * nAO] * std::conj(cAO[nu + m * nAO]);
+    return pAO;
+  };
+  const std::vector<dcomplex> pAlpha = toAODensity(uAlpha, 2u);
+  const std::vector<dcomplex> pBeta = toAODensity(uBeta, 1u);
+
+  std::vector<double> occA, occB;
+  std::vector<dcomplex> cNOa, cNOb;
+  ASSERT_TRUE(makeUnrestrictedTDChannelNaturalOrbitals(
+      nAO, 2.0, overlapAO, pAlpha, occA, cNOa));
+  ASSERT_TRUE(makeUnrestrictedTDChannelNaturalOrbitals(
+      nAO, 1.0, overlapAO, pBeta, occB, cNOb));
+  EXPECT_EQ(occA.size(), 2u);
+  EXPECT_EQ(occB.size(), 1u);
+  EXPECT_NEAR(std::accumulate(occA.begin(), occA.end(), 0.0), 2.0, 1.0e-10);
+  EXPECT_NEAR(std::accumulate(occB.begin(), occB.end(), 0.0), 1.0, 1.0e-10);
+
+  WavefunctionSnapshot td;
+  td.basisExportValid = true;
+  td.isTDFrame = true;
+  td.hasExtFieldFrame = true;
+  td.isComplex = true;
+  td.pairUnavailable = true;
+  td.timeStepIndex = 0;
+  td.timeAU = 0.0;
+  td.nAtoms = static_cast<int32_t>(nAO);
+  td.nC = 1;
+  td.nElectrons = 3;
+  td.nAlpha = 2;
+  td.nBeta = 1;
+  td.multiplicity = 2;
+  td.nMO = static_cast<int32_t>(occA.size() + occB.size());
+  td.nuclearCharges = {1.0, 1.0, 1.0};
+  td.coordsBohr = {0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  td.nuclearNames = {"H1", "H2", "H3"};
+  td.atomicNumbers = {1, 1, 1};
+  td.nuclearChargeModel = "POINT";
+  td.largePrims.nPrimitives = static_cast<int32_t>(nAO);
+  td.largePrims.centerIndex0 = {0, 1, 2};
+  td.largePrims.lxyz = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  td.largePrims.keithType = {1, 1, 1};
+  td.largePrims.exponents = {alpha, alpha, alpha};
+  td.moOcc.reserve(static_cast<size_t>(td.nMO));
+  td.moSpin.reserve(static_cast<size_t>(td.nMO));
+  td.moPrimRe.assign(static_cast<size_t>(td.nMO) * nAO, 0.0);
+  td.moPrimIm.assign(static_cast<size_t>(td.nMO) * nAO, 0.0);
+  double maxImag = 0.0;
+  auto appendChan = [&](size_t off, const std::vector<double> &occ,
+                        const std::vector<dcomplex> &cNO, const std::string &spin) {
+    for (size_t m = 0; m < occ.size(); ++m) {
+      td.moOcc.push_back(occ[m]);
+      td.moSpin.push_back(spin);
+      for (size_t p = 0; p < nAO; ++p) {
+        const dcomplex val = cNO[p + m * nAO] * normS;
+        td.moPrimRe[(off + m) * nAO + p] = std::real(val);
+        td.moPrimIm[(off + m) * nAO + p] = std::imag(val);
+        maxImag = std::max(maxImag, std::abs(std::imag(val)));
+      }
+    }
+  };
+  appendChan(0u, occA, cNOa, "Alpha");
+  appendChan(occA.size(), occB, cNOb, "Beta");
+  EXPECT_GT(maxImag, 1.0e-3);
+
+  td.selectedStateId = 0;
+  StateIdentityRecord st;
+  st.stateId = 0;
+  st.method = "C-UHF";
+  st.densityKind = "TD";
+  st.symmetry = "UNKNOWN";
+  st.spinSector = "open_shell_unrestricted";
+  st.solved = true;
+  st.converged = false;
+  st.selected = true;
+  st.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
+  td.stateIdentities.push_back(st);
+  td.rdmBasisRoots.push_back({"chronusq_electron_orbitals", static_cast<int32_t>(nAO)});
+
+  const std::string base =
+      (std::filesystem::current_path() / "aim_export_unrestricted_td_no").string();
+  const std::string tdWfx = base + ".wfx";
+  const std::string tdH5 = base + ".aimh5";
+  std::error_code ignored;
+  std::filesystem::remove(tdWfx, ignored);
+  std::filesystem::remove(tdH5, ignored);
+  RemoveAtExit cleanupWfx{tdWfx}, cleanupH5{tdH5};
+  ASSERT_TRUE(writeWfxFile(tdWfx, td));
+  auto td2 = td;
+  td2.timeStepIndex = 1;
+  td2.timeAU = 0.05;
+  ASSERT_TRUE(appendTdWfxFrame(tdWfx, td2));
+  ASSERT_TRUE(writeH5File(tdH5, td));
+
+  int32_t stCount = AIM_OK;
+  EXPECT_EQ(aim_wfx_frame_count(tdWfx.c_str(), &stCount), 2);
+  EXPECT_EQ(stCount, AIM_OK);
+
+  int32_t st0 = AIM_OK, st1 = AIM_OK, stFile = AIM_OK, stH5 = AIM_OK, fmt = 0, perm = 0;
+  double orthoErr = 0.0;
+  aim_wfx_frame_meta m0{}, m1{};
+  aim_wfn *w0 = aim_wfx_load_frame(tdWfx.c_str(), 0, &m0, &st0);
+  aim_wfn *w1 = aim_wfx_load_frame(tdWfx.c_str(), 1, &m1, &st1);
+  aim_wfn *wf = aim_wfn_load_file(tdWfx.c_str(), &fmt, &orthoErr, &perm, &stFile);
+  aim_wfn *wh = aim_wfn_load_file(tdH5.c_str(), &fmt, &orthoErr, &perm, &stH5);
+  EXPECT_NE(w0, nullptr);
+  EXPECT_EQ(st0, AIM_OK);
+  EXPECT_NE(w1, nullptr);
+  EXPECT_EQ(st1, AIM_OK);
+  EXPECT_NE(wf, nullptr);
+  EXPECT_EQ(stFile, AIM_OK);
+  EXPECT_NE(wh, nullptr);
+  EXPECT_EQ(stH5, AIM_OK);
+  if (w0) { EXPECT_NEAR(aim_wfn_nelec(w0), 3.0, 1.0e-8); aim_wfn_destroy(w0); }
+  if (w1) { EXPECT_NEAR(aim_wfn_nelec(w1), 3.0, 1.0e-8); aim_wfn_destroy(w1); }
+  if (wf) { EXPECT_NEAR(aim_wfn_nelec(wf), 3.0, 1.0e-8); aim_wfn_destroy(wf); }
+  if (wh) { EXPECT_NEAR(aim_wfn_nelec(wh), 3.0, 1.0e-8); aim_wfn_destroy(wh); }
+}
 #endif

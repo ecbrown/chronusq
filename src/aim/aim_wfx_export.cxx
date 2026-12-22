@@ -1813,9 +1813,71 @@ void populateSingleSlaterTyped(
         }
         snap.oneRDMs.push_back(std::move(blk));
       }
+    } else if (meta.isTDFrame) {
+      snap.pairUnavailable = true;
+      if (!ubasis.valid || NB == 0u || nPrimL <= 0 ||
+          NB > std::numeric_limits<size_t>::max() / NB ||
+          !ss.onePDM || !ss.aoints_ || !ss.aoints_->overlap ||
+          ss.onePDM->S().nRows() != NB ||
+          ss.aoints_->overlap->matrix().nRows() != NB ||
+          (ss.onePDM->hasZ() && ss.onePDM->Z().nRows() != NB)) {
+        snap.basisExportValid = false;
+      } else {
+        const auto &S = ss.aoints_->overlap->matrix();
+        const auto &PS = ss.onePDM->S();
+        const bool hasZ = ss.onePDM->hasZ();
+        std::vector<dcomplex> overlapAO(NB * NB, 0.0);
+        std::vector<dcomplex> pAlphaAO(NB * NB, 0.0);
+        std::vector<dcomplex> pBetaAO(NB * NB, 0.0);
+        for (size_t nu = 0; nu < NB; ++nu) {
+          for (size_t mu = 0; mu < NB; ++mu) {
+            const size_t idx = mu + nu * NB;
+            overlapAO[idx] = dcomplex(reVal(S(mu, nu)), imVal(S(mu, nu)));
+            const dcomplex pS(reVal(PS(mu, nu)), imVal(PS(mu, nu)));
+            const dcomplex pZ = hasZ
+                ? dcomplex(reVal(ss.onePDM->Z()(mu, nu)), imVal(ss.onePDM->Z()(mu, nu)))
+                : dcomplex(0.0, 0.0);
+            pAlphaAO[idx] = 0.5 * (pS + pZ);
+            pBetaAO[idx] = 0.5 * (pS - pZ);
+          }
+        }
+        std::vector<double> occA, occB;
+        std::vector<dcomplex> cAlphaNO, cBetaNO;
+        if (!makeUnrestrictedTDChannelNaturalOrbitals(
+                NB, static_cast<double>(ss.nOA), overlapAO, pAlphaAO, occA, cAlphaNO) ||
+            !makeUnrestrictedTDChannelNaturalOrbitals(
+                NB, static_cast<double>(ss.nOB), overlapAO, pBetaAO, occB, cBetaNO)) {
+          snap.basisExportValid = false;
+        } else {
+          const size_t nKeepA = occA.size();
+          const size_t nKeepB = occB.size();
+          const size_t nKeep = nKeepA + nKeepB;
+          snap.nMO = static_cast<int32_t>(nKeep);
+          snap.moOcc.assign(nKeep, 0.0);
+          snap.moEnergies.clear();
+          snap.moSpin.resize(nKeep);
+          snap.moPrimRe.assign(nKeep * static_cast<size_t>(nPrimL), 0.0);
+          snap.moPrimIm.assign(nKeep * static_cast<size_t>(nPrimL), 0.0);
+          auto emitChannelNO = [&](size_t moOutOff, const std::vector<double> &occ,
+                                   const std::vector<dcomplex> &cNO, const std::string &spinLabel) {
+            for (size_t m = 0; m < occ.size(); ++m) {
+              const size_t dst = moOutOff + m;
+              snap.moOcc[dst] = occ[m];
+              snap.moSpin[dst] = spinLabel;
+              for (const auto &map : ubasis.aoToLarge) {
+                const dcomplex c = cNO[map.aoIdx + m * NB] * map.weight;
+                snap.moPrimRe[dst * static_cast<size_t>(nPrimL) + map.primIdx] += std::real(c);
+                snap.moPrimIm[dst * static_cast<size_t>(nPrimL) + map.primIdx] += std::imag(c);
+              }
+            }
+          };
+          emitChannelNO(0u, occA, cAlphaNO, "Alpha");
+          emitChannelNO(nKeepA, occB, cBetaNO, "Beta");
+        }
+      }
     } else {
-      int32_t nA = meta.isTDFrame ? static_cast<int32_t>(NB) : static_cast<int32_t>(ss.nOA);
-      int32_t nB = meta.isTDFrame ? static_cast<int32_t>(NB) : static_cast<int32_t>(ss.nOB);
+      int32_t nA = static_cast<int32_t>(ss.nOA);
+      int32_t nB = static_cast<int32_t>(ss.nOB);
       appendMOBlock(0, ss.mo[0], ss.eps1, nA, 1.0, "Alpha");
       appendMOBlock(nA, ss.mo[1], ss.eps2, nB, 1.0, "Beta");
     }

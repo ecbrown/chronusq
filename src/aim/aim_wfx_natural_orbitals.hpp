@@ -278,4 +278,139 @@ inline bool makeScalarNaturalOrbitals(
   return true;
 }
 
+/* Diagonalize one spin channel (alpha or beta) of a time-dependent unrestricted
+ * AO density matrix P^sigma in the metric S:
+ *   M_sigma = S^{1/2} P^sigma S^{1/2},  C_sigma = S^{-1/2} V_sigma,
+ * returning only orbitals with occupation > 1e-12 in descending order and
+ * verifying Pauli bounds [0, 1], spin-channel trace, and full AO density
+ * reconstruction. */
+inline bool makeUnrestrictedTDChannelNaturalOrbitals(
+    size_t nAO, double expectedSpinElectrons,
+    const std::vector<dcomplex> &overlapAO,
+    const std::vector<dcomplex> &spinDensityAO,
+    std::vector<double> &occupationsOut,
+    std::vector<dcomplex> &aoCoeffsOut) {
+  constexpr double occBoundTolerance = 1.0e-7;
+  constexpr double occPruneThreshold = 1.0e-12;
+  constexpr double traceTolerance = 1.0e-6;
+  constexpr double densityTolerance = 1.0e-8;
+  occupationsOut.clear();
+  aoCoeffsOut.clear();
+  if (nAO == 0u || nAO > std::numeric_limits<size_t>::max() / nAO ||
+      nAO > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      overlapAO.size() != nAO * nAO || spinDensityAO.size() != nAO * nAO ||
+      !std::isfinite(expectedSpinElectrons) || expectedSpinElectrons < 0.0)
+    return false;
+
+  auto finiteComplex = [](dcomplex value) {
+    return std::isfinite(std::real(value)) && std::isfinite(std::imag(value));
+  };
+  std::vector<dcomplex> sMat(nAO * nAO, 0.0);
+  std::vector<dcomplex> pMat(nAO * nAO, 0.0);
+  for (size_t mu = 0; mu < nAO; ++mu) {
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      const dcomplex sIJ = overlapAO[mu + nu * nAO];
+      const dcomplex sJI = overlapAO[nu + mu * nAO];
+      const dcomplex pIJ = spinDensityAO[mu + nu * nAO];
+      const dcomplex pJI = spinDensityAO[nu + mu * nAO];
+      if (!finiteComplex(sIJ) || !finiteComplex(sJI) ||
+          !finiteComplex(pIJ) || !finiteComplex(pJI))
+        return false;
+      sMat[mu + nu * nAO] = 0.5 * (sIJ + std::conj(sJI));
+      pMat[mu + nu * nAO] = 0.5 * (pIJ + std::conj(pJI));
+    }
+  }
+
+  std::vector<double> sEig(nAO, 0.0);
+  if (HermitianEigen('V', 'U', static_cast<int>(nAO), sMat.data(),
+                     static_cast<int>(nAO), sEig.data()) != 0)
+    return false;
+  if (!std::isfinite(sEig.front()) || !std::isfinite(sEig.back()) ||
+      sEig.back() <= 0.0)
+    return false;
+  const double sCutoff = std::numeric_limits<double>::epsilon() *
+      static_cast<double>(nAO) * sEig.back();
+  if (!(sEig.front() > sCutoff))
+    return false;
+
+  std::vector<dcomplex> sHalf(nAO * nAO, 0.0);
+  std::vector<dcomplex> sInvHalf(nAO * nAO, 0.0);
+  for (size_t k = 0; k < nAO; ++k) {
+    const double sq = std::sqrt(sEig[k]);
+    const double inv = 1.0 / sq;
+    for (size_t i = 0; i < nAO; ++i) {
+      const dcomplex vi = sMat[i + k * nAO];
+      for (size_t j = 0; j < nAO; ++j) {
+        const dcomplex vjConj = std::conj(sMat[j + k * nAO]);
+        sHalf[i + j * nAO] += sq * vi * vjConj;
+        sInvHalf[i + j * nAO] += inv * vi * vjConj;
+      }
+    }
+  }
+
+  std::vector<dcomplex> mTmp(nAO * nAO, 0.0);
+  std::vector<dcomplex> mOrth(nAO * nAO, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             nAO, nAO, nAO, dcomplex(1.0, 0.0), sHalf.data(), nAO,
+             pMat.data(), nAO, dcomplex(0.0, 0.0), mTmp.data(), nAO);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             nAO, nAO, nAO, dcomplex(1.0, 0.0), mTmp.data(), nAO,
+             sHalf.data(), nAO, dcomplex(0.0, 0.0), mOrth.data(), nAO);
+
+  std::vector<double> mEig(nAO, 0.0);
+  if (HermitianEigen('V', 'U', static_cast<int>(nAO), mOrth.data(),
+                     static_cast<int>(nAO), mEig.data()) != 0)
+    return false;
+
+  std::vector<dcomplex> cFull(nAO * nAO, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans,
+             nAO, nAO, nAO, dcomplex(1.0, 0.0), sInvHalf.data(), nAO,
+             mOrth.data(), nAO, dcomplex(0.0, 0.0), cFull.data(), nAO);
+
+  double sumClamped = 0.0;
+  for (double &occ : mEig) {
+    if (!std::isfinite(occ) || occ < -occBoundTolerance ||
+        occ > 1.0 + occBoundTolerance)
+      return false;
+    occ = std::clamp(occ, 0.0, 1.0);
+    sumClamped += occ;
+  }
+  if (std::abs(sumClamped - expectedSpinElectrons) >
+      traceTolerance * std::max(1.0, expectedSpinElectrons))
+    return false;
+
+  std::vector<double> occKept;
+  std::vector<dcomplex> cKept;
+  for (size_t idx = 0; idx < nAO; ++idx) {
+    const size_t k = nAO - 1u - idx;
+    const double occ = mEig[k];
+    if (occ <= occPruneThreshold) continue;
+    occKept.push_back(occ);
+    cKept.insert(cKept.end(), cFull.begin() + static_cast<std::ptrdiff_t>(k * nAO),
+                 cFull.begin() + static_cast<std::ptrdiff_t>((k + 1u) * nAO));
+  }
+
+  double maxP = 0.0;
+  double maxResidual = 0.0;
+  const size_t nKeep = occKept.size();
+  for (size_t mu = 0; mu < nAO; ++mu) {
+    for (size_t nu = 0; nu < nAO; ++nu) {
+      dcomplex reconstructed(0.0, 0.0);
+      for (size_t m = 0; m < nKeep; ++m)
+        reconstructed += cKept[mu + m * nAO] * occKept[m] *
+            std::conj(cKept[nu + m * nAO]);
+      const dcomplex target = pMat[mu + nu * nAO];
+      if (!finiteComplex(reconstructed)) return false;
+      maxP = std::max(maxP, std::abs(target));
+      maxResidual = std::max(maxResidual, std::abs(reconstructed - target));
+    }
+  }
+  if (maxResidual > densityTolerance * std::max(1.0, maxP))
+    return false;
+
+  occupationsOut = std::move(occKept);
+  aoCoeffsOut = std::move(cKept);
+  return true;
+}
+
 } // namespace ChronusQ::aim
