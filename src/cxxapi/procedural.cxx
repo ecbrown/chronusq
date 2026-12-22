@@ -515,11 +515,16 @@ namespace ChronusQ {
             conventionalSCF->run(emPert);
             if(cube) ss->runCube(cubes);
 #if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
-            /* ConventionalSCFNew::run raises on iterative non-convergence; SKIP only preserves a guess. */
-            const bool scfWasSkipped = ss->scfControls.scfAlg == _SKIP_SCF;
-            aim::autoExportSingleSlater(
-                *ss, emPert, inFileName, false, 0.0, 0,
-                aim::singleSlaterExportConverged(true, scfWasSkipped));
+            const bool postScfExportsSameStem =
+                elecJob == JobType::SCF &&
+                (jobType == JobType::CI || jobType == JobType::PT || jobType == JobType::RT);
+            if (!postScfExportsSameStem) {
+              /* ConventionalSCFNew::run raises on iterative non-convergence; SKIP only preserves a guess. */
+              const bool scfWasSkipped = ss->scfControls.scfAlg == _SKIP_SCF;
+              aim::autoExportSingleSlater(
+                  *ss, emPert, inFileName, false, 0.0, 0,
+                  aim::singleSlaterExportConverged(true, scfWasSkipped));
+            }
 #endif
           }
         }

@@ -2,13 +2,14 @@
 
 # AIM wavefunction export and optional in-process analysis
 
-This page separates three ChronusQ integration routes: portable WFX files,
-structured `.aimh5` files, and an optional in-process AIM library. The source
-facts below were reviewed at ChronusQ commit `8b9b95b`; the correlated
-orbital follow-up below records the later source correction in commit
-`97a96c987bb7d218b35779cfe26ec7e5a5ac7ad1`. These statements describe code
-paths and build options; they do not certify a build, a downstream reader, or
-scientific agreement for every exported state.
+This page separates three ChronusQ integration routes: portable WFX files
+(`AIM-WFX-3.0`, plus `PGA-WFX-2.0` spinor metadata), structured `.aimh5`
+files, and the optional in-process AIM library (`CQ_ENABLE_AIM_DIRECT`). The
+current AIM 1.1.0 integration pins the hosted `libaim` bundle tracked in
+`src/aim/aim.manifest` and verified via `vendor_hosted_aim.sh --verify src/aim`.
+Live Rolling Zoo qualification results and test-inventory coverage are published
+at <https://ftp.ericcbrown.com/pub/aim/zoo/rolling/#chronusq> and
+<https://ftp.ericcbrown.com/pub/aim/zoo/rolling/test-inventory/>.
 
 ## Choose an interchange route
 
@@ -61,55 +62,43 @@ uses `H5F_ACC_TRUNC` and writes frame metadata for that snapshot, so repeated
 real-time saves to the same `.aimh5` path replace its previous contents. Keep
 WFX or archive snapshots separately when a full time series is required.
 
-## State and density limits
+## State, operator, and density limits
 
-WFX and `.aimh5` can preserve state identity, geometry, basis information,
-orbital or spinor data, and available one- and two-particle RDM records. The
-exporter records RDM basis scope, state links, trace checks, and coverage
-reasons when available. A missing or uncertified 2-RDM is represented as
-unavailable; a 1-RDM that supports topology or one-body integration does not
-make the pair density exact. Do not claim exact basin interaction energies
-(BIE) or other pair-density observables unless the consumer confirms a
-matching, usable full-space pair density for that state.
+WFX and `.aimh5` preserve state identity, geometry, basis information, orbital
+or spinor data, and available one- and two-particle RDM records, with explicit
+basis scope, state links, trace checks, and coverage reasons. A missing or
+uncertified 2-RDM is represented as unavailable; a 1-RDM that supports topology
+or one-body integration does not make the pair density exact.
 
-For four-component SCF states, the native two-electron integral-class record
-is emitted only when ChronusQ's operator matches the classes representable by
-the AIM record. Approximated or partial integral classes, a scaled Gaunt or
-gauge term, a non-default kinetic balance, and several other operator choices
-are withheld with a reason. Kohn-Sham states do not get an integral-class
-record because exchange-correlation is not represented by those four flags.
-The host may still export the wavefunction, but a consumer must not treat an
-absent record as a Dirac-Coulomb declaration.
-
-## Correlated primary orbitals and archived RDMs
-
-The source correction in commit `97a96c9` changes the standard orbital payload
-for a completed, selected one-component closed-shell MCSCF/CI root when its
-state-specific active 1-RDM passes validation. The standard `moOcc` and
-`moPrim*` fields in WFX and `.aimh5` then contain the natural occupations and
-natural orbitals of that selected active 1-RDM: inactive orbitals retain
-occupation 2, and active occupations are in descending order. `moEnergies`
-is omitted because these natural orbitals are not the reference Fock
-eigenvectors.
-
-The implementation is in `src/aim/aim_wfx_export.cxx` and
-`src/aim/aim_wfx_natural_orbitals.hpp` at source commit
-`97a96c987bb7d218b35779cfe26ec7e5a5ac7ad1`.
-
-The extended orbital data stay in ChronusQ's reference basis. `nExtMO` and
-`extMoPrim*` retain the reference electronic MOs, the archived full-space 1-RDM
-retains the inactive block and selected active 1-RDM in that basis, and the
-2-RDM remains in the active space with its explicit basis map to the reference
-orbitals. The natural-orbital rotation changes the standard orbital payload;
-it does not relabel the archived RDM tensors.
-
-Before exporting the natural-orbital payload, the helper checks that the
-selected active 1-RDM is finite and Hermitian, that its trace matches the
-active electron count, that its occupations are in range, and that its
-eigenvectors reconstruct the RDM. It also compares the reference and natural
-orbital AO density matrices to a `1e-10` tolerance. If a selected RDM is
-present but malformed or unreconstructible, `basisExportValid` is cleared and
-both WFX and HDF5 writers refuse the export.
+- **One-component open-shell determinants (`UHF`, `ROHF`):** Exact determinant
+  exchange is carried natively by the spin-labeled `Alpha`/`Beta` primary
+  orbitals rather than a fabricated spin-summed rank-2 archive tensor.
+  Unconverged or skipped SCF (`SCF/ALG=SKIP`) marks `pairUnavailable = true`.
+- **Four-component states (`4C-DC`, `4C-DCG`, `4C-DCB`):** The native two-electron
+  integral-class record is emitted only when ChronusQ's operator matches the
+  four exact classes representable by AIM (`(LL|LL)`, `(LL|SS)`, `(SS|SS)`,
+  and Gaunt/Breit at unit scale without approximations). `<AIM Native 4C
+  Operator Metadata>` is emitted exclusively for exact `4C-DCB` states (both
+  SCF/DHF and correlated `CI_UNRELAXED`/`ZVEC_RELAXED` roots with complete
+  energy manifests), never for `4C-DC`, `4C-DCG`, or approximated operators.
+  Under `aim run --bie auto`, exact 4c DHF runs `punctured_maxwell_field`;
+  correlated 4c `CASSCF`/`CASCI` records `bie_status="unavailable"`,
+  `bie_reason="field_pair_density_unsupported"` while preserving topology,
+  populations, and 1e/`Vnn` audits, and closes under the explicitly labeled
+  comparison mode `--bie on --bie-partition topological_component_sum`.
+- **Multicomponent (`NEO`) states (`NEOSS`, `MultiParticleMCWaveFunction`):**
+  Stationary real `MultiParticleMCWaveFunction` exports emit species natural
+  orbitals (`n_orb > 0`, `occ`, `orb_coeffs`) and, when ChronusQ provides the
+  cross-species 2-RDM (`getCrossTwoRDM`), reconstruct and validate the
+  full-orbital `(ea_n_e_orb, ea_n_sp_orb)` cross-species `gamma_ea` matching
+  `libaim`'s loaded electronic natural-orbital dimension (including the
+  extended reference MO diagonalization basis up to the 128-orbital
+  provider-independent eigensolver cutoff). Missing or 2c complex cross-species
+  RDMs are withheld with an explicit reason rather than synthesized.
+- **Kohn-Sham DFT and RI/Cholesky states:** KS-DFT does not receive an exact
+  integral-class record because exchange-correlation is not an integral class.
+  RI/Cholesky states record their runtime two-electron approximation and
+  withhold exact native energy manifests.
 
 ## Optional in-process AIM route
 
@@ -117,26 +106,42 @@ both WFX and HDF5 writers refuse the export.
 bundled `aim.c`/`aim.h` and `aim_direct_bridge.cxx`, links HDF5 and either the
 selected ChronusQ BLAS/LAPACK provider with a checked integer ABI or AIM's
 internal C17 math kernels when `CQ_AIM_FORCE_INTERNAL_LINALG=ON` is explicitly
-selected. At runtime, `CHRONUSQ_AIM_DIRECT` must be set to a nonempty value
-other than `0`, and `CHRONUSQ_AIM_EXPORT_DIR` must also be set.
+selected. At runtime:
 
-For a non-multicomponent wavefunction, the bridge copies the just-written
-`.aimh5` file to `<stem>_aim.aimh5`, calls AIM's HDF5 project routine on that
-copy, and can write `<stem>_aim.wfx`. Consequently the direct
-non-multicomponent path needs `CQ_ENABLE_AIM_H5` as well as
-`CQ_ENABLE_AIM_DIRECT`. For multicomponent states,
-the bridge constructs the AIM multicomponent state from the selected, solved
-ChronusQ snapshot and reports basin/species summary values to standard error.
-The current bridge does not persist that detailed multicomponent result as an
-AIM HDF5 analysis file. Its four-component multicomponent branch loads
-electron density from the exported WFX state, so that path also depends on
-WFX export.
+- `CHRONUSQ_AIM_EXPORT_DIR` enables export (must exist and be writable).
+- `CHRONUSQ_AIM_DIRECT` (nonempty, not `"0"`) enables in-process analysis.
+- `CHRONUSQ_AIM_DIRECT_BIE` selects the direct BIE mode: `off`/`0`
+  (topology and populations only), `on`/`1` (require canonical BIE), or `auto`
+  (default: run canonical BIE when supported, record unavailability otherwise).
 
-The direct build option's current help string says `libaim 0.0.1`, while
-`src/aim/AIM_BUNDLE.txt` identifies a pinned AIM 0.0.4 development candidate
-and source commit. These are inconsistent version labels. The option text and
-bundle provenance need reconciliation before the direct route is presented as
-a versioned, qualified host feature.
+For a non-multicomponent wavefunction, the bridge copies `<stem>.aimh5` to
+`<stem>_aim.aimh5`, calls `aim_h5_run_project_selected` with
+`populate_integrals = -1` (auto: `1` for scalar/2c, `0` for `dirac_4c`), and
+writes `<stem>_aim.wfx`. Documented scientific refusals (such as
+`no_isolated_attractor` on a `U91+` p-only shell) are read via
+`aim_h5_read_project_refusal` and logged explicitly. For multicomponent states,
+the bridge constructs `aim_mc_state` from the selected, solved snapshot (accepting
+both `AIM_XC_HF_EXCHANGE` and 1-electron `AIM_XC_EXACT_2RDM`) and reports
+basin/species summaries to standard error.
+
+## Five-pillar showcase examples (`examples/aim/`)
+
+Runnable reference decks and `examples/aim/run_aim_showcase.sh` cover all five
+qualification pillars:
+
+1. `01_h2o_1c_casscf_bie.inp`: water 1c SA-CASSCF(2,2)/6-31G(d) natural orbitals and BIE closure.
+2. `02a_h2o_4c_dcb_dhf.inp` & `02b_h2o_4c_dcb_casci.inp`: compact finite-Gaussian 4C-DCB water (exact geometry of AIM's installed `h2o.wfx`; `02a` produces `share/aim/examples/h2o_4c_dcb.wfx`).
+3. `03a_hdp_neoss.inp`, `03b_hdp_neo_fci.inp`, `03c_hcn_neo_casci.inp`: mean-field `NEOSS`, 2c `NEO-FCI`, and 1c `NEO-CASCI` with species natural orbitals and validated `ea_2rdm`.
+4. `04_h2o_rt_tdhf.inp`: laser-driven water `RT-TDHF/6-31G(d)` frames with non-stationary BIE refusal.
+5. `05a`–`05d`: honest refusals (`KS-DFT`, dynamic-all Cholesky `RI`, `2C-X2C`, and `U91+` p-only shell `no_isolated_attractor`).
+
+All multicomponent, relativistic, and time-dependent analyses follow the 4-part
+reporting discipline: (a) 3D `(n,b,r,c)` vs. 4D spacetime critical points
+(`rank4 = 3` ridge vs. `rank4 = 4, sig4 = -2` event), (b) joint-manifold
+mass-conormal zero-flux integration ($\sum_A N_A^{\mathrm{joint}} = 1$),
+(c) classical comparator line $\mathcal{C}_{\mathrm{cl}}(R_{\mathrm{cl}})$
+slices, and (d) explicit expectation-value definitions (full joint,
+comparator-line conditional, 3D one-body marginal, or 4D worldtube action).
 
 ## Qualification boundary
 
@@ -170,9 +175,9 @@ not get hidden by success in another.
 ## Source and distribution notices
 
 ChronusQ remains under the terms and notices in the repository's root
-`LICENSE`. The separately bundled AIM source retains `src/aim/LICENSE.aim`
+`LICENSE`. The separately bundled AIM source retains `src/aim/aim.LICENSE`
 and its MIT notice; distributions that include those sources must retain the
-MIT license text. Keep `src/aim/AIM_BUNDLE.txt` with the vendored sources for
+MIT license text. Keep `src/aim/aim.manifest` with the vendored sources for
 source and version provenance. This page does not replace either license or
 notice.
 
@@ -182,5 +187,5 @@ Implementation references: [`CMakeLists.txt`](../CMakeLists.txt),
 [`src/aim/aim_h5_writer.c`](../src/aim/aim_h5_writer.c),
 [`src/aim/aim_direct_bridge.cxx`](../src/aim/aim_direct_bridge.cxx),
 [`src/cxxapi/procedural.cxx`](../src/cxxapi/procedural.cxx),
-[`src/aim/AIM_BUNDLE.txt`](../src/aim/AIM_BUNDLE.txt), and
+[`src/aim/aim.manifest`](../src/aim/aim.manifest), and
 [`tests/mcscf/aim_export.cxx`](../tests/mcscf/aim_export.cxx).

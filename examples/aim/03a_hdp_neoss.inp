@@ -1,0 +1,57 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 3a: HD+ at R = 2.0 bohr — NEOSS (mean-field multicomponent SCF).
+# Both nuclei are quantum and distinguishable (QP0 = proton, QP1 = deuteron).
+[Molecule]
+charge = 1
+mult = 2
+geom:
+ H   0.000000000000 0.000000000000 -0.529177210903 QP0
+ H-2 0.000000000000 0.000000000000  0.529177210903 QP1
+
+[QM]
+reference = Real UHF
+job = SCF
+
+[QPQM]
+reference = Real UHF
+
+[SCF]
+NEO = TRUE
+GUESS = CLASSICAL
+QP0_GUESS = TIGHT
+QP1_GUESS = TIGHT
+EXTRAP = TRUE
+MAXITER = 512
+
+[BASIS]
+basis = cc-pvdz
+
+[QPBASIS]
+basis = prot-sp
+
+[QP1BASIS]
+definebasis = true
+basisdef:
+ ****
+ H 0
+ S 1 1.00
+ 7.9960300055516 1.0
+ P 1 1.00
+ 7.9960300055516 1.0
+ ****
+
+[INTS]
+ALG = INCORE
+
+[QPINTS]
+ALG = INCORE
+
+[EQPINTS]
+ALG = INCORE
+
+[QPQPINTS]
+ALG = INCORE
+
+[MISC]
+nsmp = 8
+mem = 512 MB

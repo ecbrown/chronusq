@@ -1,0 +1,47 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 2b: H2O finite-Gaussian-nucleus 4C-DCB CASCI(2,4)/STO-3G — exact geometry of h2o.wfx.
+# Exercises state-bound correlated 4C-DCB metadata, full-space spinor pair reconstruction,
+# honest auto-route refusal (field_pair_density_unsupported) with molecular 4c audit,
+# and explicit topological_component_sum comparison BIE.
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ O 0.000000000000  0.000000000000  0.117299997662
+ H 0.000000000000  0.757199999171 -0.469200001231
+ H 0.000000000000 -0.757199999171 -0.469200001231
+
+[QM]
+reference = 4CHF
+job = CI
+
+[BASIS]
+basis = sto-3g
+
+[SCF]
+guess = core
+maxiter = 200
+
+[MCSCF]
+JOBTYPE = CASCI
+NACTO = 4
+NACTE = 2
+NRoots = 1
+CIDIAGALG = FULLMATRIX
+
+[INTS]
+alg = incore
+libcint = true
+FiniteNuclei = true
+DC = true
+SSSS = true
+Gaunt = true
+Gauge = true
+SCHWARZ = 1e-100
+
+[MISC]
+nsmp = 8
+mem = 1 GB
+
+[PHYSCON]
+LEGACY_CONSTANTS = TRUE

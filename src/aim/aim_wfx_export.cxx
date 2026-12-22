@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -96,7 +97,9 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
     WavefunctionSnapshot &snap,
     const SingleSlater<MatsT, IntsT> &ss,
     int32_t nInactive, int32_t nActive, int32_t nReferenceMO,
-    const cqmatrix::Matrix<MatsT> &activeOneRDM) {
+    const cqmatrix::Matrix<MatsT> &activeOneRDM,
+    std::vector<dcomplex> *activeRotationOut = nullptr) {
+  if (activeRotationOut) activeRotationOut->clear();
   const bool isROHF = std::dynamic_pointer_cast<ROFock<MatsT, IntsT>>(ss.fockBuilder) != nullptr;
   if (ss.nC != 1 || (!ss.iCS && !isROHF) || nInactive < 0 || nActive <= 0 || nReferenceMO <= 0 ||
       nInactive > nReferenceMO || nActive > nReferenceMO - nInactive ||
@@ -174,7 +177,269 @@ ScalarNaturalOrbitalExportStatus populateScalarNaturalOrbitalPayload(
         snap.moPrimIm[static_cast<size_t>(m) * nPrim + primitive] = std::imag(coefficient);
     }
   clearIfZero(snap.moPrimIm);
+  if (activeRotationOut) *activeRotationOut = std::move(naturalOrbitals.activeRotation);
   return ScalarNaturalOrbitalExportStatus::valid;
+}
+
+bool diagonalizeOneRdmLikeAim(
+    int32_t n, const double *aSym, std::vector<double> &occDesc, std::vector<double> &uRev) {
+  occDesc.clear();
+  uRev.clear();
+  if (n <= 0 || n > 128 || !aSym) return false;
+  const size_t ns = static_cast<size_t>(n);
+  const size_t nn = ns * ns;
+  auto midpoint = [](double a, double b) {
+    if (std::fabs(a) <= DBL_MAX / 2.0 && std::fabs(b) <= DBL_MAX / 2.0) return (a + b) * 0.5;
+    return a * 0.5 + b * 0.5;
+  };
+  std::vector<double> d(ns, 0.0);
+  std::vector<double> Z(nn, 0.0);
+
+  if (n <= 4) {
+    double a[16] = {0.0}, v[16] = {0.0};
+    double peak = 0.0;
+    int scaleExp = 0;
+    for (int32_t i = 0; i < n; ++i) {
+      for (int32_t j = 0; j < n; ++j) {
+        const size_t ij = static_cast<size_t>(i) * ns + static_cast<size_t>(j);
+        a[ij] = midpoint(aSym[ij], aSym[static_cast<size_t>(j) * ns + static_cast<size_t>(i)]);
+        if (!std::isfinite(a[ij])) return false;
+        peak = std::fmax(peak, std::fabs(a[ij]));
+        v[ij] = (i == j) ? 1.0 : 0.0;
+      }
+    }
+    if (peak > std::sqrt(DBL_MAX) || (peak > 0.0 && peak < std::sqrt(DBL_MIN))) {
+      std::frexp(peak, &scaleExp);
+      for (int32_t i = 0; i < n * n; ++i) a[i] = std::ldexp(a[i], -scaleExp);
+      peak = std::ldexp(peak, -scaleExp);
+    }
+    if (n > 1) {
+      const double tol = 2.0 * DBL_EPSILON * peak;
+      bool converged = false;
+      for (int iter = 0; iter < 80; ++iter) {
+        int32_t p = 0, q = 1;
+        double off = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+          for (int32_t j = i + 1; j < n; ++j) {
+            const double x = std::fabs(a[static_cast<size_t>(i) * ns + static_cast<size_t>(j)]);
+            if (x > off) { off = x; p = i; q = j; }
+          }
+        }
+        if (off <= tol || off == 0.0) { converged = true; break; }
+        const size_t pp = static_cast<size_t>(p) * ns + static_cast<size_t>(p);
+        const size_t qq = static_cast<size_t>(q) * ns + static_cast<size_t>(q);
+        const size_t pq = static_cast<size_t>(p) * ns + static_cast<size_t>(q);
+        const double app = a[pp], aqq = a[qq], apq = a[pq];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0) ? 1.0 / (tau + std::hypot(1.0, tau))
+                                      : -1.0 / (-tau + std::hypot(1.0, tau));
+        const double c = 1.0 / std::hypot(1.0, t), s = t * c;
+        a[pp] = app - t * apq;
+        a[qq] = aqq + t * apq;
+        a[pq] = a[static_cast<size_t>(q) * ns + static_cast<size_t>(p)] = 0.0;
+        for (int32_t r = 0; r < n; ++r) {
+          if (r != p && r != q) {
+            const size_t rp = static_cast<size_t>(r) * ns + static_cast<size_t>(p);
+            const size_t rq = static_cast<size_t>(r) * ns + static_cast<size_t>(q);
+            const double arp = a[rp], arq = a[rq];
+            a[rp] = a[static_cast<size_t>(p) * ns + static_cast<size_t>(r)] = c * arp - s * arq;
+            a[rq] = a[static_cast<size_t>(q) * ns + static_cast<size_t>(r)] = s * arp + c * arq;
+          }
+          const size_t rp = static_cast<size_t>(r) * ns + static_cast<size_t>(p);
+          const size_t rq = static_cast<size_t>(r) * ns + static_cast<size_t>(q);
+          const double vrp = v[rp], vrq = v[rq];
+          v[rp] = c * vrp - s * vrq;
+          v[rq] = s * vrp + c * vrq;
+        }
+      }
+      if (!converged) return false;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+      d[static_cast<size_t>(i)] = std::ldexp(a[static_cast<size_t>(i) * ns + static_cast<size_t>(i)], scaleExp);
+      if (!std::isfinite(d[static_cast<size_t>(i)])) return false;
+    }
+    for (int32_t i = 0; i < n - 1; ++i) {
+      int32_t k = i;
+      for (int32_t j = i + 1; j < n; ++j)
+        if (d[static_cast<size_t>(j)] < d[static_cast<size_t>(k)]) k = j;
+      if (k != i) {
+        std::swap(d[static_cast<size_t>(i)], d[static_cast<size_t>(k)]);
+        for (int32_t r = 0; r < n; ++r)
+          std::swap(v[static_cast<size_t>(r) * ns + static_cast<size_t>(i)],
+                    v[static_cast<size_t>(r) * ns + static_cast<size_t>(k)]);
+      }
+    }
+    std::copy_n(v, nn, Z.begin());
+  } else {
+    std::vector<double> e(ns + 1u, 0.0);
+    double peak = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+      for (int32_t j = 0; j < n; ++j) {
+        const size_t ij = static_cast<size_t>(i) * ns + static_cast<size_t>(j);
+        Z[ij] = midpoint(aSym[ij], aSym[static_cast<size_t>(j) * ns + static_cast<size_t>(i)]);
+        if (!std::isfinite(Z[ij])) return false;
+        peak = std::fmax(peak, std::fabs(Z[ij]));
+      }
+    }
+    int scaleExp = 0;
+    if (peak > std::sqrt(DBL_MAX) || (peak > 0.0 && peak < std::sqrt(DBL_MIN))) {
+      std::frexp(peak, &scaleExp);
+      for (size_t k = 0; k < nn; ++k) Z[k] = std::ldexp(Z[k], -scaleExp);
+    }
+    for (int32_t i = n - 1; i >= 1; --i) {
+      const int32_t l = i - 1;
+      double h = 0.0, scale = 0.0;
+      if (l > 0) {
+        for (int32_t k = 0; k <= l; ++k) scale += std::fabs(Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)]);
+        if (scale == 0.0) {
+          e[static_cast<size_t>(i)] = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(l)];
+        } else {
+          for (int32_t k = 0; k <= l; ++k) {
+            Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)] /= scale;
+            const double val = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)];
+            h += val * val;
+          }
+          const double f0 = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(l)];
+          const double g0 = (f0 >= 0.0) ? -std::sqrt(h) : std::sqrt(h);
+          e[static_cast<size_t>(i)] = scale * g0;
+          h -= f0 * g0;
+          Z[static_cast<size_t>(i) * ns + static_cast<size_t>(l)] = f0 - g0;
+          double f = 0.0;
+          for (int32_t j = 0; j <= l; ++j) {
+            Z[static_cast<size_t>(j) * ns + static_cast<size_t>(i)] =
+                Z[static_cast<size_t>(i) * ns + static_cast<size_t>(j)] / h;
+            double g = 0.0;
+            for (int32_t k = 0; k <= j; ++k)
+              g += Z[static_cast<size_t>(j) * ns + static_cast<size_t>(k)] *
+                   Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)];
+            for (int32_t k = j + 1; k <= l; ++k)
+              g += Z[static_cast<size_t>(k) * ns + static_cast<size_t>(j)] *
+                   Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)];
+            e[static_cast<size_t>(j)] = g / h;
+            f += e[static_cast<size_t>(j)] * Z[static_cast<size_t>(i) * ns + static_cast<size_t>(j)];
+          }
+          const double hh = f / (h + h);
+          for (int32_t j = 0; j <= l; ++j) {
+            const double fj = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(j)];
+            const double gj = e[static_cast<size_t>(j)] - hh * fj;
+            e[static_cast<size_t>(j)] = gj;
+            for (int32_t k = 0; k <= j; ++k)
+              Z[static_cast<size_t>(j) * ns + static_cast<size_t>(k)] -=
+                  (fj * e[static_cast<size_t>(k)] + gj * Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)]);
+          }
+        }
+      } else {
+        e[static_cast<size_t>(i)] = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(l)];
+      }
+      d[static_cast<size_t>(i)] = h;
+    }
+    d[0] = 0.0;
+    e[0] = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+      const int32_t l = i - 1;
+      if (d[static_cast<size_t>(i)] != 0.0) {
+        for (int32_t j = 0; j <= l; ++j) {
+          double g = 0.0;
+          for (int32_t k = 0; k <= l; ++k)
+            g += Z[static_cast<size_t>(i) * ns + static_cast<size_t>(k)] *
+                 Z[static_cast<size_t>(k) * ns + static_cast<size_t>(j)];
+          for (int32_t k = 0; k <= l; ++k)
+            Z[static_cast<size_t>(k) * ns + static_cast<size_t>(j)] -=
+                g * Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i)];
+        }
+      }
+      d[static_cast<size_t>(i)] = Z[static_cast<size_t>(i) * ns + static_cast<size_t>(i)];
+      Z[static_cast<size_t>(i) * ns + static_cast<size_t>(i)] = 1.0;
+      for (int32_t j = 0; j <= l; ++j) {
+        Z[static_cast<size_t>(j) * ns + static_cast<size_t>(i)] = 0.0;
+        Z[static_cast<size_t>(i) * ns + static_cast<size_t>(j)] = 0.0;
+      }
+    }
+    for (int32_t i = 1; i < n; ++i) e[static_cast<size_t>(i - 1)] = e[static_cast<size_t>(i)];
+    e[ns - 1u] = 0.0;
+    for (int32_t l = 0; l < n; ++l) {
+      int32_t iter = 0;
+      int32_t m = l;
+      do {
+        for (m = l; m < n - 1; ++m) {
+          const double dd = std::fabs(d[static_cast<size_t>(m)]) + std::fabs(d[static_cast<size_t>(m + 1)]);
+          if (std::fabs(e[static_cast<size_t>(m)]) <= 1.0e-15 * dd) break;
+        }
+        if (m != l) {
+          if (++iter > 120) return false;
+          double g = (d[static_cast<size_t>(l + 1)] - d[static_cast<size_t>(l)]) /
+                     (2.0 * e[static_cast<size_t>(l)]);
+          double r = std::hypot(g, 1.0);
+          g = d[static_cast<size_t>(m)] - d[static_cast<size_t>(l)] +
+              e[static_cast<size_t>(l)] / (g + ((g >= 0.0) ? std::fabs(r) : -std::fabs(r)));
+          double s = 1.0, c = 1.0, p = 0.0;
+          int32_t i = m - 1;
+          for (; i >= l; --i) {
+            const double f = s * e[static_cast<size_t>(i)];
+            const double b = c * e[static_cast<size_t>(i)];
+            r = std::hypot(f, g);
+            e[static_cast<size_t>(i + 1)] = r;
+            if (r == 0.0) {
+              d[static_cast<size_t>(i + 1)] -= p;
+              e[static_cast<size_t>(m)] = 0.0;
+              break;
+            }
+            s = f / r;
+            c = g / r;
+            g = d[static_cast<size_t>(i + 1)] - p;
+            r = (d[static_cast<size_t>(i)] - g) * s + 2.0 * c * b;
+            p = s * r;
+            d[static_cast<size_t>(i + 1)] = g + p;
+            g = c * r - b;
+            for (int32_t k = 0; k < n; ++k) {
+              const double fz = Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i + 1)];
+              Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i + 1)] =
+                  s * Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i)] + c * fz;
+              Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i)] =
+                  c * Z[static_cast<size_t>(k) * ns + static_cast<size_t>(i)] - s * fz;
+            }
+          }
+          if (r == 0.0 && i >= l) continue;
+          d[static_cast<size_t>(l)] -= p;
+          e[static_cast<size_t>(l)] = g;
+          e[static_cast<size_t>(m)] = 0.0;
+        }
+      } while (m != l);
+    }
+    for (int32_t i = 0; i < n - 1; ++i) {
+      int32_t k = i;
+      double p = d[static_cast<size_t>(i)];
+      for (int32_t j = i + 1; j < n; ++j) {
+        if (d[static_cast<size_t>(j)] < p) { k = j; p = d[static_cast<size_t>(j)]; }
+      }
+      if (k != i) {
+        d[static_cast<size_t>(k)] = d[static_cast<size_t>(i)];
+        d[static_cast<size_t>(i)] = p;
+        for (int32_t r = 0; r < n; ++r)
+          std::swap(Z[static_cast<size_t>(r) * ns + static_cast<size_t>(i)],
+                    Z[static_cast<size_t>(r) * ns + static_cast<size_t>(k)]);
+      }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+      if (scaleExp != 0) d[static_cast<size_t>(i)] = std::ldexp(d[static_cast<size_t>(i)], scaleExp);
+      if (!std::isfinite(d[static_cast<size_t>(i)])) return false;
+    }
+  }
+
+  double maxAbsEv = 0.0;
+  for (int32_t j = 0; j < n; ++j) maxAbsEv = std::max(maxAbsEv, std::abs(d[static_cast<size_t>(j)]));
+  const double zeroThr = 1.0e-14 * std::max(1.0, maxAbsEv);
+  occDesc.assign(ns, 0.0);
+  uRev.assign(nn, 0.0);
+  for (int32_t j = 0; j < n; ++j) {
+    const int32_t src = n - 1 - j;
+    const double ev = d[static_cast<size_t>(src)];
+    occDesc[static_cast<size_t>(j)] = (std::abs(ev) <= zeroThr) ? 0.0 : ev;
+    for (int32_t p = 0; p < n; ++p)
+      uRev[static_cast<size_t>(j) * ns + static_cast<size_t>(p)] =
+          Z[static_cast<size_t>(p) * ns + static_cast<size_t>(src)];
+  }
+  return true;
 }
 
 std::string stateSpinSector(const WavefunctionSnapshot &snap) {
@@ -387,7 +652,7 @@ StateIdentityRecord makeCorrelatedStateIdentity(
   else if (record.solved && !record.converged)
     appendDataStatus(record, "ChronusQ convergence status was not supplied to the AIM exporter");
 
-  if (sSquared && static_cast<size_t>(nativeRoot) < sSquared->size()) {
+  if (!snap.isSpinor && sSquared && static_cast<size_t>(nativeRoot) < sSquared->size()) {
     const double s2 = sSquared->at(static_cast<size_t>(nativeRoot));
     if (std::isfinite(s2) && s2 >= -1.0e-12) {
       const double s = 0.5 * (std::sqrt(std::max(0.0, 1.0 + 4.0 * s2)) - 1.0);
@@ -402,7 +667,7 @@ StateIdentityRecord makeCorrelatedStateIdentity(
       }
     }
   }
-  if (spinExpect && static_cast<size_t>(nativeRoot) < spinExpect->size()) {
+  if (!snap.isSpinor && spinExpect && static_cast<size_t>(nativeRoot) < spinExpect->size()) {
     const double ms = spinExpect->at(static_cast<size_t>(nativeRoot))[2];
     if (std::isfinite(ms)) {
       record.hasSpinProjection = true;
@@ -410,9 +675,9 @@ StateIdentityRecord makeCorrelatedStateIdentity(
       record.spinSector += "; spin_projection_z=" + std::to_string(ms);
     }
   }
-  if (!record.hasMultiplicity)
+  if (!snap.isSpinor && !record.hasMultiplicity)
     appendDataStatus(record, "spin multiplicity unresolved: no usable ChronusQ state S-squared value");
-  if (!record.hasSpinProjection)
+  if (!snap.isSpinor && !record.hasSpinProjection)
     appendDataStatus(record, "spin projection unresolved: no usable ChronusQ state spin expectation value");
   return record;
 }
@@ -675,8 +940,9 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     const bool determinantFullPair = block.kind == "HF_DETERMINANT" &&
         block.basisScope == "full_space";
     block.fullSpaceReconstructionSupported = !explicitPairUnavailable &&
-        (determinantFullPair ? canReconstructFullHFDeterminantPair(snap, block)
-                             : canReconstructScalarFullPair(snap, block));
+        (snap.isSpinor ? canReconstructSpinorFullPair(snap, block)
+                       : (determinantFullPair ? canReconstructFullHFDeterminantPair(snap, block)
+                                              : canReconstructScalarFullPair(snap, block)));
     block.recordId = nextRecordId++;
     RDMBlockLink link;
     link.recordId = block.recordId;
@@ -705,7 +971,9 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.reason = block.fullSpaceReconstructionSupported
         ? (determinantFullPair
             ? "the complete rank-2 tensor was exactly factorized from the verified solved RHF determinant; its full-space trace, matching 1-RDM contraction, symmetries, and orbital map passed"
-            : "active-space 2-RDM; the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction verify the full-space pair")
+            : (snap.isSpinor
+                ? "active-space spinor 2-RDM; the fixed inactive determinant, spinor basis map, matching Hermitian 1-RDM, and active-pair trace/contraction verify the full-space pair"
+                : "active-space 2-RDM; the fixed inactive determinant, retained MO map, matching unrelaxed 1-RDM, and active-pair trace/contraction verify the full-space pair"))
         : (activeMapValid
             ? "ChronusQ supplied a 2-RDM, but full-space reconstruction did not pass the exactness checks"
             : "ChronusQ active-space 2-RDM basis could not be mapped to the exported orbital basis");
@@ -1270,6 +1538,91 @@ bool correlatedOneElectronEnergy(MCWaveFunction<MatsT, IntsT> &mcwfn, size_t roo
  * from the root's 1-RDM; the two-electron energy is the remainder of the root energy after the
  * nuclear repulsion and the one-electron energy, so the terms add up to the reported total by
  * construction. Withheld for applied fields and for states without a selected root. */
+/* Non-mutating one-electron energy of a PostHartreeFock root, evaluated by
+ * transforming the root's inactive-plus-active 1-RDM into the AO basis and
+ * contracting with reference.coreH. */
+template <typename MatsT, typename IntsT>
+bool postHFOneElectronEnergy(PostHartreeFock<MatsT, IntsT> &posthf, size_t root, double &e1) {
+  auto refPtr = posthf.reference();
+  if (!refPtr || !refPtr->coreH || root >= posthf.oneRDM.size() || !posthf.oneRDM[root])
+    return false;
+  auto &ref = *refPtr;
+  const size_t nAO = ref.nAlphaOrbital() * ref.nC;
+  const size_t fourCompOffset = (ref.nC == 4) ? ref.nAlphaOrbital() * 2u : 0u;
+  const size_t nCoreO = posthf.corrSpace.nFCore + posthf.corrSpace.nInact;
+  const size_t nCorrO = posthf.corrSpace.nCorrO;
+  if (nAO == 0u || fourCompOffset + nCoreO + nCorrO > nAO ||
+      posthf.oneRDM[root]->dimension() != nCorrO)
+    return false;
+  const double fc = (ref.nC == 1) ? 2.0 : 1.0;
+  cqmatrix::Matrix<MatsT> tmpPDM(nAO);
+  tmpPDM.clear();
+  for (size_t i = fourCompOffset; i < fourCompOffset + nCoreO; ++i)
+    tmpPDM(i, i) = MatsT(fc);
+  for (size_t p = 0; p < nCorrO; ++p)
+    for (size_t q = 0; q < nCorrO; ++q)
+      tmpPDM(fourCompOffset + nCoreO + p, fourCompOffset + nCoreO + q) = (*posthf.oneRDM[root])(p, q);
+  tmpPDM = tmpPDM.transform('C', ref.mo[0].pointer(), nAO, nAO);
+
+  const size_t hDim = ref.coreH->S().dimension();
+  const size_t hSize = hDim * hDim;
+  double ob = 0.0;
+  if (ref.nC == 1) {
+    if (hDim != nAO) return false;
+    ob = OperatorTrace(hSize, tmpPDM.pointer(), ref.coreH->S().pointer());
+  } else {
+    const auto spinPDM = tmpPDM.template spinScatter<MatsT>();
+    if (spinPDM.S().dimension() != hDim) return false;
+    ob = OperatorTrace(hSize, spinPDM.S().pointer(), ref.coreH->S().pointer());
+    if (ref.coreH->hasZ())
+      ob += OperatorTrace(hSize, spinPDM.Z().pointer(), ref.coreH->Z().pointer());
+    if (ref.coreH->hasXY()) {
+      ob += OperatorTrace(hSize, spinPDM.Y().pointer(), ref.coreH->Y().pointer());
+      ob += OperatorTrace(hSize, spinPDM.X().pointer(), ref.coreH->X().pointer());
+    }
+  }
+  e1 = 0.5 * ob;
+  return std::isfinite(e1);
+}
+
+template <typename MatsT, typename IntsT>
+void attachPostHFEnergyManifest(
+    WavefunctionSnapshot &snap, PostHartreeFock<MatsT, IntsT> &posthf, const ExportMetadata &meta,
+    const std::string &densityKind) {
+  auto refPtr = posthf.reference();
+  if (!refPtr) return;
+  auto &reference = *refPtr;
+  recordTwoElectronApproximationProvenance<IntsT>(
+      snap, reference.aoints_ ? reference.aoints_->TPI : nullptr);
+  snap.nativeEnergy = NativeEnergyManifest{};
+  auto withhold = [&snap, &reference](const std::string &why) {
+    withholdCorrelatedEnergyManifest<IntsT>(
+        snap, reference.aoints_ ? reference.aoints_->TPI : nullptr, why);
+  };
+  if (const std::string why = nativeEnergyWithholdReason(reference, snap, meta); !why.empty())
+    return withhold(why);
+  if (!meta.sourceCalculationConverged)
+    return withhold("source CI calculation did not report convergence");
+  if (snap.selectedStateId < 0 ||
+      static_cast<size_t>(snap.selectedStateId) >= posthf.StateEnergy.size())
+    return withhold("no selected root with a reported energy");
+  if (snap.hasExtFieldFrame)
+    return withhold("applied field: the energy decomposition is not exported");
+  const size_t root = static_cast<size_t>(snap.selectedStateId);
+  double e1 = 0.0;
+  if (!postHFOneElectronEnergy(posthf, root, e1))
+    return withhold("the one-electron energy of the selected root could not be evaluated");
+  const double total = posthf.StateEnergy.at(root);
+  const double nuclear = reference.molecule().nucRepEnergy;
+  snap.nativeEnergy = makeNativeEnergyManifest(
+      densityKind + "_ROOT_" + std::to_string(root),
+      {{"nuclear_repulsion", nuclear},
+       {"one_electron", e1},
+       {"two_electron", total - nuclear - e1},
+       {"exchange_correlation", 0.0}},
+      total);
+}
+
 template <typename MatsT, typename IntsT>
 void attachCorrelatedEnergyManifest(
     WavefunctionSnapshot &snap, MCWaveFunction<MatsT, IntsT> &mcwfn, const ExportMetadata &meta,
@@ -1622,8 +1975,19 @@ void populateSingleSlaterTyped(
         snap.rhfDeterminant2RdmUnavailableReason =
             "the full-space pair tensor requires a matching verified RHF determinant 1-RDM";
     } else if (!meta.isTDFrame) {
-      snap.rhfDeterminant1RdmUnavailableReason =
-          "exact determinant RDM export currently supports only real restricted closed-shell Hartree-Fock states";
+      const bool openShellHF = std::is_same_v<MatsT, double> && !ss.iCS && !isKS &&
+          dynamic_cast<HartreeFock<MatsT, IntsT> *>(&ss) != nullptr;
+      if (!meta.sourceCalculationCompleted || !meta.sourceCalculationConverged) {
+        snap.pairUnavailable = true;
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "the source SCF did not complete and converge; determinant pair data are unavailable";
+      } else if (openShellHF) {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "exact open-shell UHF/ROHF determinant exchange is carried by the spin-labeled Alpha/Beta primary orbitals rather than a spin-summed rank-2 archive tensor";
+      } else {
+        snap.rhfDeterminant1RdmUnavailableReason =
+            "exact determinant RDM export currently supports only real restricted closed-shell Hartree-Fock states";
+      }
       snap.rhfDeterminant2RdmUnavailableReason = snap.rhfDeterminant1RdmUnavailableReason;
     }
     return;
@@ -1739,6 +2103,8 @@ void populateSingleSlaterTyped(
       rdm1.re[static_cast<size_t>(p) * nElecMO + p] = snap.spinorOcc[p];
   }
   snap.oneRDMs.push_back(std::move(rdm1));
+  if (!meta.isTDFrame && (!meta.sourceCalculationCompleted || !meta.sourceCalculationConverged))
+    snap.pairUnavailable = true;
   appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
   snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
   if (projectCharge && ss.nC == 2) populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
@@ -1749,7 +2115,9 @@ void populateMCWaveFunctionTyped(
     WavefunctionSnapshot &snap,
     MCWaveFunction<MatsT, IntsT> &mcwfn,
     const EMPerturbation &pert,
-    const ExportMetadata &meta) {
+    const ExportMetadata &meta,
+    std::vector<dcomplex> *eActiveRotationOut = nullptr) {
+  if (eActiveRotationOut) eActiveRotationOut->clear();
   ExportMetadata refMeta = meta;
   if (refMeta.methodName.empty()) {
     if (mcwfn.MOPartition.scheme == GAS) refMeta.methodName = "GASSCF";
@@ -1769,7 +2137,7 @@ void populateMCWaveFunctionTyped(
   const int32_t nElecMO = static_cast<int32_t>(mopart.nElecMO);
   const double fc = (mcwfn.getnC() == 1) ? 2.0 : 1.0;
   const double expectedActiveElectrons = snap.nElectrons - fc * static_cast<double>(nInact);
-  snap.nFixedInactiveOrbitals = mcwfn.getnC() == 1 && nInact >= 0 &&
+  snap.nFixedInactiveOrbitals = nInact >= 0 &&
       nCorrO >= 0 && nInact <= nElecMO && nCorrO <= nElecMO - nInact
       ? nInact : -1;
 
@@ -1813,7 +2181,8 @@ void populateMCWaveFunctionTyped(
       if (static_cast<size_t>(meta.selectedRoot) < mcwfn.oneRDM.size()) {
         const auto status = populateScalarNaturalOrbitalPayload(
             snap, ss, nInact, nCorrO, nElecMO,
-            mcwfn.oneRDM[static_cast<size_t>(meta.selectedRoot)]);
+            mcwfn.oneRDM[static_cast<size_t>(meta.selectedRoot)],
+            eActiveRotationOut);
         if (status == ScalarNaturalOrbitalExportStatus::invalid)
           snap.basisExportValid = false;
       } else {
@@ -1930,7 +2299,7 @@ void populatePostHFTyped(
   const int32_t nElecMO = static_cast<int32_t>(corrS.nElecMO);
   const double coreOccupancy = snap.isSpinor ? 1.0 : 2.0;
   const double expectedActiveElectrons = snap.nElectrons - coreOccupancy * static_cast<double>(nInact);
-  snap.nFixedInactiveOrbitals = !snap.isSpinor && nInact >= 0 &&
+  snap.nFixedInactiveOrbitals = nInact >= 0 &&
       nCorrO >= 0 && nInact <= nElecMO && nCorrO <= nElecMO - nInact
       ? nInact : -1;
 
@@ -2058,10 +2427,7 @@ void populatePostHFTyped(
   rebuildCorrelatedStateCatalog(snap, meta, kind, posthf.NStates, &posthf.StateEnergy,
                                 posthf.SAWeight, posthf.StateAverage,
                                 posthf.SSqState, posthf.SExpectState);
-  auto &reference = *posthf.reference();
-  withholdCorrelatedEnergyManifest<IntsT>(
-      snap, reference.aoints_ ? reference.aoints_->TPI : nullptr,
-      "[CI] root: the reference determinant's energy terms do not describe a correlated root");
+  attachPostHFEnergyManifest(snap, posthf, meta, kind);
   /* finalizeStateRdmLinks verifies the retained MO map and the exact
    * inactive-plus-active reconstruction before publishing pair availability. */
   if (posthf.reference() && posthf.reference()->nC == 2) {
@@ -2078,9 +2444,13 @@ WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     bool isTDFrame,
     MCWaveFunction<MatsT, IntsT> *spMC,
     MCWaveFunction<MatsT, IntsT> *eMC,
+    const WavefunctionSnapshot *eSnap,
+    const std::vector<dcomplex> *eActiveRotation,
     InCore4indexTPI<MatsT> *gammaEP,
     bool gammaEIsFirst,
-    size_t stateIndex) {
+    size_t stateIndex,
+    std::string *eaWithholdReasonOut = nullptr) {
+  if (eaWithholdReasonOut) eaWithholdReasonOut->clear();
   WavefunctionSnapshot::QuantumSpeciesExport sp;
   sp.stateId = static_cast<int64_t>(stateIndex);
   const Molecule &mol = spSS.molecule();
@@ -2140,14 +2510,90 @@ WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     const size_t nOccAct = nInact + nCorrO;
     cqmatrix::Matrix<MatsT> *actRDM1 = stateIndex < spMC->oneRDM.size()
         ? &spMC->oneRDM[stateIndex] : nullptr;
-    if (actRDM1 || nCorrO == 0u) {
+    bool spHasNaturalOrbitals = false;
+    std::vector<dcomplex> spActiveRotation;
+    if (!isTDFrame && std::is_same_v<MatsT, double> && spSS.nC == 1 && nOccAct > 0u &&
+        nOccAct <= nAO && spSS.aoints_ && spSS.aoints_->overlap &&
+        spSS.aoints_->overlap->matrix().dimension() == nAO &&
+        (actRDM1 || nCorrO == 0u) && ubasis.valid && nPrims > 0) {
+      std::vector<dcomplex> refAO(nAO * nOccAct, 0.0);
+      std::vector<dcomplex> refS(nAO * nAO, 0.0);
+      std::vector<dcomplex> refPrim(static_cast<size_t>(nPrims) * nOccAct, 0.0);
+      for (size_t m = 0; m < nOccAct; ++m) {
+        for (size_t mu = 0; mu < nAO; ++mu) refAO[mu + m * nAO] = spSS.mo[0](mu, m);
+        for (const auto &map : ubasis.aoToLarge)
+          refPrim[static_cast<size_t>(map.primIdx) + m * static_cast<size_t>(nPrims)] +=
+              dcomplex(reVal(spSS.mo[0](map.aoIdx, m)) * map.weight, 0.0);
+      }
+      const auto &srcS = spSS.aoints_->overlap->matrix();
+      for (size_t nu = 0; nu < nAO; ++nu)
+        for (size_t mu = 0; mu < nAO; ++mu)
+          refS[mu + nu * nAO] = srcS(mu, nu);
+      if (nCorrO > 0u && actRDM1) {
+        std::vector<dcomplex> actRDM(nCorrO * nCorrO, 0.0);
+        for (size_t p = 0; p < nCorrO; ++p)
+          for (size_t q = 0; q < nCorrO; ++q)
+            actRDM[p + q * nCorrO] = (*actRDM1)(p, q);
+        const double expectedAct = sp.nParticles - static_cast<double>(nInact);
+        const double maxOcc = (sp.statistics == "FERMION") ? 1.0 : std::max(0.0, expectedAct);
+        ScalarNaturalOrbitals spNO;
+        if (makeScalarNaturalOrbitals(nAO, static_cast<size_t>(nPrims), nOccAct, nInact, nCorrO,
+                                      expectedAct, refAO, refS, refPrim, actRDM, spNO,
+                                      1.0, maxOcc)) {
+          sp.nOrb = static_cast<int32_t>(nOccAct);
+          sp.orbOcc = std::move(spNO.occupations);
+          sp.orbCoeffs.assign(nOccAct * static_cast<size_t>(nPrims), 0.0);
+          bool realOK = true;
+          for (size_t m = 0; m < nOccAct && realOK; ++m)
+            for (int32_t ip = 0; ip < nPrims; ++ip) {
+              const dcomplex c = spNO.primitiveCoefficients[static_cast<size_t>(ip) + m * static_cast<size_t>(nPrims)];
+              if (!std::isfinite(std::real(c)) || std::abs(std::imag(c)) > 1.0e-10) {
+                realOK = false;
+                break;
+              }
+              sp.orbCoeffs[m * static_cast<size_t>(nPrims) + static_cast<size_t>(ip)] = std::real(c);
+            }
+          if (realOK) {
+            sp.primRDM1.clear();
+            spActiveRotation = std::move(spNO.activeRotation);
+            spHasNaturalOrbitals = true;
+          } else {
+            sp.nOrb = 0;
+            sp.orbOcc.clear();
+            sp.orbCoeffs.clear();
+          }
+        }
+      } else if (nCorrO == 0u) {
+        double maxGramErr = 0.0;
+        for (size_t p = 0; p < nInact; ++p)
+          for (size_t q = 0; q < nInact; ++q) {
+            dcomplex g = 0.0;
+            for (size_t mu = 0; mu < nAO; ++mu)
+              for (size_t nu = 0; nu < nAO; ++nu)
+                g += std::conj(refAO[mu + p * nAO]) * refS[mu + nu * nAO] * refAO[nu + q * nAO];
+            maxGramErr = std::max(maxGramErr, std::abs(g - dcomplex(p == q ? 1.0 : 0.0, 0.0)));
+          }
+        if (maxGramErr <= 1.0e-8) {
+          sp.nOrb = static_cast<int32_t>(nInact);
+          sp.orbOcc.assign(nInact, 1.0);
+          sp.orbCoeffs.assign(nInact * static_cast<size_t>(nPrims), 0.0);
+          for (size_t m = 0; m < nInact; ++m)
+            for (int32_t ip = 0; ip < nPrims; ++ip)
+              sp.orbCoeffs[m * static_cast<size_t>(nPrims) + static_cast<size_t>(ip)] =
+                  std::real(refPrim[static_cast<size_t>(ip) + m * static_cast<size_t>(nPrims)]);
+          sp.primRDM1.clear();
+          spHasNaturalOrbitals = true;
+        }
+      }
+    }
+    if (!spHasNaturalOrbitals && (actRDM1 || nCorrO == 0u)) {
       cqmatrix::Matrix<MatsT> dMO(nOccAct);
       dMO.clear();
       for (size_t i = 0; i < nInact; ++i) dMO(i, i) = MatsT(1.0);
       if (actRDM1) {
-      for (size_t t = 0; t < nCorrO; ++t)
-        for (size_t u = 0; u < nCorrO; ++u)
-          dMO(nInact + t, nInact + u) = (*actRDM1)(t, u);
+        for (size_t t = 0; t < nCorrO; ++t)
+          for (size_t u = 0; u < nCorrO; ++u)
+            dMO(nInact + t, nInact + u) = (*actRDM1)(t, u);
       }
       cqmatrix::Matrix<MatsT> dAO(nAO);
       std::vector<MatsT> scr(nAO * nOccAct);
@@ -2161,23 +2607,270 @@ WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     }
 
     if (gammaEP && eMC && eMC->MOPartition.nCorrO > 0 && nCorrO > 0) {
-      const int32_t ne = static_cast<int32_t>(eMC->MOPartition.nCorrO);
-      const int32_t nsp = static_cast<int32_t>(nCorrO);
-      const size_t pairDim = static_cast<size_t>(ne) * nsp;
-      sp.hasEa2RDM = true;
-      sp.eaNEOrb = ne;
-      sp.eaNSpOrb = nsp;
-      sp.gammaEa.assign(pairDim * pairDim, 0.0);
-      for (int32_t i = 0; i < ne; ++i) {
-        for (int32_t j = 0; j < ne; ++j) {
-          for (int32_t a = 0; a < nsp; ++a) {
-            for (int32_t b = 0; b < nsp; ++b) {
-              const MatsT v = gammaEIsFirst ? (*gammaEP)(i, j, a, b) : (*gammaEP)(a, b, i, j);
-              const size_t row = static_cast<size_t>(i) * nsp + a;
-              const size_t col = static_cast<size_t>(j) * nsp + b;
-              sp.gammaEa[row * pairDim + col] = reVal(v);
-            }
+      const size_t eInact = eMC->MOPartition.nInact + eMC->MOPartition.nFCore;
+      const size_t eCorr = eMC->MOPartition.nCorrO;
+      const size_t eTotalOrb = eInact + eCorr;
+      const size_t sTotalOrb = nInact + nCorrO;
+      const bool useExtElectronicBasis = eSnap != nullptr && eSnap->nExtMO > 0;
+      const RDM1Block *selectedERdm1 = nullptr;
+      if (useExtElectronicBasis) {
+        const size_t nExt = static_cast<size_t>(eSnap->nExtMO);
+        const size_t nExt2 = nExt <= std::numeric_limits<size_t>::max() / nExt ? nExt * nExt : 0u;
+        for (const auto &block : eSnap->oneRDMs) {
+          if (block.stateId == eSnap->selectedStateId && block.dimension == eSnap->nExtMO &&
+              nExt2 > 0u && block.re.size() == nExt2 &&
+              (block.im.empty() ||
+               std::all_of(block.im.begin(), block.im.end(),
+                           [](double x) { return std::isfinite(x) && std::abs(x) <= 1.0e-13; }))) {
+            selectedERdm1 = &block;
+            break;
           }
+        }
+      }
+      const bool baseReady = !isTDFrame && std::is_same_v<MatsT, double> &&
+          eMC->getnC() == 1 && spSS.nC == 1 && spHasNaturalOrbitals &&
+          eSnap != nullptr && sp.nOrb == static_cast<int32_t>(sTotalOrb) &&
+          sp.orbOcc.size() == sTotalOrb && spActiveRotation.size() == nCorrO * nCorrO;
+      const bool canRotateFull = baseReady && (useExtElectronicBasis
+          ? (selectedERdm1 != nullptr && eSnap->nExtMO >= static_cast<int32_t>(eTotalOrb))
+          : (eActiveRotation != nullptr && eSnap->nMO == static_cast<int32_t>(eTotalOrb) &&
+             eSnap->moOcc.size() == eTotalOrb && eActiveRotation->size() == eCorr * eCorr));
+      if (!canRotateFull) {
+        if (eaWithholdReasonOut)
+          *eaWithholdReasonOut =
+              "cross-species e-a 2-RDM withheld: matching full-orbital real natural-orbital bases are unavailable";
+      } else if (useExtElectronicBasis && eSnap->nExtMO > 128) {
+        if (eaWithholdReasonOut)
+          *eaWithholdReasonOut =
+              "cross-species e-a 2-RDM withheld: extended electronic basis exceeds provider-independent 128-orbital eigensolver cutoff";
+      } else {
+        const size_t actDim = eCorr * nCorrO;
+        std::vector<double> gAct(actDim * actDim, 0.0);
+        bool finiteAct = true;
+        for (size_t i = 0; i < eCorr && finiteAct; ++i)
+          for (size_t j = 0; j < eCorr && finiteAct; ++j)
+            for (size_t a = 0; a < nCorrO && finiteAct; ++a)
+              for (size_t b = 0; b < nCorrO && finiteAct; ++b) {
+                const MatsT v = gammaEIsFirst ? (*gammaEP)(i, j, a, b) : (*gammaEP)(a, b, i, j);
+                const double vr = reVal(v);
+                if (!std::isfinite(vr) || std::abs(imVal(v)) > 1.0e-10) {
+                  finiteAct = false;
+                  break;
+                }
+                gAct[(i * nCorrO + a) * actDim + (j * nCorrO + b)] = vr;
+              }
+        size_t outEOrb = eTotalOrb;
+        std::vector<double> eTargetOcc;
+        std::vector<double> fullG;
+        size_t pairDim = 0u;
+        bool validBuild = finiteAct;
+        if (useExtElectronicBasis) {
+          const size_t nExt = static_cast<size_t>(eSnap->nExtMO);
+          outEOrb = nExt;
+          if (nExt > std::numeric_limits<size_t>::max() / sTotalOrb) {
+            validBuild = false;
+          } else {
+            pairDim = nExt * sTotalOrb;
+            if (pairDim > std::numeric_limits<size_t>::max() / pairDim ||
+                pairDim * pairDim > 16u * 1024u * 1024u)
+              validBuild = false;
+          }
+          std::vector<double> uRev;
+          if (validBuild)
+            validBuild = diagonalizeOneRdmLikeAim(
+                eSnap->nExtMO, selectedERdm1->re.data(), eTargetOcc, uRev);
+          if (validBuild) {
+            // Rotate only species active indices (a, b) -> (A, B); electronic (i, j) stay in reference active MO basis.
+            std::vector<double> gSp1(actDim * actDim, 0.0);
+            std::vector<double> gActSpNO(actDim * actDim, 0.0);
+            for (size_t i = 0; i < eCorr; ++i)
+              for (size_t j = 0; j < eCorr; ++j)
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t b = 0; b < nCorrO; ++b) {
+                    double sum = 0.0;
+                    for (size_t a = 0; a < nCorrO; ++a)
+                      sum += std::real(spActiveRotation[a + A * nCorrO]) *
+                             gAct[(i * nCorrO + a) * actDim + (j * nCorrO + b)];
+                    gSp1[(i * nCorrO + A) * actDim + (j * nCorrO + b)] = sum;
+                  }
+            for (size_t i = 0; i < eCorr; ++i)
+              for (size_t j = 0; j < eCorr; ++j)
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t B = 0; B < nCorrO; ++B) {
+                    double sum = 0.0;
+                    for (size_t b = 0; b < nCorrO; ++b)
+                      sum += std::real(spActiveRotation[b + B * nCorrO]) *
+                             gSp1[(i * nCorrO + A) * actDim + (j * nCorrO + b)];
+                    gActSpNO[(i * nCorrO + A) * actDim + (j * nCorrO + B)] = sum;
+                  }
+
+            const size_t refPairDim = eTotalOrb * sTotalOrb;
+            std::vector<double> gRef(refPairDim * refPairDim, 0.0);
+            for (size_t p = 0; p < eInact; ++p)
+              for (size_t A = 0; A < sTotalOrb; ++A) {
+                const size_t idx = p * sTotalOrb + A;
+                gRef[idx * refPairDim + idx] = selectedERdm1->re[p * nExt + p] * sp.orbOcc[A];
+              }
+            for (size_t p = eInact; p < eTotalOrb; ++p)
+              for (size_t q = eInact; q < eTotalOrb; ++q) {
+                for (size_t A = 0; A < nInact; ++A)
+                  gRef[(p * sTotalOrb + A) * refPairDim + (q * sTotalOrb + A)] =
+                      selectedERdm1->re[p * nExt + q] * sp.orbOcc[A];
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t B = 0; B < nCorrO; ++B) {
+                    const size_t row = p * sTotalOrb + (nInact + A);
+                    const size_t col = q * sTotalOrb + (nInact + B);
+                    gRef[row * refPairDim + col] =
+                        gActSpNO[((p - eInact) * nCorrO + A) * actDim + ((q - eInact) * nCorrO + B)];
+                  }
+              }
+
+            // Contract (p, q in 0..eTotalOrb-1) -> (I, J in 0..nExt-1) via uRev (row I, col p).
+            std::vector<double> half(pairDim * refPairDim, 0.0);
+            for (size_t I = 0; I < nExt; ++I) {
+              const double *uRow = uRev.data() + I * nExt;
+              for (size_t A = 0; A < sTotalOrb; ++A) {
+                double *hRow = half.data() + (I * sTotalOrb + A) * refPairDim;
+                for (size_t p = 0; p < eTotalOrb; ++p) {
+                  const double up = uRow[p];
+                  if (up == 0.0) continue;
+                  const double *gRow = gRef.data() + (p * sTotalOrb + A) * refPairDim;
+                  for (size_t c = 0; c < refPairDim; ++c) hRow[c] += up * gRow[c];
+                }
+              }
+            }
+            fullG.assign(pairDim * pairDim, 0.0);
+            for (size_t I = 0; I < nExt; ++I)
+              for (size_t A = 0; A < sTotalOrb; ++A) {
+                const double *hRow = half.data() + (I * sTotalOrb + A) * refPairDim;
+                double *fRow = fullG.data() + (I * sTotalOrb + A) * pairDim;
+                for (size_t J = 0; J < nExt; ++J) {
+                  const double *uCol = uRev.data() + J * nExt;
+                  for (size_t B = 0; B < sTotalOrb; ++B) {
+                    double sum = 0.0;
+                    for (size_t q = 0; q < eTotalOrb; ++q)
+                      sum += uCol[q] * hRow[q * sTotalOrb + B];
+                    fRow[J * sTotalOrb + B] = sum;
+                  }
+                }
+              }
+          }
+        } else {
+          // Rotate active block: G_NO[I,J;A,B] = sum_{p,q,a,b} Ue[p,I] Ue[q,J] Us[a,A] Us[b,B] G_ref[p,q;a,b]
+          eTargetOcc = eSnap->moOcc;
+          pairDim = eTotalOrb * sTotalOrb;
+          std::vector<double> gRot1(actDim * actDim, 0.0);
+          std::vector<double> gRot2(actDim * actDim, 0.0);
+          std::vector<double> gRot3(actDim * actDim, 0.0);
+          std::vector<double> gActNO(actDim * actDim, 0.0);
+          if (validBuild) {
+            for (size_t I = 0; I < eCorr; ++I)
+              for (size_t j = 0; j < eCorr; ++j)
+                for (size_t a = 0; a < nCorrO; ++a)
+                  for (size_t b = 0; b < nCorrO; ++b) {
+                    double sum = 0.0;
+                    for (size_t p = 0; p < eCorr; ++p)
+                      sum += std::real((*eActiveRotation)[p + I * eCorr]) *
+                             gAct[(p * nCorrO + a) * actDim + (j * nCorrO + b)];
+                    gRot1[(I * nCorrO + a) * actDim + (j * nCorrO + b)] = sum;
+                  }
+            for (size_t I = 0; I < eCorr; ++I)
+              for (size_t J = 0; J < eCorr; ++J)
+                for (size_t a = 0; a < nCorrO; ++a)
+                  for (size_t b = 0; b < nCorrO; ++b) {
+                    double sum = 0.0;
+                    for (size_t q = 0; q < eCorr; ++q)
+                      sum += std::real((*eActiveRotation)[q + J * eCorr]) *
+                             gRot1[(I * nCorrO + a) * actDim + (q * nCorrO + b)];
+                    gRot2[(I * nCorrO + a) * actDim + (J * nCorrO + b)] = sum;
+                  }
+            for (size_t I = 0; I < eCorr; ++I)
+              for (size_t J = 0; J < eCorr; ++J)
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t b = 0; b < nCorrO; ++b) {
+                    double sum = 0.0;
+                    for (size_t a = 0; a < nCorrO; ++a)
+                      sum += std::real(spActiveRotation[a + A * nCorrO]) *
+                             gRot2[(I * nCorrO + a) * actDim + (J * nCorrO + b)];
+                    gRot3[(I * nCorrO + A) * actDim + (J * nCorrO + b)] = sum;
+                  }
+            for (size_t I = 0; I < eCorr; ++I)
+              for (size_t J = 0; J < eCorr; ++J)
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t B = 0; B < nCorrO; ++B) {
+                    double sum = 0.0;
+                    for (size_t b = 0; b < nCorrO; ++b)
+                      sum += std::real(spActiveRotation[b + B * nCorrO]) *
+                             gRot3[(I * nCorrO + A) * actDim + (J * nCorrO + b)];
+                    gActNO[(I * nCorrO + A) * actDim + (J * nCorrO + B)] = sum;
+                  }
+          }
+          fullG.assign(pairDim * pairDim, 0.0);
+          if (validBuild) {
+            for (size_t i = 0; i < eInact; ++i)
+              for (size_t a = 0; a < nInact; ++a) {
+                const size_t idx = i * sTotalOrb + a;
+                fullG[idx * pairDim + idx] = eTargetOcc[i];
+              }
+            for (size_t i = 0; i < eInact; ++i)
+              for (size_t a = nInact; a < sTotalOrb; ++a) {
+                const size_t idx = i * sTotalOrb + a;
+                fullG[idx * pairDim + idx] = eTargetOcc[i] * sp.orbOcc[a];
+              }
+            for (size_t i = eInact; i < eTotalOrb; ++i)
+              for (size_t a = 0; a < nInact; ++a) {
+                const size_t idx = i * sTotalOrb + a;
+                fullG[idx * pairDim + idx] = eTargetOcc[i];
+              }
+            for (size_t I = 0; I < eCorr; ++I)
+              for (size_t J = 0; J < eCorr; ++J)
+                for (size_t A = 0; A < nCorrO; ++A)
+                  for (size_t B = 0; B < nCorrO; ++B) {
+                    const size_t row = (eInact + I) * sTotalOrb + (nInact + A);
+                    const size_t col = (eInact + J) * sTotalOrb + (nInact + B);
+                    fullG[row * pairDim + col] = gActNO[(I * nCorrO + A) * actDim + (J * nCorrO + B)];
+                  }
+          }
+        }
+        bool validEa = validBuild && pairDim > 0u && fullG.size() == pairDim * pairDim;
+        auto closeEa = [](double a, double b) {
+          return std::isfinite(a) && std::isfinite(b) &&
+              std::abs(a - b) <= 1.0e-6 * std::max(1.0, std::max(std::abs(a), std::abs(b)));
+        };
+        double trEa = 0.0;
+        for (size_t r = 0; r < pairDim && validEa; ++r) {
+          for (size_t c = 0; c < pairDim && validEa; ++c) {
+            if (!closeEa(fullG[r * pairDim + c], fullG[c * pairDim + r])) validEa = false;
+          }
+          trEa += fullG[r * pairDim + r];
+        }
+        const double neCount = static_cast<double>(eSnap->nElectrons);
+        const double nsCount = sp.nParticles;
+        if (validEa && !closeEa(trEa, neCount * nsCount)) validEa = false;
+        for (size_t i = 0; i < outEOrb && validEa; ++i)
+          for (size_t j = 0; j < outEOrb && validEa; ++j) {
+            double contracted = 0.0;
+            for (size_t a = 0; a < sTotalOrb; ++a)
+              contracted += fullG[(i * sTotalOrb + a) * pairDim + (j * sTotalOrb + a)];
+            const double expected = (i == j) ? nsCount * eTargetOcc[i] : 0.0;
+            if (!closeEa(contracted, expected)) validEa = false;
+          }
+        for (size_t a = 0; a < sTotalOrb && validEa; ++a)
+          for (size_t b = 0; b < sTotalOrb && validEa; ++b) {
+            double contracted = 0.0;
+            for (size_t i = 0; i < outEOrb; ++i)
+              contracted += fullG[(i * sTotalOrb + a) * pairDim + (i * sTotalOrb + b)];
+            const double expected = (a == b) ? neCount * sp.orbOcc[a] : 0.0;
+            if (!closeEa(contracted, expected)) validEa = false;
+          }
+        if (validEa) {
+          sp.hasEa2RDM = true;
+          sp.eaNEOrb = static_cast<int32_t>(outEOrb);
+          sp.eaNSpOrb = static_cast<int32_t>(sTotalOrb);
+          sp.gammaEa = std::move(fullG);
+        } else if (eaWithholdReasonOut) {
+          *eaWithholdReasonOut =
+              "cross-species e-a 2-RDM withheld: reconstructed full-orbital tensor failed symmetry, trace, or partial-trace validation";
         }
       }
     }
@@ -2227,7 +2920,7 @@ void populateMultiParticleSingleSlaterTyped(
     auto spSS = mpss.getSubSS(label);
     if (!spSS) continue;
     snap.quantumSpecies.push_back(buildQuantumSpeciesExport<MatsT, IntsT>(
-        label, *spSS, meta.isTDFrame, nullptr, nullptr, nullptr, true, 0u));
+        label, *spSS, meta.isTDFrame, nullptr, nullptr, nullptr, nullptr, nullptr, true, 0u));
   }
 }
 
@@ -2252,7 +2945,8 @@ void populateMultiParticleMCWaveFunctionTyped(
     else if (eWfn->MOPartition.scheme == RAS) eMeta.methodName = "NEO-RASSCF";
     else eMeta.methodName = "NEO-CASSCF";
   }
-  populateMCWaveFunctionTyped(snap, *eWfn, pert, eMeta);
+  std::vector<dcomplex> eActiveRotation;
+  populateMCWaveFunctionTyped(snap, *eWfn, pert, eMeta, &eActiveRotation);
   snap.nativeEnergy = NativeEnergyManifest{};
   snap.nativeEnergy.withheldReason = "multicomponent (NEO) state: the electronic subsystem energy is not the state energy";
   rebuildCorrelatedStateCatalog(snap, meta, correlatedDensityKind(eMeta),
@@ -2288,9 +2982,15 @@ void populateMultiParticleMCWaveFunctionTyped(
         eFirst = false;
       }
     }
+    std::string eaWithholdReason;
     snap.quantumSpecies.push_back(buildQuantumSpeciesExport<MatsT, IntsT>(
-        label, spWfn->reference(), meta.isTDFrame, spWfn.get(), eWfn.get(), gammaPtr, eFirst,
-        selectedRoot));
+        label, spWfn->reference(), meta.isTDFrame, spWfn.get(), eWfn.get(),
+        &snap, &eActiveRotation, gammaPtr, eFirst, selectedRoot, &eaWithholdReason));
+    if (!eaWithholdReason.empty()) {
+      for (auto &state : snap.stateIdentities)
+        if (state.stateId == snap.selectedStateId)
+          appendDataStatus(state, eaWithholdReason);
+    }
   }
 }
 
@@ -2335,6 +3035,8 @@ bool nativeMetadataToken(const std::string &value, size_t capacity) {
   return std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c) == 0; });
 }
 
+} // namespace
+
 void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
   snap.native4cOperatorMetadata.clear();
   if (!snap.isFourComp || !snap.quantumSpecies.empty() || snap.relHamiltonian != "4C-DCB" ||
@@ -2351,10 +3053,16 @@ void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
     state = &candidate;
   }
   if (!state || !state->solved || !state->converged || !state->hasEnergy ||
-      state->hasNativeRoot || state->nativeRootIndexBase != -1 ||
-      state->symmetry != "UNKNOWN" || state->method.empty() || state->spinSector.empty() ||
+      !nativeMetadataToken(state->symmetry, 64u) || state->method.empty() || state->spinSector.empty() ||
       (state->densityKind != "SCF" && state->densityKind != "DHF" &&
-       state->densityKind != "PRIMARY_ORBITALS")) return;
+       state->densityKind != "PRIMARY_ORBITALS" &&
+       state->densityKind != "CI_UNRELAXED" && state->densityKind != "ZVEC_RELAXED")) return;
+  const bool validRoot = state->hasNativeRoot
+      ? (state->nativeRootResolved &&
+         (state->nativeRootIndexBase == 0 || state->nativeRootIndexBase == 1) &&
+         state->nativeRoot >= state->nativeRootIndexBase)
+      : (state->nativeRootIndexBase == -1);
+  if (!validRoot) return;
 
   const RDMBlockLink *oneRdmLink = nullptr;
   for (const auto &link : state->links) {
@@ -2382,8 +3090,8 @@ void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
            << "STATE_ID " << state->stateId << "\n"
            << "DENSITY_KIND " << state->densityKind << "\n"
            << "MANIFEST_STATE " << snap.nativeEnergy.state << "\n"
-           << "NATIVE_ROOT NA\n"
-           << "ROOT_INDEX_BASE NA\n"
+           << "NATIVE_ROOT " << (state->hasNativeRoot ? std::to_string(state->nativeRoot) : "NA") << "\n"
+           << "ROOT_INDEX_BASE " << (state->hasNativeRoot ? std::to_string(state->nativeRootIndexBase) : "NA") << "\n"
            << "METHOD " << state->method << "\n"
            << "SYMMETRY " << state->symmetry << "\n"
            << "SPIN_SECTOR " << state->spinSector << "\n"
@@ -2398,8 +3106,6 @@ void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
            << "COMPLETE " << (complete ? 1 : 0) << "\n";
   snap.native4cOperatorMetadata = metadata.str();
 }
-
-} // namespace
 
 WavefunctionSnapshot extractSnapshotFromSingleSlater(
     SingleSlaterBase &ss, const EMPerturbation &pert, const ExportMetadata &meta) {
@@ -2437,6 +3143,7 @@ WavefunctionSnapshot extractSnapshotFromMCWaveFunction(
   else if (auto *p = dynamic_cast<MCWaveFunction<dcomplex, dcomplex> *>(&mcwfn))
     populateMCWaveFunctionTyped(snap, *p, pert, meta);
   finalizeStateRdmLinks(snap);
+  attachNative4cOperatorMetadata(snap);
   return snap;
 }
 
@@ -2450,6 +3157,7 @@ WavefunctionSnapshot extractSnapshotFromPostHartreeFock(
   else if (auto *p = dynamic_cast<PostHartreeFock<dcomplex, dcomplex> *>(&posthf))
     populatePostHFTyped(snap, *p, pert, meta);
   finalizeStateRdmLinks(snap);
+  attachNative4cOperatorMetadata(snap);
   return snap;
 }
 
@@ -2496,10 +3204,27 @@ void maybeRunDirectExport(
     return;
   }
   if (!h5Path.empty()) {
+    int32_t directBieMode = 2; // AIM_H5_BIE_AUTO
+    if (const char *envBie = std::getenv("CHRONUSQ_AIM_DIRECT_BIE"); envBie && *envBie) {
+      std::string mode = envBie;
+      std::transform(mode.begin(), mode.end(), mode.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (mode == "off" || mode == "0") directBieMode = 0;      // AIM_H5_BIE_OFF
+      else if (mode == "on" || mode == "1") directBieMode = 1;  // AIM_H5_BIE_ON
+      else directBieMode = 2;                                    // AIM_H5_BIE_AUTO
+    }
     std::string outAimH5 = (std::filesystem::path(dir) / (stem + "_aim.aimh5")).string();
     std::string outAimWfx = (std::filesystem::path(dir) / (stem + "_aim.wfx")).string();
-    if (!runDirectAimAnalysis(h5Path, outAimH5, outAimWfx))
-      std::fprintf(stderr, "[AIM-DIRECT] ChronusQ AIM-H5 analysis failed\n");
+    if (!runDirectAimAnalysis(h5Path, outAimH5, outAimWfx, directBieMode)) {
+      std::string refusalCode, refusalReason;
+      int32_t nDeg = 0;
+      if (readDirectAimRefusal(outAimH5, refusalCode, refusalReason, nDeg)) {
+        std::fprintf(stderr, "[AIM-DIRECT] ChronusQ AIM-H5 project refused (%s): %s\n",
+                     refusalCode.c_str(), refusalReason.c_str());
+      } else {
+        std::fprintf(stderr, "[AIM-DIRECT] ChronusQ AIM-H5 analysis failed\n");
+      }
+    }
   }
 #else
   (void)snap;
@@ -2607,14 +3332,16 @@ void autoExportPostHartreeFock(
   meta.sourceCalculationConverged = posthf.CIConverged;
   auto snap = extractSnapshotFromPostHartreeFock(posthf, pert, meta);
   reportWithheldNativeData(snap, meta);
+  std::string outPath, outH5;
 #ifdef CQ_ENABLE_AIM_WFX
-  std::string outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
+  outPath = (std::filesystem::path(envDir) / (meta.stem + ".wfx")).string();
   writeWfxFile(outPath, snap);
 #endif
 #ifdef CQ_ENABLE_AIM_H5
-  std::string outH5 = (std::filesystem::path(envDir) / (meta.stem + ".aimh5")).string();
+  outH5 = (std::filesystem::path(envDir) / (meta.stem + ".aimh5")).string();
   writeH5File(outH5, snap);
 #endif
+  maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
 }
 
 } // namespace aim

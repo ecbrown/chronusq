@@ -118,6 +118,8 @@ inline FourComponentOperator describeFourComponentOperator(const HamiltonianOpti
   return op;
 }
 
+void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap);
+
 /* True when the two-electron integrals the SCF contracted are resolution-of-identity or Cholesky
  * approximations, so that an evaluation with exact integrals cannot reproduce the native energy.
  * For the four-component integral set the (LL|LL), (LL|SS) and (SS|SS) classes are looked at

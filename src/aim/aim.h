@@ -109,8 +109,14 @@ SOFTWARE.
 #define AIM_M_TRITON_AU           5496.92153551
 #define AIM_M_HELION_AU           5495.88527984
 #define AIM_M_ALPHA_AU            7294.29954171
+#define AIM_U_M_PROTON_AU         3.2e-8
+#define AIM_U_M_DEUTERON_AU       6.3e-8
+#define AIM_U_M_TRITON_AU         2.1e-7
+#define AIM_U_M_HELION_AU         1.6e-7
+#define AIM_U_M_ALPHA_AU          1.7e-7
 #define AIM_M_MUON_AU             206.7682827
 #define AIM_ME_U                  5.485799090441e-4       /* electron mass in atomic mass units */
+#define AIM_U_ME_U                9.7e-15                /* standard uncertainty of electron mass in u */
 #define AIM_AMU_AU                (1.0 / AIM_ME_U)        /* atomic mass unit in electron masses */
 
 /* g-factors; the electron value is the magnitude |g_e| (CODATA lists it negative) */
@@ -176,13 +182,13 @@ SOFTWARE.
     X(AIM_AU_TIME_S,          "hbar/E_h",                       "s",             1, 2.6e-29)                \
     X(AIM_AU_DIPOLE_CM,       "e a_0",                          "C m",           1, 1.3e-39)                \
     X(AIM_AU_BFIELD_T,        "hbar/(e a_0^2)",                 "T",             1, 7.3e-5)                 \
-    X(AIM_M_PROTON_AU,        "m_p/m_e",                        "1",             1, 3.2e-8)                 \
-    X(AIM_M_DEUTERON_AU,      "m_d/m_e",                        "1",             1, 6.3e-8)                 \
-    X(AIM_M_TRITON_AU,        "m_t/m_e",                        "1",             1, 2.1e-7)                 \
-    X(AIM_M_HELION_AU,        "m_h/m_e (helion)",               "1",             1, 1.6e-7)                 \
-    X(AIM_M_ALPHA_AU,         "m_alpha/m_e",                    "1",             1, 1.7e-7)                 \
+    X(AIM_M_PROTON_AU,        "m_p/m_e",                        "1",             1, AIM_U_M_PROTON_AU)       \
+    X(AIM_M_DEUTERON_AU,      "m_d/m_e",                        "1",             1, AIM_U_M_DEUTERON_AU)     \
+    X(AIM_M_TRITON_AU,        "m_t/m_e",                        "1",             1, AIM_U_M_TRITON_AU)       \
+    X(AIM_M_HELION_AU,        "m_h/m_e (helion)",               "1",             1, AIM_U_M_HELION_AU)        \
+    X(AIM_M_ALPHA_AU,         "m_alpha/m_e",                    "1",             1, AIM_U_M_ALPHA_AU)         \
     X(AIM_M_MUON_AU,          "m_mu/m_e",                       "1",             1, 4.6e-6)                 \
-    X(AIM_ME_U,               "m_e in u",                       "u",             1, 9.7e-15)                \
+    X(AIM_ME_U,               "m_e in u",                       "u",             1, AIM_U_ME_U)              \
     X(AIM_AMU_AU,             "u/m_e",                          "1",             2, 0.0)                    \
     X(AIM_G_ELECTRON,         "g_e, magnitude",                 "1",             1, 3.6e-13)                \
     X(AIM_G_PROTON,           "g_p",                            "1",             1, 1.6e-9)                 \
@@ -283,9 +289,9 @@ extern "C" {
  * At run time aim_version() returns the AIM_VERSION_NUMBER the library was built with (aim_version_string(), and
  * aim_version_major/minor/patch/tweak(), the parts): a bridge linked to a shared library compares it with the
  * AIM_VERSION_NUMBER of the header it was compiled against. */
-#define AIM_VERSION_MAJOR 0
-#define AIM_VERSION_MINOR 0
-#define AIM_VERSION_PATCH 4
+#define AIM_VERSION_MAJOR 1
+#define AIM_VERSION_MINOR 1
+#define AIM_VERSION_PATCH 0
 #define AIM_VERSION_TWEAK 0
 #define AIM_VERSION_ENCODE(major, minor, patch, tweak) \
     ((major) * 1000000 + (minor) * 10000 + (patch) * 100 + (tweak))
@@ -450,6 +456,7 @@ typedef struct aim_ctx     aim_ctx;
 typedef struct aim_wfn     aim_wfn;
 typedef struct aim_crystal aim_crystal;
 typedef struct aim_wfx_4c_density aim_wfx_4c_density;
+typedef struct aim_native_mra_density aim_native_mra_density;
 typedef struct aim_multipole_approx_density aim_multipole_approx_density;
 typedef struct aim_gaussian_df aim_gaussian_df;
 
@@ -944,8 +951,13 @@ AIM_API int32_t aim_wfn_set_basis_shells(aim_wfn *wfn, const aim_wfn_basis_shell
  *   mo_occ             : [n_mo] spin-summed orbital/channel occupations
  *   mo_prim_coeffs     : [n_mo * n_prims] row-major unnormalized primitive coefficients
  *   rdm1_mo_optional   : nullable [n_mo * n_mo] non-diagonal 1-RDM (e.g. ZVEC_RELAXED / CI_UNRELAXED)
- *   check_unit_mos     : 1 for scalar orthonormal MOs/NOs; 0 for split multi-channel 2c/4c spinor rows
- *                        (with more than one electron such a handle starts at AIM_XC_UNAVAILABLE)
+ *   check_unit_mos     : 1 checks scalar MO orthonormality and allows construction of a determinant exchange
+ *                        cumulant when the occupation and overlap checks pass. Use 1 only for a host-certified
+ *                        determinant; orthonormal KS orbitals and natural orbitals alone do not determine its pair
+ *                        density. Use 0 for other multi-electron states, including split spinor channels, which
+ *                        start at AIM_XC_UNAVAILABLE. With 0, ortho_err_out reports the population trace residual
+ *                        rather than an orbital orthonormality error. Validate the host metric separately and
+ *                        attach an actual state-bound pair tensor when available. One electron has an exact zero pair.
  * Angular momentum: shells and primitives of total lx + ly + lz <= AIM_MAX_ANGULAR_MOMENTUM (16) are
  * supported across occupied orbitals, cumulants, active 2-RDMs, AIM-WFX-3.0, and .aimh5. A negative lx,
  * ly or lz gives AIM_ERR_ARG; a total above AIM_MAX_ANGULAR_MOMENTUM gives AIM_ERR_UNSUPPORTED. Classic
@@ -1024,8 +1036,11 @@ AIM_API aim_wfn *aim_wfn_create_raw_prims_i64(
  * one of the effective Fock operator by more than 1e-5 Ha); aim_last_error_detail() says which.
  *
  * A closed-shell state whose density occupies the members of a degenerate shell of the core Hamiltonian unlike one another is
- * a broken symmetry: it is returned, and flagged. The SCF is repeated with whole degenerate levels occupied (the symmetric
- * configuration); if that is lower it is the state returned. aim_wfn_scf_flag(wfn) and, right after the call,
+ * a broken-symmetry candidate. Auto mode compares it with the state obtained by occupying whole degenerate levels and returns
+ * the lower eligible state only when that branch comparison is certified. If a split-shell branch cannot be resolved or
+ * certified, the call can return NULL with the reason in aim_last_error_detail(). Setting sym.mode=off requests a C1
+ * calculation; it can return the lower broken-symmetry state without an automatic symmetry-breaking flag. When a branch is
+ * certified as broken, aim_wfn_scf_flag(wfn) and, right after the call,
  * aim_last_error_detail() give the words ("symmetry-broken solution: the shell of 2 degenerate orbitals ... the symmetric
  * configuration is higher by 1.09 Ha: genuine broken symmetry"); "" when nothing is flagged.
  *
@@ -1046,6 +1061,116 @@ AIM_API aim_wfn *aim_wfn_from_geometry(
  * come from the native SCF. The string belongs to the wavefunction. */
 AIM_API const char *aim_wfn_scf_flag(const aim_wfn *wfn);
 
+/* Native real RHF/ROHF refinement report. Stability is classified only when the exact orbital Hessian
+ * inertia was checked; a large space may be stationary with stability left unclassified. */
+#define AIM_SCF_STABILITY_UNCLASSIFIED 0
+#define AIM_SCF_STABILITY_STABLE       1
+#define AIM_SCF_STABILITY_UNSTABLE     2
+typedef struct aim_scf_solve_report {
+    int32_t status;                 /* AIM_OK, AIM_ERR_CONVERGE, or setup/integral error */
+    int32_t converged;              /* the recomputed current-Hamiltonian orbital gradient met tolerance */
+    int32_t stationary;             /* 1 only after energy, S-orthogonality, and projected gradient checks */
+    int32_t stability_status;       /* AIM_SCF_STABILITY_*; stable means positive exact Hessian on this tangent */
+    int32_t iterations;             /* accepted or rejected trust-region trials */
+    int32_t n_rotations;            /* nonredundant occupation-changing orbital rotations */
+    int32_t symmetry_ops_used;      /* operations in final reduced J/K build; 1 means C1, including when a nontrivial
+                                     * density stabilizer moves no shell */
+    int32_t symmetry_builds;        /* all base/trial J/K builds in this solve */
+    int32_t symmetry_builds_reduced;/* builds that used a certified non-C1 group */
+    int32_t symmetry_builds_full;   /* builds that used every verified operation */
+    int64_t symmetry_quartets_computed;
+    int64_t symmetry_quartets_equivalent;
+    double  energy_ha;              /* total electronic plus nuclear energy for the Hamiltonian actually solved */
+    double  orbital_gradient_max;   /* largest absolute unscaled nonredundant gradient component, hartree */
+    double  overlap_defect;         /* largest |C^T S C - I| of the returned occupied orbitals */
+    double  seed_overlap_defect;    /* same check on the incoming occupied orbitals; NaN for geometry guesses */
+    double  hessian_min_eigenvalue; /* hartree; NaN when stability_status is unclassified */
+    double  hessian_symmetry_error; /* relative dense HVP transpose mismatch; NaN when inertia was not checked */
+    double  hvp_linearity_error;    /* relative H(a + 2b) - H(a) - 2H(b) residual from the exact integral handle */
+    char    symmetry_group[16];     /* certified integral group available to density selection; it can be non-C1 when
+                                     * the final J/K build is C1 */
+    char    integral_provider[40];  /* "internal" or the explicit provider name/version */
+    char    detail[200];            /* empty on success, otherwise the reason in words */
+} aim_scf_solve_report;
+
+/* Native unrestricted-HF report. The nested SCF report contains convergence,
+ * exact joint alpha/beta tangent stability, HVP and aggregate diagnostics.
+ * The additional fields retain the two spin-channel gradient and metric
+ * diagnostics separately. */
+typedef struct aim_uhf_solve_report {
+    aim_scf_solve_report scf;
+    int32_t n_alpha;
+    int32_t n_beta;
+    int32_t n_alpha_rotations;
+    int32_t n_beta_rotations;
+    double alpha_orbital_gradient_max;
+    double beta_orbital_gradient_max;
+    double alpha_overlap_defect;
+    double beta_overlap_defect;
+    double alpha_seed_overlap_defect;
+    double beta_seed_overlap_defect;
+    int32_t alpha_aufbau_ok;
+    int32_t beta_aufbau_ok;
+    double alpha_aufbau_gap;
+    double beta_aufbau_gap;
+} aim_uhf_solve_report;
+
+/* Experimental preview for 0.0.4: refine a supported scalar determinant in the Hamiltonian and exact AO basis carried by seed_wfn.
+ * The seed is immutable; the returned wavefunction is independently owned. multiplicity = 0 infers
+ * the seed's high-spin ROHF target (or closed-shell RHF); positive values select that target and must
+ * match the seed's integer occupations. For an unrolled WFX basis, the exact archived shell basis is
+ * reconstructed and checked against every stored orbital; a missing or inconsistent archive is refused.
+ * The solver recomputes overlap, one-electron Hamiltonian, direct J/K, total energy, orbital stationarity
+ * and overlap orthonormality. Unsupported operators, complex, correlated, magnetic, or time-dependent
+ * states are refused. An attached state/RDM archive is refused until refinement can emit a freshly bound
+ * archive for the reoptimized determinant. WFX field or response metadata that the refinement route cannot
+ * preserve is also refused. A stationary seed is a root request: the returned energy and separate
+ * alpha/beta occupied projectors must match it, and a certified unstable stationary seed is refused
+ * rather than followed through an instability escape. A nonstationary seed continues from its fixed
+ * occupied spin blocks and need not match the endpoint. Mixed-spin/UHF occupation patterns are not
+ * supported by this entry point. Ordinary LOWEST geometry entry points try analytic
+ * Newton from core-Hamiltonian and density-derived effective-Fock orbitals.
+ * Ambiguous occupation, root, stability, or convergence cases use the
+ * established multistart selection as an initializer; a legacy result is not
+ * returned unless analytic Newton verifies the same stationary state. */
+AIM_API aim_wfn *aim_wfn_run_scf(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    int32_t multiplicity,
+    aim_scf_solve_report *report_out);
+
+/* Explicit real scalar UHF refinement. n_alpha/n_beta are integer electron
+ * counts carried through two independent spatial-orbital frames. The exact
+ * analytic Newton Hessian includes cross-spin Coulomb response and separate
+ * same-spin exchange response. The full joint tangent inertia is reported for
+ * spaces of at most 64 rotations; larger spaces remain unclassified. This
+ * entry point accepts supported scalar determinant seeds. An initially
+ * stationary unstable seed is refused as a root-preserving request. State-
+ * specific WFX identity and attached state/RDM archives are refused because
+ * the newly optimized determinant has a different state identity and no
+ * matching source archive. */
+AIM_API aim_wfn *aim_wfn_run_uhf(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    int32_t n_alpha,
+    int32_t n_beta,
+    aim_uhf_solve_report *report_out);
+
+/* Test-basis geometry convenience entry for explicit UHF spin populations.
+ * The returned determinant is computed with the native code-test Gaussian
+ * basis described for aim_wfn_from_geometry; it is suitable for code and
+ * density exercises, not chemistry-quality energy claims. */
+AIM_API aim_wfn *aim_wfn_from_geometry_uhf(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t n_alpha,
+    int32_t n_beta,
+    double *scf_energy_out,
+    aim_uhf_solve_report *report_out);
+
 /* Uniform electric field in atomic units (NULL for zero). The total SCF energy includes the
  * electronic +E.r and nuclear -sum_A Z_A E.R_A terms about the coordinate origin. */
 AIM_API aim_wfn *aim_wfn_from_geometry_field(
@@ -1056,6 +1181,127 @@ AIM_API aim_wfn *aim_wfn_from_geometry_field(
     int32_t net_charge,
     int32_t multiplicity,
     const double electric_field_xyz[3],
+    double *scf_energy_out);
+
+/* Explicit target for named- and explicit-basis native geometry SCF entry
+ * points below. LOWEST retains the ordinary lowest-Aufbau stationary-state
+ * policy. FULL_GROUP requests a stationary determinant whose alpha and beta
+ * densities each preserve the certified full finite or continuous axial group;
+ * it returns NULL when that state cannot be initialized, converged, or
+ * certified, without falling back to LOWEST. The target may lie above a
+ * separate lower symmetry-broken stationary state. Its unrestricted stability
+ * and symmetry-preserving tangent stability are reported independently. The
+ * FULL_GROUP Newton route remains an experimental preview; LOWEST uses the
+ * ordinary analytic-Newton route and root-selection policy. */
+typedef enum aim_scf_state_target {
+    AIM_SCF_TARGET_LOWEST = 0,
+    AIM_SCF_TARGET_FULL_GROUP = 1
+} aim_scf_state_target;
+
+/* Native nonrelativistic point-nucleus scalar RHF/ROHF from a named Gaussian basis. The
+ * built-in contracted names are sto-3g, cc-pvdz, aug-cc-pvdz, 6-31g**, epr-ii, and
+ * epr-iii, with catalog-specific element coverage. The uncontracted dyall-v2z basis
+ * is available for H through Og. Unlike
+ * aim_wfn_from_geometry[_field], this entry does not select the compact
+ * code-test basis. The exact contracted shell data and determinant are
+ * retained on the returned wavefunction; multiplicity zero selects the
+ * lowest-spin value compatible with the electron count. */
+AIM_API aim_wfn *aim_wfn_from_geometry_basis_field(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    const char *basis_name,
+    const double electric_field_xyz[3],
+    double *scf_energy_out);
+
+AIM_API aim_wfn *aim_wfn_from_geometry_basis(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    const char *basis_name,
+    double *scf_energy_out);
+
+AIM_API aim_wfn *aim_wfn_from_geometry_basis_target_field(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    aim_scf_state_target target,
+    const char *basis_name,
+    const double electric_field_xyz[3],
+    double *scf_energy_out);
+
+/* Field-free convenience for the same strict target policy. */
+AIM_API aim_wfn *aim_wfn_from_geometry_basis_target(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    aim_scf_state_target target,
+    const char *basis_name,
+    double *scf_energy_out);
+
+/* Native nonrelativistic point-nucleus scalar RHF/ROHF from explicit contracted Gaussian shells. Shell
+ * records with l >= 2 must use one common spherical/Cartesian convention; s and p
+ * shell labels are equivalent. All shells must use one common
+ * primitive-normalization convention, as required by the current analytic
+ * integral core. The input is copied and retained as the exact source-basis
+ * archive; group_index may bind multiple contractions of one native shell.
+ * Multiplicity zero selects the lowest-spin value compatible with the
+ * electron count. */
+AIM_API aim_wfn *aim_wfn_from_geometry_shells_field(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    const aim_wfn_basis_shells *basis,
+    const double electric_field_xyz[3],
+    double *scf_energy_out);
+
+AIM_API aim_wfn *aim_wfn_from_geometry_shells(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    const aim_wfn_basis_shells *basis,
+    double *scf_energy_out);
+
+AIM_API aim_wfn *aim_wfn_from_geometry_shells_target_field(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    aim_scf_state_target target,
+    const aim_wfn_basis_shells *basis,
+    const double electric_field_xyz[3],
+    double *scf_energy_out);
+
+/* Field-free convenience for the same strict target policy. */
+AIM_API aim_wfn *aim_wfn_from_geometry_shells_target(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    aim_scf_state_target target,
+    const aim_wfn_basis_shells *basis,
     double *scf_energy_out);
 
 /* Attach AIMAll / ECP <EDF> core electron density primitives:
@@ -1325,6 +1571,10 @@ AIM_API aim_wfx_4c_density *aim_wfx_4c_density_load_state_identity(
  * then state 1 CI_UNRELAXED, then the first block or explicit DHF occupations. */
 AIM_API aim_wfx_4c_density *aim_wfx_4c_density_load_project_state(const char *path, int32_t *status_out);
 AIM_API void aim_wfx_4c_density_destroy(aim_wfx_4c_density *density);
+/* Borrow the charges of the real nuclear centres, in the same order as
+ * aim_wfx_4c_density_as_source(). The array is valid for the handle lifetime. */
+AIM_API int32_t aim_wfx_4c_density_get_real_nuclear_charges(
+    const aim_wfx_4c_density *density, int32_t *n_centers_out, const double **charges_out);
 /* The omitted repulsion among external point charges of a four-component density: as
  * aim_wfn_external_charge_self_energy (the roles are those of aim_wfn_center_role). */
 AIM_API int32_t aim_wfx_4c_density_external_charge_self_energy(
@@ -1881,12 +2131,14 @@ AIM_API int32_t aim_ints_int1e(const aim_ints *ints, double *S_out, double *T_ou
  * provider is used only by a handle created with aim_ints_create_with_provider, and never as a fallback. The
  * library links none: a provider is a table of functions, filled by the caller or by the init symbol of a shared
  * library loaded explicitly with aim_ints_provider_load. Handles with a provider serve int1e, eri_shells,
- * schwarz, eri_dense and jk (shell-level screening only); two-/three-centre integrals and density fitting are
- * internal and refuse such handles.
+ * schwarz, eri_dense and jk (shell-level screening only). Boys tables, two-/three-centre integrals and density fitting
+ * are internal and refuse such handles.
  *
  * Contract. Function f of a shell is sum_k sum_c weights[(k * nfunc + f) * ncart + c] x^lx y^ly z^lz
  * exp(-exponents[k] r^2), r from center, ncart = (l+1)(l+2)/2 monomials with lx descending, then ly descending; all
- * normalisation is in the weights. Integral blocks are row-major in shell function order: pair_1e writes [na * nb]
+ * normalisation is in the weights. A libcint shell must have l <= 8, nfunc <= 64, and nprim <= libcint's NPRIM_MAX;
+ * it refuses a function whose weights cannot be factored into one radial contraction and one angular combination.
+ * Integral blocks are row-major in shell function order: pair_1e writes [na * nb]
  * blocks (nullable), eri_shells writes (ab|cd) into [na * nb * nc * nd]. Both must be callable concurrently on one
  * state and deterministic, and return AIM_OK or an error code. create returns NULL and sets *status on failure;
  * the views are valid only during the call. The ABI carries point nuclear charges only, so a wavefunction that
@@ -1928,6 +2180,17 @@ AIM_API aim_ints *aim_ints_create_with_provider(
     const aim_ints_provider *provider,
     int32_t *status_out /* nullable */);
 AIM_API const char *aim_ints_provider_name(const aim_ints *ints);
+
+/* Experimental preview for 0.0.4. As aim_wfn_run_scf, with one explicit provider handle used for overlap, core integrals, and every
+ * direct J/K build in the same solve. The provider ABI supports point nuclei only. No global provider
+ * state or implicit fallback is used; the returned wavefunction owns its ordinary native basis data.
+ * The Newton solve is outside the stable normal-entry qualification. */
+AIM_API aim_wfn *aim_wfn_run_scf_with_provider(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    int32_t multiplicity,
+    const aim_ints_provider *provider,
+    aim_scf_solve_report *report_out);
 
 /* (ab|cd) of one shell quartet, row-major out[na * nb * nc * nd] in the AO order of aim_ints_shell */
 AIM_API int32_t aim_ints_eri_shells(
@@ -2418,6 +2681,63 @@ AIM_API int32_t aim_search_critical_points_source(
     int32_t max_cps,
     aim_cp *cps_out,
     aim_cp_search_report *report);
+
+/* As aim_search_critical_points_source for a source defined on a closed rectangular cell. The cell bounds are in bohr.
+ * The full CP search box must lie in the cell; an insufficient cell or a named seed outside the search box returns
+ * AIM_ERR_RANGE before the callback is called. Generated seeds outside the search box or cell are refused. The callback
+ * is guarded against every out-of-cell query, including symmetry checks. This function does not extend or approximate
+ * the source outside its declared cell. The existing unbounded source entry point and aim_density_source layout are
+ * unchanged. */
+AIM_API int32_t aim_search_critical_points_bounded_source(
+    aim_ctx *ctx,
+    const aim_density_source *source,
+    const double source_lo_bohr[3],
+    const double source_hi_bohr[3],
+    const aim_cp_search_options *options,
+    int32_t max_cps,
+    aim_cp *cps_out,
+    aim_cp_search_report *report);
+
+/* Metadata for a loaded native multiwavelet density snapshot. The density handle evaluates only the stored real
+ * density. Native orbital arrays may be archived in the file, but this handle does not reconstruct or evaluate them.
+ * Pair density, one-/two-electron integrals, and BIE operators are explicitly unavailable in this density-only v1
+ * reader. cell_bohr is [xlo,xhi,ylo,yhi,zlo,zhi]; boundary_condition_codes uses the same face order and MADNESS
+ * boundary enum values. The currently evaluated snapshot requires BC_FREE (2) on every face. */
+typedef struct aim_native_mra_density_info {
+    int64_t state_id;
+    int32_t basis_order;
+    int32_t n_centers;
+    int64_t n_nodes;
+    int64_t n_coeff_nodes;
+    double mra_threshold;
+    int32_t native_orbitals_in_file;
+    int64_t native_orbital_count_in_file;
+    int32_t pair_density_available;
+    int32_t integrals_available;
+    int32_t bie_available;
+    double cell_bohr[6];
+    int32_t boundary_condition_codes[6];
+} aim_native_mra_density_info;
+
+/* Read-only, thread-safe access to a reconstructed real MADNESS 3D density. Every coordinate and derivative uses the
+ * normalized shifted-Legendre coefficients stored in the native tree; no grid projection or finite difference is
+ * performed. Coordinates outside the closed native cell return AIM_ERR_RANGE. */
+AIM_API void aim_native_mra_density_destroy(aim_native_mra_density *density);
+AIM_API int32_t aim_native_mra_density_get_info(
+    const aim_native_mra_density *density,
+    aim_native_mra_density_info *info_out);
+AIM_API int32_t aim_native_mra_density_eval_point(
+    const aim_native_mra_density *density,
+    const double xyz_bohr[3],
+    int32_t deriv_order,
+    double *rho_out,
+    double grad_out[3],
+    double hess_out[9]);
+/* The handle must outlive every use of source_out. Use info.cell_bohr to bound a subsequent
+ * aim_search_critical_points_bounded_source call. */
+AIM_API int32_t aim_native_mra_density_as_source(
+    const aim_native_mra_density *density,
+    aim_density_source *source_out);
 
 /* options may be NULL. Returns AIM_OK, AIM_ERR_RANGE if truncated, else AIM_ERR_CONVERGE if the Poincare-Hopf
  * sum is not 1; in all three cases cps_out (up to max_cps points, in order of discovery) and report are filled.
@@ -3065,8 +3385,8 @@ typedef struct aim_basin_report {
     double  radial_error_E;       /* hartree, for G + V_BIE; 0 without compute_bie */
     double  angular_error_N;      /* electrons */
     double  angular_error_E;      /* hartree */
-    int64_t n_rays;
-    int64_t n_points;
+    int64_t n_rays;                    /* ray work; a shared-owner row carries the common batch count, not an apportioned count */
+    int64_t n_points;                  /* point work; a shared-owner row carries the common batch count, not an apportioned count */
     int32_t n_unconverged_panels; /* includes rays with more than 16 segments and rays left unresolved */
     int32_t converged;            /* 1: the angular and radial estimates met tol_N, the bound on int (K - G) above (and
                                    * tol_E) within max_rays, no ray was left unresolved (an ascent that could not be
@@ -3246,9 +3566,9 @@ AIM_API int32_t aim_integrate_attractor_basin_ray_flat(
  * ------------------------------------------------------------------------- */
 enum aim_density_basins_flag {
     AIM_DBAS_PH_MISMATCH               = 1,  /* the search's n - b + r - c != 1: points are missing */
-    AIM_DBAS_NUCLEUS_WITHOUT_ATTRACTOR = 2,  /* a nucleus of positive charge has no listed maximum within 0.3 bohr */
-    AIM_DBAS_NUCLEUS_WITH_SEVERAL      = 4,  /* a nucleus has more than one listed maximum within 0.3 bohr */
-    AIM_DBAS_NO_ROOM                   = 8,  /* more maxima than max_basins */
+    AIM_DBAS_NUCLEUS_WITHOUT_ATTRACTOR = 2,  /* positive nucleus lacks a nearby maximum; informational for a verified scalar BIE held row */
+    AIM_DBAS_NUCLEUS_WITH_SEVERAL      = 4,  /* several maxima lie near a nucleus; informational after verified scalar BIE ownership */
+    AIM_DBAS_NO_ROOM                   = 8,  /* required output rows exceed max_basins */
     AIM_DBAS_UNCONVERGED_BASIN         = 16, /* some basin misses its requested numerical tolerance */
     AIM_DBAS_FLOW_FALLBACK              = 32  /* BK did not converge; ray fallback supplied output; informational on success */
 };
@@ -3258,7 +3578,7 @@ typedef struct aim_density_basins_report {
     int32_t n_attractors;               /* maxima listed by the search */
     int32_t n_nuclear;                  /* of those, within 0.3 bohr of a nucleus */
     int32_t n_non_nuclear;
-    int32_t n_basins;                   /* results written to basins_out: n_attractors, or 0 on refusal */
+    int32_t n_basins;                   /* result rows written, including held nuclei; may exceed n_attractors; 0 on refusal */
     int32_t n_nuclei_without_attractor;
     int32_t n_nuclei_with_several;
     int32_t n_unconverged_basins;
@@ -3269,6 +3589,27 @@ typedef struct aim_density_basins_report {
     double  max_abs_L;
     aim_cp_search_report search;      /* of the critical-point search */
 } aim_density_basins_report;
+
+/* Additional evidence for aim_integrate_density_basins_flow_bounded_source.
+ * source_cell_respected is 1 only if every density callback used by the
+ * critical-point search and basin integration stayed inside the supplied
+ * closed cell; critical_point_search_box_fits_cell records the stricter
+ * critical-point-box preflight. certified_omitted_population_abs_bound is supplied by the
+ * caller and must bound the integral of |rho| over every part omitted by the
+ * finite cell or the density cutoff. population_error_budget_satisfied also
+ * requires each basin's embedded population estimate plus that certified tail
+ * bound to fit the effective population tolerance. The embedded integration
+ * estimates remain estimates, not rigorous bounds on unresolved angular
+ * regions. No population is normalized or corrected by this entry point. */
+typedef struct aim_bounded_density_basins_report {
+    aim_density_basins_report flow;
+    double source_cell_lo_bohr[3];
+    double source_cell_hi_bohr[3];
+    double certified_omitted_population_abs_bound;
+    int32_t source_cell_respected;
+    int32_t critical_point_search_box_fits_cell;
+    int32_t population_error_budget_satisfied;
+} aim_bounded_density_basins_report;
 
 /* Per-basin Biegler–König natural-flow result. The natural atom is the same
  * density-gradient basin used by the other AIM integrators; beta_radius is
@@ -3346,8 +3687,13 @@ AIM_API int32_t aim_integrate_density_basins_ray(
     aim_basin_report *reports_out,
     aim_density_basins_report *report);
 
-/* Whole-molecule critical-point-ordered attractor ray integration including optional
- * unforced Punctured-Maxwell BIE on both nuclear and non-nuclear (NNA) basins. */
+/* Whole-molecule critical-point-ordered ray integration including optional unforced Punctured-Maxwell BIE on nuclear
+ * and non-nuclear basins. For a complete supported scalar BIE topology, verified held nuclei are written as empty
+ * nuclear rows whose charge is carried by the verified owner basin. Thus n_basins can exceed n_attractors, and
+ * max_basins is checked against the exact output-row count. In this route AIM_DBAS_NUCLEUS_WITHOUT_ATTRACTOR and
+ * AIM_DBAS_NUCLEUS_WITH_SEVERAL are informational when the regional owner mapping verifies every nucleus and maximum;
+ * unresolved ownership still returns AIM_ERR_CONVERGE.
+ * With compute_bie == 0, the compatibility path and its existing status behavior are unchanged. */
 AIM_API int32_t aim_integrate_density_basins_bie(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -3414,6 +3760,29 @@ AIM_API int32_t aim_integrate_density_basins_flow_source(
     int32_t max_basins,
     aim_basin_flow_result *basins_out,   /* [max_basins] */
     aim_density_basins_report *report);
+
+/* Bounded-domain form for a density source defined only on a closed
+ * rectangular cell. The critical-point search box and every later density
+ * callback must fit in the cell; a callback outside it returns AIM_ERR_RANGE.
+ * The caller must supply a certified upper bound on integral(|rho|) over all
+ * density omitted by the cutoff and over the rest of space outside the cell.
+ * An invalid bound returns AIM_ERR_ARG; a bound exceeding the effective
+ * population tolerance returns AIM_ERR_CONVERGE. The flow's embedded
+ * radial/angular differences are still estimates, so the returned report
+ * records that limitation instead of claiming a rigorous total error. A
+ * context basin guide or kinetic callback makes this entry point unsupported.
+ * Results remain raw, and no closure correction or renormalization is applied. */
+AIM_API int32_t aim_integrate_density_basins_flow_bounded_source(
+    aim_ctx *ctx,
+    const aim_density_source *source,
+    const double source_lo_bohr[3],
+    const double source_hi_bohr[3],
+    double certified_omitted_population_abs_bound,
+    const aim_cp_search_options *cp_options,
+    const aim_basin_flow_options *flow_options,
+    int32_t max_basins,
+    aim_basin_flow_result *basins_out,   /* [max_basins] */
+    aim_bounded_density_basins_report *report);
 
 /* Optional kinetic energy density callback (G, K) for aim_integrate_density_basins_flow_source.
  * Pass eval = NULL to clear. */
@@ -4147,6 +4516,12 @@ AIM_API int32_t aim_h5_extract_molecule_wfx(
     const char *h5_path, const char *mol_id, const char *wfx_out_path);
 AIM_API aim_wfn *aim_h5_load_molecule(
     const char *h5_path, const char *mol_id, double *ortho_err_out, int32_t *status_out);
+/* Load a selected density-only native MADNESS MRA snapshot from /fields/native_mra. The returned immutable handle
+ * owns its coefficients and must be released with aim_native_mra_density_destroy. state_id must match the sole
+ * selected, solved, converged record. AIM_ERR_UNSUPPORTED means the schema or a declared physical capability is not
+ * supported; AIM_ERR_PARSE means the recorded tree or metadata is malformed. Without HDF5 this returns unsupported. */
+AIM_API aim_native_mra_density *aim_h5_load_native_mra_density(
+    const char *h5_path, int64_t state_id, int32_t *status_out);
 AIM_API int32_t aim_h5_run_all_molecules(
     aim_ctx *ctx, const char *h5_path, int32_t compute_bie, int32_t populate_integrals,
     int32_t *n_done_out);
@@ -4350,6 +4725,50 @@ typedef struct aim_h5_4c_field_region {
     double V_BIE, E_BIE;
     double dipole[3], dipole_error[3];
 } aim_h5_4c_field_region;
+enum aim_h5_4c_field_estimator {
+    AIM_H5_4C_FIELD_ESTIMATE_RADIAL = 0,
+    AIM_H5_4C_FIELD_ESTIMATE_ANGULAR,
+    AIM_H5_4C_FIELD_ESTIMATE_TRAJECTORY,
+    AIM_H5_4C_FIELD_ESTIMATE_OUTER,
+    AIM_H5_4C_FIELD_ESTIMATE_COUNT
+};
+enum aim_h5_4c_field_region_metadata {
+    AIM_H5_4C_FIELD_REGION_HAS_BASIN_ROW = 1u << 0,
+    AIM_H5_4C_FIELD_REGION_HAS_DIPOLE_ORIGIN = 1u << 1,
+    AIM_H5_4C_FIELD_REGION_HAS_SYMMETRY_MAP = 1u << 2,
+    AIM_H5_4C_FIELD_REGION_HAS_RADIAL_ERROR = 1u << 3,
+    AIM_H5_4C_FIELD_REGION_HAS_ANGULAR_ERROR = 1u << 4,
+    AIM_H5_4C_FIELD_REGION_HAS_TRAJECTORY_ERROR = 1u << 5,
+    AIM_H5_4C_FIELD_REGION_HAS_OUTER_ERROR = 1u << 6,
+    AIM_H5_4C_FIELD_REGION_HAS_CONVERGENCE = 1u << 7
+};
+enum aim_h5_4c_field_region_convergence {
+    AIM_H5_4C_FIELD_REGION_UNAVAILABLE = 0,
+    AIM_H5_4C_FIELD_REGION_CONVERGED,
+    AIM_H5_4C_FIELD_REGION_UNCONVERGED,
+    AIM_H5_4C_FIELD_REGION_INACTIVE,
+    AIM_H5_4C_FIELD_REGION_FAILED
+};
+/* The fixed-region v0.0.4 reader can synthesize the embedded `field` row and
+ * basin-row/origin fields for older one- and two-region records. Fields whose
+ * metadata was not stored there are marked absent and filled with NaN or -1.
+ * General adaptive records store one detail per basin-table row. The four
+ * estimator arrays are raw numerical estimates; they are not certified bounds.
+ * For a converged adaptive region, n_unconverged counts local radial panels
+ * that reached their local depth budget while the summed estimates met the
+ * region tolerance. Unresolved accepted ownership forbids convergence. */
+typedef struct aim_h5_4c_adaptive_region {
+    aim_h5_4c_field_region field;
+    int32_t basin_row_index, host_basin, active_region;
+    int32_t representative_region_index, symmetry_operation_index;
+    int32_t convergence_status, n_unconverged, radial_order, angular_points;
+    int64_t n_points;
+    uint32_t metadata_flags;
+    double dipole_origin[3], symmetry_R[9];
+    double estimator_error[AIM_H5_4C_FIELD_ESTIMATE_COUNT][AIM_H5_4C_FIELD_VALUE_COUNT];
+    double estimator_V_nn_error[AIM_H5_4C_FIELD_ESTIMATE_COUNT];
+    double estimator_dipole_error[AIM_H5_4C_FIELD_ESTIMATE_COUNT][3];
+} aim_h5_4c_adaptive_region;
 typedef struct aim_h5_4c_field_record {
     uint32_t operator_flag;
     char operator_name[32];
@@ -4379,8 +4798,8 @@ typedef struct aim_h5_4c_field_record {
     double error[AIM_H5_4C_FIELD_VALUE_COUNT];
     /* Term order: one-electron, nuclear repulsion, two-electron, small-small model. No-manifest records are NaN. */
     double native_host_terms[4], native_aim_terms[4], native_host_minus_aim[4];
-    /* One region uses the molecular reference dipole translated to the nucleus (dipole_integrated=0).
-     * For two regions the first is integrated and the second is its certified reflection.
+    /* The legacy one-region method uses the molecular reference dipole translated to the nucleus (dipole_integrated=0).
+     * For two legacy regions the first is integrated and the second is its reflection.
      * The plane residuals are sampled diagnostics, not global bounds.
      * The plane, exterior, reciprocal-endpoint and manifest-total fields
      * are NaN when reading the original single-centre method. */
@@ -4389,9 +4808,21 @@ typedef struct aim_h5_4c_field_record {
     double plane_max_abs_grad, plane_max_abs_flux, orbital_tolerance;
     double representative_V_nn_beyond_8_bohr, representative_V_ne_symmetric_endpoint;
     double native_host_total;
+    /* The inline pair is a complete region payload only when n_regions <= 2.
+     * For a general adaptive record, n_regions is authoritative, this legacy
+     * pair is NaN, and aim_h5_read_4c_field_regions returns the full table. */
     aim_h5_4c_field_region region[2];
 } aim_h5_4c_field_record;
 AIM_API int32_t aim_h5_read_4c_field_record(const char *h5_path, aim_h5_4c_field_record *out);
+/* Pass regions_out == NULL and capacity == 0 to query n_regions_out. If the
+ * supplied capacity is short, return AIM_ERR_RANGE and report the required
+ * count without writing the output array. One- and two-region legacy records
+ * are exposed with unavailable modern estimator/symmetry metadata. Returns
+ * AIM_ERR_UNSUPPORTED when the named field subgroup is absent and AIM_ERR_PARSE
+ * when its schema or basin-row mapping is incomplete or inconsistent. */
+AIM_API int32_t aim_h5_read_4c_field_regions(
+    const char *h5_path, int32_t capacity, aim_h5_4c_adaptive_region *regions_out,
+    int32_t *n_regions_out);
 /* Native host operator record of a 4c BIE project (/aim/bie/4c_native_*, 4c_*_E_native). status 1:
  * AIM evaluated the operator the host SCF used; 0: the host gave no operator description; -1: its
  * model cannot be reproduced (reason names the cause). term_* follow aim_4c_bie_report.native_term_*.
@@ -5141,13 +5572,13 @@ AIM_API int32_t aim_eval_observables_batch(
     int32_t include_esp,
     aim_point_observables *out);
 
-/* Status of every AOM-derived output in 0.0.2.
+/* Status of every AOM-derived output.
  *
  * What is built from the atomic overlap matrices (the AOM and its populations, lambda(A), delta(A,B), the AOM quadrupoles,
  * V_xc(A,B), the ring indices, the four-component lambda and delta, the basin-resolved terms of the NMR couplings that are
  * traced with the AOM, and the AOM weights of the GASSCF active-space plan) is an approximation: the quadrature of an integrand
- * that is discontinuous at the zero-flux surfaces has no error estimate in this release. The adaptive quadrature with an error
- * estimate is planned for a later release. Every such output is labelled with this string: in the summary lines of the command line, in the
+ * that is discontinuous at the zero-flux surfaces has no error estimate. Every such output is labelled with this string: in the
+ * summary lines of the command line, in the
  * JSON ("approximation", one field per quantity group), and as the attribute "status" of the datasets of the .aimh5
  * (aim_h5_read_aom_status lists them). Nothing is changed numerically.
  *
@@ -5157,7 +5588,7 @@ AIM_API int32_t aim_eval_observables_batch(
  *   - against --symmetry off, which tunes its own grid, the populations differ by 5.4e-4 (water), 1.5e-3 (ammonia) and
  *     5.8e-3 (methane), lambda(A) by 5.8e-4, 1.6e-3 and 4.7e-3, and delta(A,B) by 3.6e-5 to 5.6e-4;
  *   - on the same grid, with and without the symmetry reduction of the AOM, they agree to 1e-13. */
-#define AIM_AOM_STATUS "approximate: no error estimate in 0.0.2"
+#define AIM_AOM_STATUS "approximate: no error estimate in " AIM_VERSION_STRING
 AIM_API const char *aim_aom_status(void);
 
 /* Per-basin Atomic Overlap Matrix (AOM) & Fermion Localization / Delocalization summary. All of it carries AIM_AOM_STATUS. */
@@ -5281,10 +5712,9 @@ typedef struct aim_gasscf_spec {
     int32_t cum_min[AIM_GASSCF_MAX_SPACES];  /* cumulative minimum electrons in GAS 0..g */
     int32_t cum_max[AIM_GASSCF_MAX_SPACES];  /* cumulative maximum electrons in GAS 0..g */
     int32_t max_iterations;                  /* <= 0 selects 200 macroiterations */
-    double  grad_tol;                        /* <= 0 selects 1e-5 Hartree: the largest element of the orbital gradient */
+    double  grad_tol;                        /* <= 0 selects 1e-5 Ha: the largest element of the orbital gradient */
     int32_t accept_unconverged;              /* 0: a solve whose orbital gradient is still above grad_tol after max_iterations returns
-                                              * NULL (the report says why); nonzero: it returns the wavefunction of the last step, and
-                                              * the report still says converged = 0 and status = AIM_ERR_CONVERGE */
+                                              * NULL; nonzero: return the last wavefunction, with converged = 0 and AIM_ERR_CONVERGE */
 } aim_gasscf_spec;
 
 typedef struct aim_gasscf_solve_report {
@@ -5306,7 +5736,7 @@ typedef struct aim_gasscf_solve_report {
     double  orbital_grad_max;                /* of the orbitals that are returned (the last step's, not the one before) */
     int32_t status;                          /* AIM_OK; AIM_ERR_CONVERGE: not converged (the numbers above are those of the last step);
                                               * another code: nothing was solved */
-    char    detail[200];                     /* "" or what status says, in words; aim_last_error_detail() returns the same text */
+    char    detail[200];                     /* status explanation, or a note that an optional report diagnostic was unavailable */
     /* What the point group did to the optimization. A symmetry-adapted GASSCF (--symmetry auto, the default) is a CONSTRAINED optimization:
      * the orbitals carry the irreps of the point group under which the orbital spaces are closed and the step keeps them, so the
      * result is the best symmetric solution. Where the C1 optimum breaks the symmetry it can be lower (the default space of CH3 by
@@ -5315,13 +5745,14 @@ typedef struct aim_gasscf_solve_report {
     char    sym_group[16];                   /* the group of the integrals ("C1": none) */
     char    sym_subgroup[16];                /* the Abelian subgroup whose irreps label the orbitals ("": they are not labelled) */
     int32_t sym_ops_projected;               /* operations that the orbital step was projected on beyond the labels (0: none) */
-    int32_t sym_ci_dim;                      /* determinants that the CI is solved in (n_det: not reduced) */
+    int32_t sym_ci_dim;                      /* determinants in the solved sector (n_det when not reduced) */
     char    sym_constraint[256];             /* the same in words, e.g. "constrained to D3h (full group projection of the orbital step on 12
                                               * operations; ...)" or "unconstrained: --symmetry off, a C1 optimization" */
 } aim_gasscf_solve_report;
 
-/* aim_wfn_run_gasscf and aim_wfn_gasscf_from_geometry return NULL when the solve did not converge (unless the specification
- * accepts it) as well as when it could not be set up; the report's status and detail tell which. */
+/* aim_wfn_run_gasscf and aim_wfn_gasscf_from_geometry return NULL when the scalar solve did not converge (unless the specification
+ * accepts the last step) or when it could not be set up; the report says which. The state-averaged joint solver is the separate
+ * experimental-preview API aim_wfn_run_gasscf_ensemble. */
 AIM_API aim_wfn *aim_wfn_run_gasscf(
     aim_ctx *ctx,
     const aim_wfn *seed_wfn,
@@ -5341,8 +5772,8 @@ AIM_API aim_wfn *aim_wfn_gasscf_from_geometry(
 /* State-Interaction Transition Density Partition <Psi_0 | Op | Psi_1> over Real-Space Basins */
 typedef struct aim_state_interaction_atom {
     int32_t atom_index;
-    double  q_trans;          /* signed transition charge int_{Omega_A} rho^{01}(r) dV */
-    double  dipole_local[3];  /* intra-basin polarization int_{Omega_A} (r - R_A) rho^{01} dV */
+    double  q_trans;          /* electronic transition charge -int_{Omega_A} rho^{01}(r) dV */
+    double  dipole_local[3];  /* electronic transition dipole -int_{Omega_A} (r - R_A) rho^{01} dV */
     double  dipole_flux_ct[3];/* inter-basin charge-transfer flux (R_A - R_CoC) * q_trans */
     double  dipole_total[3];  /* dipole_local + dipole_flux_ct */
     double  mag_dipole_local[3];
@@ -5600,6 +6031,44 @@ AIM_API int32_t aim_nuclear_isotope_lookup(
     int32_t mass_number_opt, /* <= 0 selects default NMR/EPR-active isotope */
     aim_nuclear_isotope_info *info_out);
 
+/* Nuclear masses are keyed by an explicit nuclide (Z,A); this lookup never chooses a default isotope. AME2020
+ * supplies neutral-atom masses and standard uncertainties. For nuclides without a direct CODATA bare-nucleus mass,
+ * AIM converts the AME atomic mass with the published approximate total-electron-binding correction. The returned
+ * mass and its standard uncertainty are in electron masses; the electronic-binding RMS field is a separate model
+ * diagnostic and is not folded into that standard uncertainty. The AME and CODATA m_e/u uncertainty components are
+ * combined in quadrature; no cross-source covariance is supplied. */
+enum aim_nuclear_mass_source {
+    AIM_NUCLEAR_MASS_SOURCE_CODATA_2022_BARE = 1,
+    AIM_NUCLEAR_MASS_SOURCE_AME2020_CONVERTED = 2
+};
+
+enum aim_nuclear_mass_flags {
+    AIM_NUCLEAR_MASS_FLAG_AME_ESTIMATED = 1u << 0, /* AME '#' marker: estimated, non-experimental mass value */
+    AIM_NUCLEAR_MASS_FLAG_ELECTRON_BINDING_APPROX = 1u << 1,
+    AIM_NUCLEAR_MASS_FLAG_ELECTRON_BINDING_MODEL_OUTSIDE_RANGE = 1u << 2
+};
+
+typedef struct aim_nuclear_mass_info {
+    int32_t atomic_number;
+    int32_t mass_number;
+    uint32_t source; /* enum aim_nuclear_mass_source */
+    uint32_t flags;  /* enum aim_nuclear_mass_flags bit set */
+    double nuclear_mass_me; /* nominal bare nuclear mass in electron masses */
+    double nuclear_mass_uncertainty_me; /* propagated CODATA/AME standard uncertainty; excludes binding-model RMS */
+    double nuclear_mass_systematic_rms_me; /* mass-equivalent of electron_binding_model_rms_ha; NAN outside fit range */
+    double atomic_mass_u; /* AME2020 neutral-atom mass in unified atomic mass units */
+    double atomic_mass_uncertainty_u; /* AME2020 standard uncertainty in unified atomic mass units */
+    double electron_binding_ha; /* approximate total neutral-atom electron binding energy */
+    double electron_binding_model_rms_ha; /* 150 eV global RMS through Z=106; NAN above */
+} aim_nuclear_mass_info;
+
+AIM_API int32_t aim_nuclear_mass_lookup(
+    int32_t atomic_number,
+    int32_t mass_number,
+    aim_nuclear_mass_info *info_out);
+
+AIM_API const char *aim_nuclear_mass_source_name(uint32_t source);
+
 typedef struct aim_epr_nucleus_result {
     int32_t atom_index;
     int32_t mass_number;
@@ -5766,6 +6235,390 @@ AIM_API int32_t aim_eval_nmr_abx_molecule(
 
 #endif /* AIM_OBSERVABLES_H */
 
+/* include/aim/gasscf_ensemble.h */
+/*
+ * aim/gasscf_ensemble.h — State-averaged, multistate GASSCF API
+ *
+ * Part of the libaim public API (umbrella header: aim.h).
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef AIM_GASSCF_ENSEMBLE_H
+#define AIM_GASSCF_ENSEMBLE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct aim_gasscf_ensemble_spec aim_gasscf_ensemble_spec;
+typedef struct aim_gasscf_ensemble_result aim_gasscf_ensemble_result;
+typedef struct aim_gasscf_ensemble_symmetry_catalog aim_gasscf_ensemble_symmetry_catalog;
+
+/* Exact identities generated for the certified finite spatial group of a
+ * scalar seed wavefunction. The strings borrow storage from the catalog and
+ * remain valid until it is destroyed. `irrep` is an opaque token tied to the
+ * exact operation-table fingerprint; it is not a conventional point-group
+ * irrep label. `component_count` is the number of partner components that the
+ * current real matrix-unit CI projector can address (zero means component
+ * requests for this irrep are unsupported). */
+typedef struct aim_gasscf_ensemble_symmetry_identity {
+    const char *symmetry_group;
+    const char *symmetry_fingerprint;
+    const char *irrep;
+    int32_t irrep_dimension;
+    int32_t partner_count;
+    int32_t component_count;
+} aim_gasscf_ensemble_symmetry_identity;
+
+/* Build the same exact finite-group representation used by the joint GASSCF
+ * route, without constructing an active-space Hamiltonian. This requires
+ * `sym.mode=auto` and refuses exact continuous axial groups. It describes the
+ * certified spatial Hamiltonian of `seed_wfn`; it does not certify a proposed
+ * GAS/orbital frame or prove that a requested CI sector is present. The solve
+ * performs those active-space and determinant checks. A successful catalog
+ * owns all returned identity strings. On failure `*catalog_out` is NULL. */
+AIM_API int32_t aim_gasscf_ensemble_symmetry_catalog_create(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    aim_gasscf_ensemble_symmetry_catalog **catalog_out);
+/* Build identities for the exact finite stabilizer of the orbital spaces
+ * selected by `space_spec`, using the same basis reconstruction, automatic
+ * GAS selection and orbital-space closure checks as the joint solver. For an
+ * automatic GAS layout, set `space_spec->multiplicity` to the scalar target
+ * multiplicity, or to the largest multiplicity requested by a later ensemble;
+ * explicit GAS layouts do not use that field to choose the spaces. Solver
+ * tolerances and accept_unconverged do not affect this catalog. The query does
+ * not solve CI roots. Exact continuous axial stabilizers and uncertifiable
+ * finite subgroups return AIM_ERR_UNSUPPORTED. The original seed-only catalog
+ * remains the query for the full certified finite Hamiltonian group. */
+AIM_API int32_t aim_gasscf_ensemble_symmetry_catalog_create_for_spec(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    const aim_gasscf_spec *space_spec,
+    aim_gasscf_ensemble_symmetry_catalog **catalog_out);
+AIM_API void aim_gasscf_ensemble_symmetry_catalog_destroy(
+    aim_gasscf_ensemble_symmetry_catalog *catalog);
+AIM_API size_t aim_gasscf_ensemble_symmetry_catalog_irrep_count(
+    const aim_gasscf_ensemble_symmetry_catalog *catalog);
+AIM_API int32_t aim_gasscf_ensemble_symmetry_catalog_operation_count(
+    const aim_gasscf_ensemble_symmetry_catalog *catalog);
+/* Parent geometry metadata is separate from the finite identity group. An
+ * order of -1 denotes an exact continuous axial parent; the operation count
+ * remains the finite subgroup whose irrep tokens appear in this catalog. */
+AIM_API const char *aim_gasscf_ensemble_symmetry_catalog_parent_group(
+    const aim_gasscf_ensemble_symmetry_catalog *catalog);
+AIM_API int32_t aim_gasscf_ensemble_symmetry_catalog_parent_order(
+    const aim_gasscf_ensemble_symmetry_catalog *catalog); /* -1 for an exact continuous axial parent */
+AIM_API int32_t aim_gasscf_ensemble_symmetry_catalog_identity(
+    const aim_gasscf_ensemble_symmetry_catalog *catalog,
+    size_t index,
+    aim_gasscf_ensemble_symmetry_identity *identity_out);
+
+enum aim_gasscf_root_ordinal_kind {
+    AIM_GASSCF_ORDINAL_UNSPECIFIED = 0,
+    AIM_GASSCF_ORDINAL_SECTOR_LOCAL = 1,
+    AIM_GASSCF_ORDINAL_NATIVE_ROOT = 2
+};
+
+/* A request is one state in the ensemble, in caller order. An optional state_id
+ * is a caller-stable, nonnegative, file-local ID; when absent, request index is
+ * used. Either all requests provide IDs or none do. `symmetry_group`,
+ * `symmetry_fingerprint`, `irrep`, and `spin_sector` are opaque, exact,
+ * case-sensitive labels. A symmetry fingerprint identifies the exact certified
+ * operation table when a generated irrep index is not stable across runs.
+ * They may name one-dimensional, non-Abelian, double-group, or other sectors;
+ * aim does not combine labels with a one-dimensional XOR rule.
+ *
+ * A present multiplicity (2S+1) denotes an exact spin sector for a spin-free
+ * Hamiltonian. With spin-orbit coupling, leave it absent unless it is only a
+ * requested spin character; the result reports spin character probabilities
+ * separately and does not claim that multiplicity is conserved.
+ *
+ * Sector-local ordinals are zero-based. Native-root ordinals must record their
+ * producer's explicit zero- or one-based convention. `raw_weight` is preserved
+ * verbatim, including exact zero (and is the value stored in the RDM state
+ * catalog's ensemble_weight); normalized weights are derived by the spec.
+ * A zero-weight request remains a requested state and is solved/reported, while
+ * contributing zero to the state-average objective and aggregate RDMs. Only
+ * positive-weight requests determine the ensemble symmetry and its required
+ * complete, equally weighted partner closure; a tracked zero-weight root does
+ * not reduce that weighted state symmetry.
+ * For finite groups, a request with an explicit irrep/component also requires
+ * the common orbital frame to retain the full certified orbital/GAS action
+ * that defines its exact CI projector. This is a frame-feasibility condition
+ * even when the request has zero weight; zero weight still contributes no
+ * objective or ensemble RDM weight. Unlabelled roots may follow a smaller
+ * certified positive-weight state subgroup.
+ *
+ * `selected` selects this pure state as the preferred state-specific export.
+ * It does not control ensemble membership or weight. At most one request may
+ * be selected. */
+typedef struct aim_gasscf_state_request {
+    int32_t has_state_id;
+    int64_t state_id;
+    int32_t has_multiplicity;
+    int32_t multiplicity;
+    const char *symmetry_group;
+    const char *symmetry_fingerprint;
+    const char *irrep;
+    int32_t irrep_dimension;          /* 0 unknown; otherwise representation dimension */
+    int32_t irrep_component;          /* -1 unspecified; otherwise zero-based component */
+    const char *spin_sector;
+    int32_t ordinal_kind;             /* enum aim_gasscf_root_ordinal_kind */
+    int64_t ordinal;                  /* -1 when ordinal_kind is unspecified */
+    int32_t ordinal_index_base;       /* -1 unspecified; 0 or 1 for native roots */
+    double raw_weight;
+    int32_t selected;
+} aim_gasscf_state_request;
+
+/* A named complete finite-group multiplet request. One logical request asks
+ * for all `irrep_dimension` real partner states of the exact opaque irrep.
+ * `multiplet_ordinal` is zero-based within the requested (spin, GAS, irrep)
+ * sector; the solver expands it to roots d*m through d*m+d-1 in the central
+ * isotypic sector. No partner component or basis is named, so the request is
+ * gauge-independent and supports real, complex-type and quaternionic-type
+ * generated irreps. `raw_weight` is the total weight of the multiplet and is
+ * divided equally among its partner states. Member state rows are returned in
+ * deterministic ordinal order with irrep_component == -1; their individual
+ * wavefunctions are basis-dependent within the bundle. The aggregate WFN is
+ * formed from their equal-weight RDM average. */
+typedef struct aim_gasscf_multiplet_request {
+    int32_t has_bundle_id;
+    int64_t bundle_id;
+    int32_t has_multiplicity;
+    int32_t multiplicity;
+    const char *symmetry_group;
+    const char *symmetry_fingerprint;
+    const char *irrep;
+    int32_t irrep_dimension;
+    int64_t multiplet_ordinal;
+    double raw_weight;
+} aim_gasscf_multiplet_request;
+
+typedef struct aim_gasscf_ensemble_options {
+    int32_t require_symmetry_restored; /* 1 requires complete equal-weight partners among positive-weight requests */
+} aim_gasscf_ensemble_options;
+
+/* The common active-space and convergence settings are copied. Its
+ * `multiplicity` must be zero because each requested root carries its own spin
+ * identity. State requests and their optional strings are deep-copied. */
+AIM_API int32_t aim_gasscf_ensemble_spec_create(
+    const aim_gasscf_spec *common_spec,
+    size_t n_states,
+    const aim_gasscf_state_request *states,
+    const aim_gasscf_ensemble_options *options,
+    aim_gasscf_ensemble_spec **spec_out);
+/* Construct a state-average spec from complete named multiplets. This route
+ * always requests symmetry restoration and rejects duplicate bundle IDs,
+ * duplicate exact identities/ordinals, ambiguous identities and overflow in
+ * the d*m root expansion. `state_count` reports the expanded partner count. */
+AIM_API int32_t aim_gasscf_ensemble_spec_create_multiplets(
+    const aim_gasscf_spec *common_spec,
+    size_t n_multiplets,
+    const aim_gasscf_multiplet_request *multiplets,
+    aim_gasscf_ensemble_spec **spec_out);
+AIM_API void aim_gasscf_ensemble_spec_destroy(aim_gasscf_ensemble_spec *spec);
+AIM_API size_t aim_gasscf_ensemble_spec_state_count(const aim_gasscf_ensemble_spec *spec);
+/* A multiplet's request and expanded state range are stable for the lifetime
+ * of the spec. For ordinary state specs the multiplet count is zero and every
+ * state-to-multiplet query returns -1. */
+AIM_API size_t aim_gasscf_ensemble_spec_multiplet_count(const aim_gasscf_ensemble_spec *spec);
+AIM_API int32_t aim_gasscf_ensemble_spec_multiplet_request(
+    const aim_gasscf_ensemble_spec *spec,
+    size_t multiplet_index,
+    aim_gasscf_multiplet_request *request_out);
+AIM_API int32_t aim_gasscf_ensemble_spec_multiplet_state_range(
+    const aim_gasscf_ensemble_spec *spec,
+    size_t multiplet_index,
+    size_t *first_state_out,
+    size_t *state_count_out);
+AIM_API int32_t aim_gasscf_ensemble_spec_state_multiplet_index(
+    const aim_gasscf_ensemble_spec *spec,
+    size_t state_index);
+/* Returned label pointers borrow storage from `spec` and remain valid until it
+ * is destroyed. Request order and caller IDs are retained exactly. */
+AIM_API int32_t aim_gasscf_ensemble_spec_state_request(
+    const aim_gasscf_ensemble_spec *spec,
+    size_t index,
+    aim_gasscf_state_request *request_out);
+AIM_API double aim_gasscf_ensemble_spec_normalized_weight(
+    const aim_gasscf_ensemble_spec *spec,
+    size_t index);
+AIM_API int32_t aim_gasscf_ensemble_spec_requires_symmetry_restored(
+    const aim_gasscf_ensemble_spec *spec);
+
+typedef struct aim_gasscf_spin_character {
+    int32_t multiplicity;             /* 2S+1 character label, not necessarily conserved */
+    double probability;               /* nonnegative projection weight */
+} aim_gasscf_spin_character;
+
+typedef struct aim_gasscf_ensemble_state_info {
+    size_t request_index;
+    int64_t state_id;
+    int32_t has_multiplicity;
+    int32_t multiplicity;             /* exact only when has_multiplicity is 1 */
+    const char *requested_symmetry_group;
+    const char *resolved_symmetry_group;
+    const char *requested_symmetry_fingerprint;
+    const char *resolved_symmetry_fingerprint;
+    const char *requested_irrep;      /* borrowed from result; NULL when request was unconstrained */
+    const char *resolved_irrep;       /* borrowed from result; NULL when unresolved */
+    int32_t irrep_dimension;
+    int32_t irrep_component;
+    const char *requested_spin_sector;/* borrowed from result */
+    const char *resolved_spin_sector; /* borrowed from result */
+    int32_t ordinal_kind;
+    int64_t ordinal;
+    int32_t ordinal_index_base;
+    int32_t has_resolved_sector_ordinal;
+    int64_t resolved_sector_ordinal;  /* zero-based rank in the sector defined by the selected solver */
+    double raw_weight;
+    double normalized_weight;
+    int32_t selected;
+    int32_t solved;
+    int32_t converged;
+    int32_t status;
+    int32_t has_physical_energy;
+    double physical_energy_hartree;
+    int32_t has_solver_root_value;
+    double solver_root_value_hartree; /* root value used by solver, before physical total-energy reporting */
+    int32_t has_s2_expectation;
+    double s2_expectation;
+    int32_t has_root_follow_overlap;
+    double root_follow_overlap;       /* absolute overlap magnitude in [0, 1] */
+    size_t n_spin_characters;
+    const aim_gasscf_spin_character *spin_characters; /* borrowed until result destruction */
+    char detail[200];
+} aim_gasscf_ensemble_state_info;
+
+typedef struct aim_gasscf_ensemble_report {
+    int32_t converged;
+    int32_t symmetry_restored;        /* positive-weight partner multiplets were complete, equal-weight and verified */
+    int32_t iterations;
+    size_t n_states;
+    int32_t n_inactive;
+    int32_t n_active_orbitals;
+    int32_t n_active_electrons;
+    int32_t has_aggregate_energy;
+    double aggregate_energy_hartree;  /* normalized weighted sum of physical root energies */
+    int32_t has_orbital_objective;
+    double orbital_objective_hartree; /* normalized weighted sum of solver root values */
+    int32_t has_orbital_grad_max;
+    double orbital_grad_max;
+    int32_t status;
+    char detail[200];
+} aim_gasscf_ensemble_report;
+
+/* Experimental preview for 0.0.4: run a joint state-averaged GASSCF optimization. A successful result owns one
+ * state-specific WFN per solved request, including that root's own RDMs, plus
+ * a separate aggregate WFN. Zero-weight roots remain in the result and retain
+ * their own WFN/RDM; their normalized weight is exactly zero.
+ *
+ * The aggregate WFN represents rho_ens = sum_i w_i rho_i and, when exact pair
+ * data are available, Gamma2_ens = sum_i w_i Gamma2_i. It never reconstructs
+ * the ensemble 2-RDM from the averaged 1-RDM. Its physical energy is the
+ * normalized weighted sum of root energies; the optimization objective is
+ * reported separately because a solver root value can include a tracking shift.
+ *
+ * Each result accessor below returns borrowed data valid until result destroy.
+ * A NULL result means the solve failed or was not accepted; report_out still
+ * records the status and detail when supplied. This joint state-averaged
+ * Newton route is outside the stable scalar GASSCF qualification. */
+AIM_API aim_gasscf_ensemble_result *aim_wfn_run_gasscf_ensemble(
+    aim_ctx *ctx,
+    const aim_wfn *seed_wfn,
+    const aim_gasscf_ensemble_spec *spec,
+    aim_gasscf_ensemble_report *report_out);
+
+/* Static electric response of a clamped-nucleus, spin-free scalar ensemble.
+ * The Hamiltonian is H(0) - F.mu. Dipoles include the nuclei and refer to
+ * the Cartesian origin. Tensor entry 3*a+b is d<mu_a>/dF_b in atomic units.
+ * Each root follows its own CI eigenvector and the common stationary
+ * orbitals. A root's expectation derivative along this path can differ
+ * from its relaxed energy curvature and need not be symmetric. */
+typedef struct aim_gasscf_electric_state {
+    int64_t state_id;
+    double normalized_weight;
+    double dipole_au[3];
+    double energy_derivative_au[3];   /* dE_i/dF, including motion of the shared orbitals */
+    double dipole_derivative_au[9];
+    int32_t ci_tangent_dimension;       /* other states of the same exact spin */
+    int32_t negative_ci_gaps;           /* states lower in that spin space */
+    double minimum_abs_ci_gap_hartree;  /* NaN when the tangent is empty */
+} aim_gasscf_electric_state;
+
+typedef struct aim_gasscf_electric_report {
+    int32_t status;
+    size_t n_states;
+    int32_t n_orbital_pairs;
+    int32_t negative_orbital_curvatures; /* negative modes of the reduced response Hessian */
+    double dipole_au[3];
+    double polarizability_au[9];       /* normalized sum, -d^2 E_ens / dF_a dF_b */
+    double minimum_abs_orbital_curvature; /* reduced Hessian, NaN without pairs */
+    double orbital_gradient_max;        /* all pairs, including non-scalar irreps */
+    double max_gradient_defect;         /* weighted root gradients vs generalized Fock */
+    double max_mixed_defect;            /* integral derivative vs transition RDM contraction */
+    double max_equation_residual;       /* largest absolute CP equation residual */
+    double max_reciprocity_defect;      /* largest absolute ensemble alpha_ab - alpha_ba */
+} aim_gasscf_electric_report;
+
+/* Run the same optimization once and solve the joint linear response
+ * before releasing the converged integral and determinant workspaces.
+ * states_out must hold the request count, in request order, including
+ * zero-weight roots. Both electric outputs are required. Only a non-NULL
+ * result makes the moments and their derivatives available. The optional
+ * report_out describes the optimization. If only the response fails,
+ * report_out still records convergence and electric_out->status gives
+ * the response failure. Unresolved same-spin degeneracy or singular
+ * physical response sets that status to AIM_ERR_PRECISION.
+ * This dense reference route is bounded to 256 determinants per spin
+ * block and 256 nonredundant orbital rotations. */
+AIM_API aim_gasscf_ensemble_result *aim_wfn_run_gasscf_ensemble_electric(
+    aim_ctx *ctx, const aim_wfn *seed_wfn, const aim_gasscf_ensemble_spec *spec,
+    size_t state_capacity, aim_gasscf_electric_state *states_out,
+    aim_gasscf_electric_report *electric_out, aim_gasscf_ensemble_report *report_out);
+AIM_API void aim_gasscf_ensemble_result_destroy(aim_gasscf_ensemble_result *result);
+AIM_API size_t aim_gasscf_ensemble_result_state_count(const aim_gasscf_ensemble_result *result);
+AIM_API int32_t aim_gasscf_ensemble_result_state_info(
+    const aim_gasscf_ensemble_result *result,
+    size_t index,
+    aim_gasscf_ensemble_state_info *info_out);
+AIM_API int32_t aim_gasscf_ensemble_result_state_request(
+    const aim_gasscf_ensemble_result *result,
+    size_t index,
+    aim_gasscf_state_request *request_out);
+AIM_API size_t aim_gasscf_ensemble_result_multiplet_count(const aim_gasscf_ensemble_result *result);
+AIM_API int32_t aim_gasscf_ensemble_result_multiplet_request(
+    const aim_gasscf_ensemble_result *result,
+    size_t multiplet_index,
+    aim_gasscf_multiplet_request *request_out);
+AIM_API int32_t aim_gasscf_ensemble_result_multiplet_state_range(
+    const aim_gasscf_ensemble_result *result,
+    size_t multiplet_index,
+    size_t *first_state_out,
+    size_t *state_count_out);
+AIM_API int32_t aim_gasscf_ensemble_result_state_multiplet_index(
+    const aim_gasscf_ensemble_result *result,
+    size_t state_index);
+AIM_API const aim_wfn *aim_gasscf_ensemble_result_state_wfn(
+    const aim_gasscf_ensemble_result *result,
+    size_t index);
+AIM_API const aim_wfn *aim_gasscf_ensemble_result_aggregate_wfn(
+    const aim_gasscf_ensemble_result *result);
+AIM_API int32_t aim_gasscf_ensemble_result_report(
+    const aim_gasscf_ensemble_result *result,
+    aim_gasscf_ensemble_report *report_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIM_GASSCF_ENSEMBLE_H */
+
 /* include/aim/scene.h */
 /*
  * aim/scene.h — Pure-C17 3D Molecular-Graph Scene Tracer & Exporters
@@ -5790,7 +6643,24 @@ enum aim_scene_flags {
     AIM_SCENE_INCLUDE_GRADFLOW = 4,
     AIM_SCENE_INCLUDE_IAS      = 8,
     AIM_SCENE_INCLUDE_CONTOURS = 16,
-    AIM_SCENE_ALL              = 31
+    AIM_SCENE_INCLUDE_BASIN_SECTIONS = 32,
+    AIM_SCENE_INCLUDE_SYMMETRY_PLANES = 64,
+    AIM_SCENE_INCLUDE_LONE_PAIRS = 128,
+    AIM_SCENE_CLASSIC_ALL      = 31,
+    AIM_SCENE_ALL              = 95,
+    AIM_SCENE_ALL_WITH_BASINS  = 63,
+    AIM_SCENE_ALL_WITH_BASINS_AND_SYMMETRY = 127,
+    AIM_SCENE_ALL_WITH_LONE_PAIRS = 223,
+    AIM_SCENE_ALL_WITH_BASINS_AND_SYMMETRY_AND_LONE_PAIRS = 255
+};
+
+enum aim_scene_lone_pair_search_state {
+    AIM_SCENE_LONE_PAIR_NOT_REQUESTED = 0,
+    AIM_SCENE_LONE_PAIR_COMPLETED_FINITE_SEARCH = 1,
+    AIM_SCENE_LONE_PAIR_PARTIAL = 2,
+    AIM_SCENE_LONE_PAIR_UNSUPPORTED = 3,
+    AIM_SCENE_LONE_PAIR_NOT_APPLICABLE = 4,
+    AIM_SCENE_LONE_PAIR_FAILED = 5
 };
 
 enum aim_scene_line_kind {
@@ -5826,6 +6696,40 @@ typedef struct aim_scene_mesh {
     int32_t *tris_idx;  /* [3 * n_tris] */
 } aim_scene_mesh;
 
+typedef struct aim_scene_basin_attractor {
+    int32_t atom_index; /* matching nuclear attractor, or -1 for a nonnuclear attractor */
+    double  xyz[3];
+} aim_scene_basin_attractor;
+
+typedef struct aim_scene_basin_section {
+    char    label[40];
+    double  origin[3];
+    double  u[3];
+    double  v[3];
+    double  u_min;
+    double  u_max;
+    double  v_min;
+    double  v_max;
+    int32_t columns;
+    int32_t rows;
+    int32_t *owners; /* [columns * rows], v-major; -1 means that ascent did not resolve to a listed attractor */
+} aim_scene_basin_section;
+
+typedef struct aim_scene_symmetry_plane {
+    int32_t operation_index;
+    int32_t axial_family_representative;
+    char    label[128];
+    double  origin[3];
+    double  normal[3];
+    double  vertices_xyz[12]; /* four corners of the finite display quad */
+} aim_scene_symmetry_plane;
+
+typedef struct aim_scene_lone_pair_candidate {
+    int32_t atom_index;          /* zero-based atom index whose density has the nonbonding candidate */
+    double  xyz[3];              /* bohr */
+    double  negative_laplacian;  /* electrons / bohr^5; local maximum of -Laplacian(rho), not pair population */
+} aim_scene_lone_pair_candidate;
+
 typedef struct aim_scene {
     char                title[128];
     double              bounds_min[3];
@@ -5842,6 +6746,19 @@ typedef struct aim_scene {
     int32_t             n_meshes;
     aim_scene_mesh     *meshes;
     int32_t             eval_mode;      /* enum aim_df_mode (0=df_polish, 1=exact, 2=df_only) */
+    int32_t                      n_basin_attractors;
+    aim_scene_basin_attractor   *basin_attractors;
+    int32_t                      n_basin_sections;
+    aim_scene_basin_section     *basin_sections;
+    int32_t                      symmetry_operations;
+    char                         symmetry_group[16];
+    int32_t                      n_symmetry_planes;
+    aim_scene_symmetry_plane    *symmetry_planes;
+    int32_t                          lone_pair_search_state; /* enum aim_scene_lone_pair_search_state */
+    int32_t                          lone_pair_status;       /* raw enum aim_status; AIM_OK for complete/not-applicable */
+    int32_t                          n_lone_pair_atoms_searched;
+    int32_t                          n_lone_pair_candidates;
+    aim_scene_lone_pair_candidate  *lone_pair_candidates;
 } aim_scene;
 
 AIM_API int32_t aim_scene_build(
@@ -6594,7 +7511,7 @@ enum aim_fci_relativistic_model {
 };
 
 typedef struct aim_fci_config {
-    const char *basis_name;        /* "sto-3g", "6-31g**", "cc-pvdz", "aug-cc-pvdz", "epr-ii", "epr-iii" */
+    const char *basis_name;        /* built-in Gaussian basis name, including "dyall-v2z" */
     const aim_wfn *template_basis_wfn; /* optional custom AO basis override (NULL uses basis_name) */
     const char *neo_basis_name;    /* "prot-sp", "prot-sp-iso", "prot-pb4-d", "nakai-3-sp" */
     int32_t net_charge;
@@ -6697,6 +7614,8 @@ typedef struct aim_eto_dm_result {
     double  bcp_hessian_eig[3];    /* Spatial eigenvalues of the number density at its axial BCP, NaN if unavailable */
 } aim_eto_dm_result;
 
+/* Seven-node Chebyshev comparator, including the fitted equilibrium
+ * and fitted clamped values. Keep this caller-allocated layout stable. */
 typedef struct aim_eto_vib_result {
     double  R_eq_bohr;
     double  omega_vib_au;
@@ -6711,6 +7630,17 @@ typedef struct aim_eto_vib_result {
     double  sigma_B_bo_ppm;
     double  sigma_B_v0_ppm;
 } aim_eto_vib_result;
+
+typedef struct aim_eto_vib_jets {
+    double  R_eq_bohr;               /* Stationary point from analytic dE/dR. */
+    double  alpha_par_bo;            /* Axial -E_FF at R_eq from the stationary pencil. */
+    double  alpha_par_stark_au;      /* Separate fixed-R axial Stark response at R_eq. */
+    double  d2E_dR2_ha_bohr2;        /* Includes the derivative of the 1/R repulsion. */
+    double  d3E_dR3_ha_bohr3;        /* Includes the derivative of the 1/R repulsion. */
+    double  d2alpha_par_dR2_au_bohr2; /* Axial -E_RRFF at R_eq. */
+    int32_t n_xi;                    /* Spatial m=0 basis orders used for the jets. */
+    int32_t n_eta;
+} aim_eto_vib_jets;
 
 typedef struct aim_stark_closure_report {
     double  R_bohr;
@@ -6757,7 +7687,21 @@ AIM_API void aim_eto_dm_config_default(aim_eto_dm_config *cfg);
 /* Lab-frame, field-free multicomponent Hartree-Fock with one or two
  * distinguishable quantum hydrogen isotopes and a closed-shell electronic
  * determinant (also supports a single electron). Remaining nuclei are
- * classical point charges. Lengths in bohr, nuclear masses in electron masses. */
+ * classical point charges. Lengths in bohr, nuclear masses in electron masses.
+ * Dense NEO-HF, NEO-FCI and multielectron FCI currently refuse Dyall v2z when
+ * any electronic atomic number exceeds 10. The one-electron ordinary FCI path
+ * has no dense ERI tensor and remains available at higher Z. Dyall v2z basis
+ * construction admits H through Og, subject to each solver's other limits.
+ * The nonrelativistic NEO-HF and tensor-product NEO-FCI routes return
+ * AIM_ERR_RANGE when their known AIM-owned dense numeric workspace exceeds
+ * 512 MiB. NEO-HF counts the combined ERI, one-body matrices and species
+ * sectors; NEO-FCI also counts cross-species tensors and dense CI H/U using
+ * retained nuclear ranks. Ordinary multielectron FCI keeps its existing
+ * AO/MO integral-transform check. The separate relativistic NEO spinor route
+ * is not covered by this NEO workspace estimate. These limits exclude
+ * allocator overhead, basis/result objects and private BLAS/LAPACK or integral
+ * backend scratch. Custom templates are judged by checked dimensions and
+ * retained ranks rather than by atomic number alone. */
 typedef struct aim_neo_hf_result {
     double energy_ha;
     double max_density_change;
@@ -6801,8 +7745,7 @@ AIM_API int32_t aim_run_eto_2e_fci(
     double *E0_ha_out,
     double *cusp_ratio_A_out);
 
-/* Clamped-ion R scan with harmonic zero-point energy, leading cubic bond
- * displacement and quadratic response averaging. */
+/* Clamped one-electron isotope comparator with a seven-node Chebyshev fit. */
 AIM_API int32_t aim_eval_eto_vibrational_isotope(
     aim_ctx *ctx,
     double mass_A_me,
@@ -6810,6 +7753,22 @@ AIM_API int32_t aim_eval_eto_vibrational_isotope(
     double c_au,
     int32_t finite_nucleus,
     aim_eto_vib_result *out);
+
+/* Stationary clamped one-electron ETO derivatives for two unit charges,
+ * with point (0) or finite Gaussian (1) nuclear attraction and 1/R repulsion.
+ * The simple axial root must have an equilibrium within [1.8,2.2] bohr.
+ * Above 128 spatial functions the mixed response returns AIM_ERR_UNSUPPORTED.
+ * jets_out is required. A non-NULL comparator_out_opt also requests the
+ * separate seven-node fit at its own equilibrium. Only success writes outputs.
+ * No spectral fit supplies any jet. Magnetic and transverse R jets are unavailable. */
+AIM_API int32_t aim_eval_eto_vibrational_isotope_jets(
+    aim_ctx *ctx,
+    double mass_A_me,
+    double mass_B_me,
+    double c_au,
+    int32_t finite_nucleus,
+    aim_eto_vib_result *comparator_out_opt,
+    aim_eto_vib_jets *jets_out);
 
 typedef enum aim_h2p_series_rung_id {
     AIM_H2P_RUNG_KEITH_BADER_ETO   = 0, /* Clamped nonrelativistic electronic ETO */
@@ -7314,6 +8273,796 @@ AIM_API int32_t aim_wfn_rdm_archive_copy(const aim_wfn *wfn, aim_rdm_archive **o
 #endif
 
 #endif /* AIM_RDM_H */
+
+/* include/aim/kr_gasscf.h */
+/*
+ * aim/kr_gasscf.h — Native complex Kramers-restricted state-averaged GASSCF
+ *
+ * Part of the libaim public API (umbrella header: aim.h).
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef AIM_KR_GASSCF_H
+#define AIM_KR_GASSCF_H
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct aim_kr_gasscf_result aim_kr_gasscf_result;
+typedef struct aim_kr_gasscf_symmetry_catalog aim_kr_gasscf_symmetry_catalog;
+
+/* Exact identities for finite double-group corepresentations in the native
+ * positive-energy span. `corepresentation` is an opaque, case-sensitive
+ * token tied to `symmetry_fingerprint`; it is not a conventional Mulliken
+ * label. `real_irrep_dimension` and `schur_dimension` describe the generated
+ * real irrep. `state_count` is the minimum complex CI root count for one
+ * time-reversal-closed corepresentation bundle at the reported T^2. */
+typedef struct aim_kr_gasscf_corepresentation_identity {
+    const char *double_group;
+    const char *symmetry_fingerprint;
+    const char *corepresentation;
+    int32_t real_irrep_dimension;
+    int32_t schur_dimension;          /* 1, 2, or 4 */
+    int32_t central_character;        /* +1 single-valued or -1 spinorial */
+    int32_t time_reversal_square;     /* fixed by electron parity */
+    int32_t state_count;              /* roots in one complete T-compatible bundle */
+} aim_kr_gasscf_corepresentation_identity;
+
+/* A whole exact double-group corepresentation request. `multiplet_ordinal`
+ * is zero-based among energy-isolated bundles of this identity in the fixed
+ * Kramers-pair GAS determinant space. `raw_weight` is the total bundle weight
+ * and is divided equally among its `state_count` rows. The constructor checks
+ * the representation type and dimensions internally; the solve resolves the
+ * exact token against the native double-group action and refuses a stale or
+ * mismatched identity. */
+typedef struct aim_kr_gasscf_corepresentation_request {
+    int32_t has_bundle_id;
+    int64_t bundle_id;
+    const char *double_group;
+    const char *symmetry_fingerprint;
+    const char *corepresentation;
+    int32_t real_irrep_dimension;
+    int32_t schur_dimension;
+    int32_t central_character;
+    int32_t time_reversal_square;
+    int32_t state_count;
+    int64_t multiplet_ordinal;
+    double raw_weight;
+} aim_kr_gasscf_corepresentation_request;
+
+enum aim_kr_gasscf_operator_kind {
+    AIM_KR_GASSCF_DC = 1,
+    AIM_KR_GASSCF_DCG = 2,
+    AIM_KR_GASSCF_DCB = 3
+};
+
+/* The operation counts always refer to a finite set. An atomic or axial
+ * subgroup certificate does not resolve continuous J or Omega sectors. */
+enum aim_kr_gasscf_symmetry_scope {
+    AIM_KR_GASSCF_SYMMETRY_UNKNOWN = 0,
+    AIM_KR_GASSCF_FINITE_POINT_GROUP = 1,
+    AIM_KR_GASSCF_ATOMIC_FINITE_SUBGROUP = 2,
+    AIM_KR_GASSCF_AXIAL_FINITE_SUBGROUP = 3
+};
+
+/* Native geometry and solver controls. The primitive pair list is in the
+ * canonical order of the complete native positive-energy span: one entry per
+ * Kramers pair, ordered by the smaller spinor index. `pair_space` entries are
+ * -1 for doubly occupied inactive pairs, 0..n_gas-1 for GAS pairs, and n_gas
+ * for external virtual pairs. GAS sizes count Kramers pairs; cumulative
+ * electron bounds count electrons. */
+typedef struct aim_kr_gasscf_spec {
+    int32_t operator_kind;           /* AIM_KR_GASSCF_DC, _DCG or _DCB */
+    int32_t n_electrons;             /* total electrons, including doubly occupied inactive pairs */
+    int32_t n_kramers_pairs;         /* must match the native span built from basis/options */
+    const int32_t *pair_space;       /* [n_kramers_pairs] */
+    int32_t n_gas;                   /* 1..AIM_GASSCF_MAX_SPACES */
+    int32_t gas_norb[AIM_GASSCF_MAX_SPACES];
+    int32_t cum_min[AIM_GASSCF_MAX_SPACES];
+    int32_t cum_max[AIM_GASSCF_MAX_SPACES];
+    const char *basis_name;          /* built-in STO-3G, cc-pVDZ, aug-cc-pVDZ, 6-31G**, EPR, or Dyall v2z; solver caps still apply */
+    const double *nuclear_zeta;      /* nullable [n_atoms], bohr^-2; NULL means point nuclei */
+    double c_light;                  /* atomic units; <= 0 selects AIM_C_AU */
+    double overlap_relative_cutoff;  /* <= 0 selects 1e-12 */
+    double positive_gap_minimum_ha;  /* <= 0 requires a strictly positive computed P-/P+ gap */
+    double eigensolver_tolerance;    /* <= 0 selects 1e-8 */
+    int32_t max_determinants;        /* 1..128 in this bounded dense source slice */
+    int32_t max_iterations;          /* <= 0 selects 100 */
+    int32_t max_backtracks;          /* <= 0 selects 8 */
+    int32_t accept_unconverged;      /* 0 returns NULL; 1 retains a valid last step and its complex RDMs */
+    double grad_tolerance;           /* <= 0 selects 1e-6 */
+    double residual_tolerance;       /* <= 0 selects 1e-7 */
+    double degeneracy_tolerance;     /* <= 0 selects 1e-8 */
+    double numerical_tolerance;      /* <= 0 selects 1e-9 */
+    double initial_trust_radius;     /* <= 0 selects 0.1 */
+} aim_kr_gasscf_spec;
+
+/* Build the exact finite double-group corepresentation catalog for this
+ * native geometry, basis and electron parity. It constructs the certified
+ * positive-energy span and refuses incomplete spatial or spinor group
+ * actions. The catalog does not solve the requested CI sector or certify a
+ * particular Kramers-pair GAS determinant list. */
+AIM_API int32_t aim_kr_gasscf_symmetry_catalog_create(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz_bohr,
+    const aim_kr_gasscf_spec *spec,
+    aim_kr_gasscf_symmetry_catalog **catalog_out);
+AIM_API void aim_kr_gasscf_symmetry_catalog_destroy(aim_kr_gasscf_symmetry_catalog *catalog);
+AIM_API int32_t aim_kr_gasscf_symmetry_catalog_operation_count(
+    const aim_kr_gasscf_symmetry_catalog *catalog);
+AIM_API size_t aim_kr_gasscf_symmetry_catalog_corepresentation_count(
+    const aim_kr_gasscf_symmetry_catalog *catalog);
+AIM_API int32_t aim_kr_gasscf_symmetry_catalog_corepresentation(
+    const aim_kr_gasscf_symmetry_catalog *catalog,
+    size_t index,
+    aim_kr_gasscf_corepresentation_identity *identity_out);
+
+/* Construct the exact named corepresentation bundle list accepted by
+ * `aim_kr_gasscf_from_geometry`. Identity fields should be copied from one
+ * catalog created for the same geometry/spec. At least one request must have
+ * positive raw weight. The returned state spec owns all identity strings and
+ * expands each bundle to an equal-weight root family. */
+AIM_API int32_t aim_kr_gasscf_corepresentation_spec_create(
+    size_t n_corepresentations,
+    const aim_kr_gasscf_corepresentation_request *corepresentations,
+    aim_gasscf_ensemble_spec **states_out);
+
+typedef struct aim_kr_gasscf_certificate {
+    int32_t n_atoms;
+    int32_t n_ao;
+    int32_t n_primitives;
+    int32_t overlap_rank;
+    int32_t n_spinors;
+    int32_t n_kramers_pairs;
+    int32_t fixed_projector_rank;
+    int32_t kinetic_balance;
+    int32_t normalization_verified;
+    int32_t finite_nucleus_mode;
+    int32_t n_geometry_operations;   /* Geometry operations before testing spinor closure. */
+    int32_t n_spatial_operations;    /* Certified span operations, equal to n_geometry_operations. */
+    int32_t symmetry_scope;          /* enum aim_kr_gasscf_symmetry_scope */
+    int32_t n_double_group_elements;
+    double c_light;
+    double overlap_cutoff;
+    double overlap_min_retained;
+    double overlap_max;
+    double negative_energy_max_ha;
+    double positive_energy_min_ha;
+    double spectral_gap_ha;
+    double spectral_gap_lower_bound_ha;
+    double maximum_eigen_residual_ha;
+    double maximum_eigen_orthogonality_defect;
+    double spinor_overlap_defect;
+    double one_body_parity_defect_ha;
+    double symmetry_leakage;
+    char basis_name[32];
+    char nuclear_model[32];
+    char projector_convention[64];
+    char one_body_operator[64];
+    char spatial_group[16];          /* Finite group actually tested. */
+} aim_kr_gasscf_certificate;
+
+typedef struct aim_kr_gasscf_report {
+    aim_gasscf_ensemble_report ensemble;
+    int32_t n_spinors;
+    int32_t n_kramers_pairs;
+    int32_t n_determinants;
+    int32_t n_geometry_operations;   /* Zero if detection was unavailable. */
+    int32_t n_certified_spatial_operations;
+    int32_t symmetry_scope;          /* enum aim_kr_gasscf_symmetry_scope */
+    int32_t n_double_group_elements;
+    int32_t operator_kind;
+    int32_t kinetic_balance;
+    int32_t normalization_verified;
+    double overlap_defect;
+    double time_reversal_defect;
+    double joint_gradient_norm;
+    double ci_stiefel_residual_norm;
+    double zero_weight_root_residual_norm;
+    double accepted_trust_radius;
+    double regularization_shift;
+    char spatial_group[16];
+    char detail[200];
+} aim_kr_gasscf_report;
+
+typedef struct aim_kr_gasscf_response_report {
+    int32_t status;
+    int32_t n_orbital_coordinates;
+    int32_t n_ci_tangents;
+    int32_t n_zero_weight_cp_roots;
+    int32_t full_double_group_preserved; /* 1 if dh/dg commute with the certified finite double group */
+    size_t orbital_generator_count; /* n_spinors squared */
+    size_t ci_coefficient_count;    /* n_determinants times n_states */
+    double gradient_rhs_norm;
+    double linear_residual_norm;
+    double zero_root_linear_response_residual_norm;
+    double electronic_energy_derivative_hartree;
+    char detail[200];
+} aim_kr_gasscf_response_report;
+
+typedef struct aim_kr_gasscf_root_certificate {
+    int32_t has_resolved_sector_ordinal;
+    int64_t resolved_sector_ordinal; /* ordinary rank in full fixed-GAS CI space; corep rank in its exact block */
+    int32_t has_cutoff_gap;           /* global cutoff gap is reported for ordinary full-space root bundles */
+    double cutoff_gap_hartree;        /* ordinary full-spectrum gap to the first excluded determinant-space root */
+    double eigenvalue_hartree;
+    double eigen_residual_norm_hartree;
+    double root_follow_overlap;       /* overlap with the accepted pre-certification root */
+} aim_kr_gasscf_root_certificate;
+
+/* A primitive in the native four-component restricted-kinetic-balance basis.
+ * Coefficients are returned as [primitive][L-alpha,L-beta,S-alpha,S-beta][spinor]. */
+typedef struct aim_kr_spinor_primitive {
+    double center[3];
+    double exponent;
+    double weight;
+    int32_t powers[3];
+} aim_kr_spinor_primitive;
+
+/* Experimental preview for 0.0.5. The request order is the solver-root order.
+ * Ordinary state specs select consecutive zero-based roots from the complete
+ * fixed-GAS CI spectrum. `aim_kr_gasscf_corepresentation_spec_create` instead
+ * expands each exact catalog identity to a complete T-compatible bundle and
+ * selects the requested isolated ordinal inside that finite double-group
+ * isotypic block. These two request forms cannot be mixed. Both are tracked
+ * through the joint orbital/CI optimization; a final nonmutating spectrum
+ * check validates residuals, exact group representation and the equal-weight
+ * bundle projector. Exact zero-weight roots are carried by analytic projected
+ * CP response coupled to each orbital/CI proposal. It retains caller IDs,
+ * weights and the selected flag. A nonconverged but finite last state is
+ * returned only when `accept_unconverged` is nonzero. State RDMs remain complex
+ * and are available through the result's `aim_rdm_archive`; the weighted
+ * ensemble RDM is separate. Finite double-group labels do not imply continuous
+ * atomic J/Omega resolution. This relativistic coupled solver remains outside
+ * the 0.0.4 solver qualification. */
+AIM_API aim_kr_gasscf_result *aim_kr_gasscf_from_geometry(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *nuclear_charges,
+    const double *atom_xyz_bohr,
+    const aim_kr_gasscf_spec *spec,
+    const aim_gasscf_ensemble_spec *states,
+    aim_kr_gasscf_report *report_out);
+AIM_API void aim_kr_gasscf_result_destroy(aim_kr_gasscf_result *result);
+AIM_API size_t aim_kr_gasscf_result_state_count(const aim_kr_gasscf_result *result);
+/* Corepresentation request identity and member range are stable until result
+ * destruction. Ordinary unlabelled KR requests have count zero and state
+ * lookup returns -1. */
+AIM_API size_t aim_kr_gasscf_result_corepresentation_count(const aim_kr_gasscf_result *result);
+AIM_API int32_t aim_kr_gasscf_result_corepresentation_request(
+    const aim_kr_gasscf_result *result,
+    size_t corepresentation_index,
+    aim_kr_gasscf_corepresentation_request *request_out);
+AIM_API int32_t aim_kr_gasscf_result_corepresentation_state_range(
+    const aim_kr_gasscf_result *result,
+    size_t corepresentation_index,
+    size_t *first_state_out,
+    size_t *state_count_out);
+AIM_API int32_t aim_kr_gasscf_result_state_corepresentation_index(
+    const aim_kr_gasscf_result *result,
+    size_t state_index);
+AIM_API int32_t aim_kr_gasscf_result_state_info(
+    const aim_kr_gasscf_result *result,
+    size_t index,
+    aim_gasscf_ensemble_state_info *info_out);
+AIM_API int32_t aim_kr_gasscf_result_root_certificate(
+    const aim_kr_gasscf_result *result,
+    size_t index,
+    aim_kr_gasscf_root_certificate *certificate_out);
+AIM_API int32_t aim_kr_gasscf_result_state_request(
+    const aim_kr_gasscf_result *result,
+    size_t index,
+    aim_gasscf_state_request *request_out);
+AIM_API int32_t aim_kr_gasscf_result_report(
+    const aim_kr_gasscf_result *result,
+    aim_kr_gasscf_report *report_out);
+AIM_API int32_t aim_kr_gasscf_result_certificate(
+    const aim_kr_gasscf_result *result,
+    aim_kr_gasscf_certificate *certificate_out);
+/* Copy the exact time-reversal partner and phase map for the solved CI roots.
+ * Capacity must be at least the requested state count. */
+AIM_API int32_t aim_kr_gasscf_result_copy_state_time_reverse_map(
+    const aim_kr_gasscf_result *result,
+    size_t capacity,
+    int32_t *partner_out,
+    double *phase_real_out,
+    double *phase_imag_out);
+/* Solve the analytic coupled orbital/CI response to supplied operator
+ * derivatives in the fixed native positive-energy spinor span. dh/dlambda and
+ * dg/dlambda are split-complex tensors in native spinor basis order, with
+ * dg[p,r,q,s] antisymmetrized. This path requires a converged KR result and a
+ * T-even perturbation. It detects covariance under the certified full finite
+ * group and reports whether it used the commutant tangent or the full
+ * Kramers-compatible tangent. It refuses T-odd perturbations, singular tangent
+ * Hessians and unresolved degenerate zero-root mixing. The report separates
+ * the weighted Hessian residual from the analytic zero-root CP residual. It
+ * does not include dP+/dlambda, basis, metric,
+ * or nuclear-geometry derivatives. On success, orbital_generator is the
+ * anti-Hermitian dK/dlambda matrix [p,q] in the optimized spinor basis and
+ * ci_response is dC/dlambda [determinant,root]. Required output counts are
+ * written to report_out before an insufficient-capacity AIM_ERR_RANGE. */
+AIM_API int32_t aim_kr_gasscf_result_operator_response(
+    const aim_kr_gasscf_result *result,
+    const double *dh_real_native,
+    const double *dh_imag_native,
+    const double *dg_real_native,
+    const double *dg_imag_native,
+    double response_tolerance,
+    size_t orbital_capacity,
+    double *orbital_generator_real_out,
+    double *orbital_generator_imag_out,
+    size_t ci_capacity,
+    double *ci_response_real_out,
+    double *ci_response_imag_out,
+    aim_kr_gasscf_response_report *report_out);
+/* Borrowed immutable archive containing every accepted and solved request
+ * with its complex state-specific 1-/2-RDM records. */
+AIM_API const aim_rdm_archive *aim_kr_gasscf_result_rdm_archive(
+    const aim_kr_gasscf_result *result);
+/* Copy the ensemble-averaged canonical spinor RDM. rank is 1 or 2; values are
+ * split real/imaginary in row-major Gamma1[p,q] or Gamma2[p,r,q,s] order. The
+ * required count is returned even when capacity is too small (AIM_ERR_RANGE). */
+AIM_API int32_t aim_kr_gasscf_result_copy_ensemble_rdm(
+    const aim_kr_gasscf_result *result,
+    int32_t rank,
+    size_t capacity,
+    double *real_out,
+    double *imag_out,
+    size_t *value_count_out);
+/* Copy the exact optimized native spinor basis and its Kramers map. Query
+ * dimensions first via the certificate (including n_primitives);
+ * insufficient capacity returns AIM_ERR_RANGE without writing. */
+AIM_API int32_t aim_kr_gasscf_result_copy_spinor_basis(
+    const aim_kr_gasscf_result *result,
+    size_t atom_capacity,
+    double *nuclear_charges_out,
+    double *nuclear_zeta_out,
+    double *atom_xyz_bohr_out,
+    size_t primitive_capacity,
+    aim_kr_spinor_primitive *primitives_out,
+    size_t coefficient_capacity,
+    double *coefficient_real_out,
+    double *coefficient_imag_out,
+    size_t spinor_capacity,
+    int32_t *time_reverse_partner_out,
+    double *time_reverse_phase_real_out,
+    double *time_reverse_phase_imag_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIM_KR_GASSCF_H */
+
+/* include/aim/atomic.h */
+/*
+ * aim/atomic.h — Field-free atomic CI in complete spherical shells
+ *
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef AIM_ATOMIC_H
+#define AIM_ATOMIC_H
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Dense finite-basis control. Above either limit the solve refuses the
+ * entire request. No shells, determinants or multiplet members are cut. */
+#define AIM_ATOMIC_CI_MAX_SPATIAL 32
+#define AIM_ATOMIC_CI_MAX_DETERMINANTS 512
+
+typedef struct aim_atomic_ci_config {
+    int32_t atomic_number, n_electrons;
+    /* Nuclear motion is clamped by default (mass_number = 0 and nuclear_mass_me = 0).
+     * A positive isotope mass number resolves a bare nuclear mass from AIM's isotope table.
+     * A positive explicit mass in electron masses takes precedence and is recorded as explicit input. */
+    int32_t mass_number;
+    double nuclear_mass_me;
+    /* Choose one input. A nonempty embedded FCI basis name, or explicit
+     * complete spherical shells on the atom at the origin. For explicit
+     * shells supply one contraction per shell on normalized primitives,
+     * concatenated in shell order. Exponents in inverse square bohr. */
+    const char *basis_name;
+    int32_t n_shells, n_primitives;
+    const int32_t *shell_l, *shell_nprim;
+    const double *prim_exponents, *prim_coeffs;
+    /* Zero selects full CI. Otherwise partition ALL spatial orbitals, in
+     * input shell order after symmetric radial orthonormalization by l.
+     * Each group ends at a shell boundary. Inclusive electron counts are
+     * cumulative through that group. The last includes n_electrons. */
+    int32_t n_gas;
+    const int32_t *gas_norb, *cum_min, *cum_max;
+} aim_atomic_ci_config;
+
+enum aim_atomic_operator_kind {
+    AIM_ATOMIC_OPERATOR_ELECTRIC = 1,
+    AIM_ATOMIC_OPERATOR_MAGNETIC = 2,
+    AIM_ATOMIC_OPERATOR_POSITION = 3
+};
+
+/* One state in the native solver's exact field-free result. `two_j == -1`
+ * selects LS labels (`l >= 0`, `two_s >= 0`); Jπ labels use `l == two_s == -1`
+ * and `two_j >= 0`. `member_index` follows the canonical order used by the
+ * atomic angular projector: LS has increasing M_L with M_S fastest; Jπ has
+ * increasing M_J. State and multiplet IDs are stable, nonnegative solver IDs. */
+typedef struct aim_atomic_spectrum_state {
+    int64_t state_id;
+    int64_t multiplet_id;
+    int32_t member_index;
+    int32_t l;
+    int32_t two_s;
+    int32_t two_j;
+    int32_t parity;
+    int32_t solved;
+    int32_t converged;
+    double energy_hartree;
+    double recoil_kinetic_hartree;          /* <sum_i p_i^2/(2 M)>; zero for clamped nuclei */
+    double recoil_mass_polarization_hartree;/* <sum_{i<j} p_i dot p_j/M>; zero for clamped nuclei */
+} aim_atomic_spectrum_state;
+
+/* A one-body spherical tensor component in the same orthonormal basis as the
+ * transition 1-RDM. Matrices are row-major and use
+ * <p|T^rank_q|r> in `real_matrix + i*imag_matrix`. All components sharing an
+ * operator_id must have identical kind, rank, parity, units, normalization,
+ * coordinate_frame, basis_id and n_basis, and must provide each q=-rank..rank
+ * exactly once. Electric rank 1
+ * and odd parity is length-form E1; magnetic rank 1 and even parity is M1.
+ * `normalization` and `coordinate_frame` identify the spherical and origin
+ * conventions. Position kind is used for scalar r^2 and rank-2 position moments.
+ * Other supported ranks are retained as lines but do not receive
+ * E1 oscillator strengths or rank-1 SOS response values. */
+typedef struct aim_atomic_operator_component {
+    const char *operator_id;
+    int32_t kind;                     /* enum aim_atomic_operator_kind */
+    int32_t rank;                     /* 0, 1 or 2 */
+    int32_t q;                        /* -rank through +rank */
+    int32_t parity;                   /* +1 or -1 */
+    const char *units;                /* nonempty operator-unit token */
+    const char *normalization;        /* nonempty tensor-convention token */
+    const char *coordinate_frame;     /* nonempty operator-origin/frame token */
+    const char *basis_id;             /* exact RDM basis ID */
+    uint64_t n_basis;
+    const double *real_matrix;        /* n_basis * n_basis */
+    const double *imag_matrix;        /* optional; NULL means zero */
+} aim_atomic_operator_component;
+
+typedef struct aim_atomic_ci_data aim_atomic_ci_data;
+typedef struct aim_atomic_ci_result {
+    int32_t atomic_number, n_electrons, n_spin_orbitals, n_det;
+    int32_t n_states, n_multiplets, gas_restricted, complete_roots;
+    int32_t mass_number;              /* requested isotope; 0 for clamped or mass-only input */
+    double nuclear_mass_me;           /* 0 for the clamped point-nucleus model */
+    double nuclear_mass_uncertainty_me;
+    double nuclear_mass_systematic_rms_me; /* binding-model RMS diagnostic; may be NAN outside fit range */
+    double atomic_mass_u;                  /* AME2020 source record; NAN for explicit/clamped input */
+    double atomic_mass_uncertainty_u;
+    double electron_binding_ha;
+    double electron_binding_model_rms_ha;
+    const char *nuclear_mass_source;  /* clamped_point_nucleus, explicit_input, or isotope-table source */
+    uint32_t nuclear_mass_flags;      /* isotope-table qualification flags; zero for explicit/clamped */
+    uint64_t full_dimension; /* parent unrestricted finite-space dimension */
+    const char *hamiltonian;
+    aim_wfn_basis_shells basis;
+    int32_t n_gas;
+    const int32_t *gas_norb, *cum_min, *cum_max;
+    double overlap_min_ratio, overlap_defect;
+    double scalar_defect, reconstruction_defect, identity_defect;
+    const char *basis_id; /* archive-local orthonormal complex LS spin orbitals */
+    const aim_atomic_spectrum_state *state; /* [n_states] increasing E, multiplets intact */
+    aim_atomic_operator_component e1[3]; /* electronic length -r, q=-1,0,+1 in that order */
+    aim_atomic_operator_component m1[3]; /* electronic -mu_B(L + g_e S), q=-1,0,+1; unavailable for finite mass */
+    aim_atomic_operator_component r2[6]; /* position_r2_scalar, then position_r2_quadrupole q=-2..+2 */
+    const char *m1_status; /* clamped_electronic_relative or finite_mass_magnetic_operator_unsupported */
+    aim_atomic_ci_data *data;   /* private ownership, do not copy the result */
+} aim_atomic_ci_result;
+
+/* Field-free nonrelativistic point-nucleus Hamiltonian. The default (zero mass inputs) is the
+ * existing clamped-nucleus Coulomb operator. A finite nuclear_mass_me uses the exact separated
+ * center-of-mass recoil terms, including the analytic momentum-pair operator, in electron-mass units.
+ * An isotope mass number is resolved through aim_nuclear_mass_lookup. This is a spin-free isotope
+ * model; it does not add hyperfine, nuclear-size, relativistic or QED operators. E1 is the electronic
+ * -r operator relative to the point nucleus. M1 is available only for the clamped electronic model;
+ * finite-mass magnetic center-of-mass and gauge terms are not supplied. The r^2 tensors are electronic
+ * position moments relative to the nucleus for either Hamiltonian.
+ * All M_L and M_S sectors. GAS-CI solves the chosen fixed-orbital space.
+ * Zero-initialize out. Borrowed views live until aim_atomic_ci_result_free. */
+AIM_API int32_t aim_run_atomic_ci(
+    aim_ctx *ctx, const aim_atomic_ci_config *config, aim_atomic_ci_result *out);
+AIM_API void aim_atomic_ci_result_free(aim_atomic_ci_result *result);
+
+/* Fill one ordered transition 1-RDM without constructing an archive. The
+ * matrices are row-major with values <bra|a^dagger_p a_q|ket> at p*n+q;
+ * imag_values stores the signed imaginary part in that convention. Each
+ * caller buffer must hold `value_capacity` doubles, and capacity must be at
+ * least n_spin_orbitals squared; the buffers must not overlap. On success,
+ * out has `transition`, `particle_number`, `full`, and `complex_spin_orbital`
+ * metadata and borrows these buffers plus result-owned/static metadata. The
+ * view remains valid until the result is freed or either buffer is reused. An
+ * unknown state ID returns AIM_ERR_ARG and insufficient capacity returns
+ * AIM_ERR_RANGE; these refusals leave buffers and out untouched. */
+AIM_API int32_t aim_atomic_ci_transition_rdm(
+    const aim_atomic_ci_result *result, int64_t bra_state_id, int64_t ket_state_id,
+    size_t value_capacity, double *real_values, double *imag_values, aim_rdm_record *out);
+
+/* Export all ordered pairs of the indicated state IDs, or all states for
+ * n_ids=0 and ids=NULL. Every record is <bra|a^dagger_p a_q|ket>. The
+ * archive owns a copy of the spin-AO to complex LS orbital map. A subset
+ * retains the complete state catalog. Destroy with aim_rdm_archive_destroy.
+ * Storage grows quadratically in n_ids and in n_spin_orbitals. */
+AIM_API int32_t aim_atomic_ci_archive(
+    const aim_atomic_ci_result *result, int32_t n_ids, const int64_t *ids, aim_rdm_archive **out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIM_ATOMIC_H */
+
+/* include/aim/atomic_spectrum.h */
+/*
+ * aim/atomic_spectrum.h — State-resolved atomic lines and sum-over-states response
+ *
+ * Part of the libaim public API (umbrella header: aim.h).
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef AIM_ATOMIC_SPECTRUM_H
+#define AIM_ATOMIC_SPECTRUM_H
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct aim_atomic_spectrum aim_atomic_spectrum;
+
+/* Output line records are retained to support repeated response queries; the
+ * builder refuses a result whose allocated transition table would exceed this
+ * bound. Pair RDMs are streamed independently of this storage. */
+#define AIM_ATOMIC_SPECTRUM_MAX_TRANSITION_STORAGE_BYTES (256u * 1024u * 1024u)
+
+/* Optional on-demand source for a single exact ordered transition 1-RDM.
+ * `record_out` and its arrays are borrowed until the callback's next call;
+ * the spectrum builder contracts the tensor immediately and retains only the
+ * resulting operator matrix elements. */
+typedef int32_t (*aim_atomic_transition_rdm_provider)(
+    void *user_data,
+    int64_t bra_state_id,
+    int64_t ket_state_id,
+    const char *density_kind,
+    const char *basis_id,
+    aim_rdm_record *record_out);
+
+enum aim_atomic_state_space_kind {
+    AIM_ATOMIC_STATE_SPACE_INCOMPLETE_ROOTS = 0,
+    AIM_ATOMIC_STATE_SPACE_COMPLETE_FCI = 1,
+    AIM_ATOMIC_STATE_SPACE_COMPLETE_ACTIVE = 2
+};
+
+typedef struct aim_atomic_spectrum_spec {
+    const aim_atomic_spectrum_state *states;
+    size_t n_states;
+    const aim_rdm_archive *rdm_archive; /* supply exactly one of archive or provider */
+    aim_atomic_transition_rdm_provider transition_rdm_provider;
+    void *transition_rdm_user_data;
+    const aim_gasscf_ensemble_result *ensemble_result; /* optional exact identity cross-check */
+    const char *transition_density_kind; /* exact token; native atomic solver uses "transition" */
+    const aim_atomic_operator_component *operator_components;
+    size_t n_operator_components;
+    /* Exact atomic-driver convention: r2[0] is r^2 (rank 0, q=0), and
+     * r2[1..5] are [r tensor r]^(2)_q (Condon–Shortley, q=-2..2). */
+    const aim_atomic_operator_component *position_moment_components;
+    size_t n_position_moment_components;
+    int32_t position_moments_exact; /* 1 only for exact one-body r_i r_j matrices */
+    const int64_t *initial_multiplet_ids; /* optional source filter; NULL/zero builds all initial multiplets */
+    size_t n_initial_multiplets;
+    int32_t state_space_kind;         /* enum aim_atomic_state_space_kind */
+    uint64_t solver_state_space_dimension;
+    int32_t field_free;               /* must be 1 for atomic LS/Jπ selection rules */
+    int32_t transition_rdms_exact;    /* 1 only for exact state-pair CI/GAS 1-RDMs */
+    int32_t operator_matrices_exact;  /* 1 only for exact declared one-body matrix elements */
+    double energy_tolerance_hartree;  /* multiplet degeneracy and state-energy agreement */
+    double operator_tolerance;        /* tensor Hermiticity and transition reciprocity */
+    const char *solver_id;
+    const char *method_id;
+    const char *hamiltonian_id;
+    const char *basis_id;
+} aim_atomic_spectrum_spec;
+
+/* A state-pair record preserves complex spherical components. Component index
+ * zero is q=-rank. `line_strength` sums |<final|T_q|initial>|^2 over q for this
+ * ordered state pair. E1 oscillator strengths are signed with the energy
+ * difference when the electric operator uses e_bohr; a multiplet line is the
+ * arithmetic mean over initial members and sum over final members. */
+typedef struct aim_atomic_transition_info {
+    int64_t initial_state_id;
+    int64_t final_state_id;
+    int64_t initial_multiplet_id;
+    int64_t final_multiplet_id;
+    size_t operator_index;
+    int32_t rank;
+    size_t n_components;
+    double delta_energy_hartree;
+    double matrix_element_real[5];
+    double matrix_element_imag[5];
+    double line_strength;
+    int32_t has_oscillator_strength;
+    double oscillator_strength;
+} aim_atomic_transition_info;
+
+typedef struct aim_atomic_multiplet_line_info {
+    int64_t initial_multiplet_id;
+    int64_t final_multiplet_id;
+    size_t operator_index;
+    size_t n_state_pairs;
+    double delta_energy_hartree;
+    double line_strength;             /* sum over final, average over initial members */
+    int32_t has_oscillator_strength;
+    double oscillator_strength;       /* same multiplet averaging convention */
+} aim_atomic_multiplet_line_info;
+
+typedef struct aim_atomic_operator_info {
+    const char *operator_id;          /* borrowed until spectrum destruction */
+    const char *units;                /* borrowed until spectrum destruction */
+    const char *basis_id;             /* borrowed until spectrum destruction */
+    int32_t kind;
+    int32_t rank;
+    int32_t parity;
+    uint64_t n_basis;
+} aim_atomic_operator_info;
+
+typedef struct aim_atomic_spectrum_report {
+    int32_t state_space_kind;
+    int32_t state_space_complete;      /* complete only within the declared finite FCI/GAS space */
+    size_t n_states;
+    size_t n_multiplets;
+    size_t n_operators;
+    size_t n_transitions;
+    size_t n_initial_multiplets;
+    const int64_t *initial_multiplet_ids; /* borrowed; NULL/zero means all initial multiplets */
+    uint64_t solver_state_space_dimension;
+    uint64_t pair_rdm_workspace_bytes; /* two split real/imag arrays for the largest operator basis */
+    uint64_t transition_storage_bytes; /* allocated capacity for retained state-resolved line records */
+    const char *solver_id;            /* borrowed until spectrum destruction */
+    const char *method_id;            /* borrowed until spectrum destruction */
+    const char *hamiltonian_id;       /* borrowed until spectrum destruction */
+    const char *basis_id;             /* borrowed until spectrum destruction */
+    const char *rdm_basis_scope;      /* borrowed; `full` or `active_space` */
+    int32_t has_native_atomic_provenance;
+    int32_t atomic_number;
+    int32_t n_electrons;
+    int32_t mass_number;
+    double nuclear_mass_me;
+    double nuclear_mass_uncertainty_me;
+    double nuclear_mass_systematic_rms_me;
+    uint32_t nuclear_mass_flags;
+    const char *nuclear_mass_source;  /* borrowed; NULL for caller-supplied spectrum */
+    int32_t n_spin_orbitals;
+    int32_t n_determinants;
+    int32_t gas_restricted;
+    int32_t n_gas;
+    const int32_t *gas_norb;           /* borrowed; [n_gas] */
+    const int32_t *gas_cum_min;        /* borrowed; [n_gas] */
+    const int32_t *gas_cum_max;        /* borrowed; [n_gas] */
+    uint64_t parent_fci_dimension;
+    double overlap_min_ratio;
+    double overlap_defect;
+    double scalar_defect;
+    double reconstruction_defect;
+    double identity_defect;
+    int32_t has_basis_descriptor;
+    aim_wfn_basis_shells basis;        /* owned by spectrum, array views borrowed */
+} aim_atomic_spectrum_report;
+
+typedef struct aim_atomic_response_report {
+    int64_t initial_multiplet_id;
+    size_t operator_index;
+    double frequency_hartree;
+    double response;                  /* isotropic trace(response tensor)/3 */
+    double paramagnetic_response;     /* SOS contribution in reported response units */
+    double paramagnetic_response_imag;
+    double diamagnetic_response;      /* M1 A^2 contribution; zero for E1 */
+    double response_imag;
+    /* Row-major Cartesian x,y,z tensor; imaginary part is retained for
+     * undamped non-time-reversal-symmetric response. */
+    double paramagnetic_tensor_real[9];
+    double paramagnetic_tensor_imag[9];
+    double diamagnetic_tensor[9];
+    double response_tensor_real[9];
+    double response_tensor_imag[9];
+    const char *response_units;       /* borrowed static token */
+    const char *hamiltonian_id;       /* borrowed until spectrum destruction */
+    const char *nuclear_mass_scope;   /* borrowed static token identifying the native nuclear-motion model */
+    int32_t has_diamagnetic_term;
+    int32_t has_electron_g_factor;
+    double electron_g_factor;
+    int32_t finite_mass_magnetic_corrections_available;
+    size_t n_terms;
+    int32_t state_space_kind;
+    int32_t complete_within_declared_space;
+} aim_atomic_response_report;
+
+/* Build state-resolved transition moments from exact ordered transition 1-RDMs
+ * in `rdm_archive` or from the on-demand provider. The selected source must
+ * return a rank-1 record for every
+ * angular-allowed ordered state pair and operator basis, keyed by
+ * (bra=final, ket=initial, transition_density_kind). Missing allowed data are
+ * refused; angularly forbidden pairs do not require an RDM. The complete-state
+ * scope is trusted only when its declared solver-space dimension equals the
+ * number of explicitly supplied, solved state components. */
+AIM_API int32_t aim_atomic_spectrum_build(
+    const aim_atomic_spectrum_spec *spec,
+    aim_atomic_spectrum **spectrum_out);
+/* Convenience path for the native field-free atomic CI solver. It streams one
+ * exact ordered transition 1-RDM at a time from the solver, then consumes its
+ * state catalog and exact operator tensors. Only one pair's split real and
+ * imaginary RDM matrices are resident; the spectrum retains state-resolved
+ * operator matrix elements. */
+AIM_API int32_t aim_atomic_spectrum_build_ci(
+    const aim_atomic_ci_result *ci_result,
+    double energy_tolerance_hartree,
+    double operator_tolerance,
+    aim_atomic_spectrum **spectrum_out);
+AIM_API void aim_atomic_spectrum_destroy(aim_atomic_spectrum *spectrum);
+AIM_API int32_t aim_atomic_spectrum_get_report(
+    const aim_atomic_spectrum *spectrum,
+    aim_atomic_spectrum_report *report_out);
+AIM_API int32_t aim_atomic_spectrum_operator_info(
+    const aim_atomic_spectrum *spectrum,
+    size_t operator_index,
+    aim_atomic_operator_info *info_out);
+AIM_API int32_t aim_atomic_spectrum_state_info(
+    const aim_atomic_spectrum *spectrum,
+    size_t state_index,
+    aim_atomic_spectrum_state *state_out);
+AIM_API int32_t aim_atomic_spectrum_transition_info(
+    const aim_atomic_spectrum *spectrum,
+    size_t transition_index,
+    aim_atomic_transition_info *info_out);
+AIM_API int32_t aim_atomic_spectrum_multiplet_line_info(
+    const aim_atomic_spectrum *spectrum,
+    int64_t initial_multiplet_id,
+    int64_t final_multiplet_id,
+    size_t operator_index,
+    aim_atomic_multiplet_line_info *info_out);
+
+/* Undamped retarded rank-1 response tensor for perturbations proportional to
+ * exp(-i omega t), averaged over every member of the initial atomic multiplet.
+ * For M_a=<f|O_a|i> and P_ab=conj(M_a) M_b, each nonresonant transition
+ * contributes [2*Delta*Re(P_ab) + i*2*omega*Im(P_ab)] /
+ * [N_i*(Delta^2-omega^2)] to the tensor, where N_i is the initial multiplet
+ * size. It refuses incomplete roots and resonant transitions.
+ * Static M1 response also refuses a nonzero transition inside a degenerate
+ * manifold because no temperature or field-selected state was specified.
+ * M1 components use the standard Condon–Shortley spherical vector convention
+ * and the electronic moment is `-mu_B (L + g_e S)`. E1 is length-form electric
+ * polarizability. For the exact nonrelativistic
+ * electronic M1 operator, the result includes the minimal-coupling A^2
+ * diamagnetic tensor reconstructed from exact r^2 and rank-2 position moments.
+ * M1 requires those exact position matrices; finite-mass and relativistic
+ * magnetic corrections are outside this API. */
+AIM_API int32_t aim_atomic_spectrum_response(
+    const aim_atomic_spectrum *spectrum,
+    int64_t initial_multiplet_id,
+    size_t operator_index,
+    double frequency_hartree,
+    double resonance_tolerance,
+    aim_atomic_response_report *report_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIM_ATOMIC_SPECTRUM_H */
 
 
 #ifdef AIM_ENABLE_LEGACY_LITERATURE

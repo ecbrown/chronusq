@@ -1,0 +1,58 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 3c: HCN 1c NEO-CASCI(4,4) + proton(1,4)/cc-pVDZ/prot-sp (1 root).
+# Exercises 1c electronic + species natural orbitals and full-orbital cross-species e-a 2-RDM validation.
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ C 0.0 0.0 -0.5026771429
+ N 0.0 0.0  0.6555628571
+ H 0.0 0.0 -1.5728771429 QP
+
+[QM]
+reference = RHF
+job = CI
+
+[QPQM]
+reference = UHF
+
+[SCF]
+NEO = TRUE
+GUESS = CLASSICAL
+QP_GUESS = TIGHT
+DIISALG = CDIIS
+MAXITER = 512
+ACCURACY = 1E-10
+
+[MCSCF]
+JOBTYPE = CASCI
+NACTO = 4
+NACTE = 4
+NROOTS = 1
+CASORBITAL = 4,5,8,11
+CIDIAGALG = FULLMATRIX
+PRINTMULT = TRUE
+CICONV = 1E-10
+
+[QPMCSCF]
+NACTO = 4
+NACTP = 1
+
+[BASIS]
+basis = cc-pvdz
+
+[QPBASIS]
+basis = prot-sp
+
+[INTS]
+ALG = INCORE
+
+[QPINTS]
+ALG = INCORE
+
+[EQPINTS]
+ALG = INCORE
+
+[MISC]
+nsmp = 8
+mem = 1 GB

@@ -1,0 +1,37 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 1: H2O 1c SA-CASSCF(2,2)/6-31G(d) — exact geometry of AIM's h2o.wfx.
+# Demonstrates natural-orbital export, full-space pair reconstruction, mirror planes,
+# lone-pair charge-concentration candidates, IAS meshes, and BIE closure.
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ O 0.000000000000  0.000000000000  0.117299997662
+ H 0.000000000000  0.757199999171 -0.469200001231
+ H 0.000000000000 -0.757199999171 -0.469200001231
+
+[QM]
+reference = Real RHF
+job = CI
+
+[BASIS]
+basis = 6-31G(d)
+
+[MISC]
+nsmp = 8
+mem = 1 GB
+
+[MCSCF]
+JOBTYPE = CASSCF
+NACTO = 2
+NACTE = 2
+NRoots = 2
+StateAverage = True
+CIDIAGALG = FULLMATRIX
+printmult = true
+
+[INTS]
+alg = incore
+
+[PHYSCON]
+LEGACY_CONSTANTS = TRUE

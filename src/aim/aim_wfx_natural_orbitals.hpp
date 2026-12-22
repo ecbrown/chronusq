@@ -37,6 +37,9 @@ struct ScalarNaturalOrbitals {
   // Column-major matrices: AO/primitive row, orbital column.
   std::vector<dcomplex> aoCoefficients;
   std::vector<dcomplex> primitiveCoefficients;
+  // Column-major unitary rotation U (nActive x nActive) from active reference MOs
+  // to natural orbitals ordered by descending occupation.
+  std::vector<dcomplex> activeRotation;
   double maxAODensityResidual = 0.0;
 };
 
@@ -77,7 +80,9 @@ inline bool makeScalarNaturalOrbitals(
     const std::vector<dcomplex> &referenceAOOverlap,
     const std::vector<dcomplex> &referencePrimitiveCoefficients,
     const std::vector<dcomplex> &activeOneRDM,
-    ScalarNaturalOrbitals &result) {
+    ScalarNaturalOrbitals &result,
+    double inactiveOccupation = 2.0,
+    double maxOccupation = 2.0) {
   constexpr double consistencyTolerance = 1.0e-10;
   constexpr double rdmHermiticityTolerance = 1.0e-10;
   constexpr double occupationTolerance = 1.0e-8;
@@ -166,8 +171,8 @@ inline bool makeScalarNaturalOrbitals(
   double eigenTrace = 0.0;
   for (double &occupation : eigenvalues) {
     if (!std::isfinite(occupation) || occupation < -occupationTolerance ||
-        occupation > 2.0 + occupationTolerance) return false;
-    occupation = std::clamp(occupation, 0.0, 2.0);
+        occupation > maxOccupation + occupationTolerance) return false;
+    occupation = std::clamp(occupation, 0.0, maxOccupation);
     eigenTrace += occupation;
   }
   if (std::abs(eigenTrace - expectedActiveElectrons) >
@@ -200,9 +205,9 @@ inline bool makeScalarNaturalOrbitals(
   std::vector<double> occupations(nOrbitals, 0.0);
 
   for (size_t m = 0; m < nInactive; ++m) {
-    occupations[m] = 2.0;
-    nativeMO[m + m * nOrbitals] = 2.0;
-    naturalMO[m + m * nOrbitals] = 2.0;
+    occupations[m] = inactiveOccupation;
+    nativeMO[m + m * nOrbitals] = inactiveOccupation;
+    naturalMO[m + m * nOrbitals] = inactiveOccupation;
     for (size_t mu = 0; mu < nAO; ++mu) {
       const dcomplex coefficient = referenceAOCoefficients[mu + m * nAO];
       noAO[mu + m * nAO] = coefficient;
@@ -216,6 +221,7 @@ inline bool makeScalarNaturalOrbitals(
     for (size_t q = 0; q < nActive; ++q)
       nativeMO[nInactive + p + (nInactive + q) * nOrbitals] = activeOneRDM[p + q * nActive];
 
+  std::vector<dcomplex> activeRotation(nActive * nActive, 0.0);
   for (size_t descending = 0; descending < nActive; ++descending) {
     const size_t eigColumn = nActive - 1u - descending;
     const size_t outputColumn = nInactive + descending;
@@ -224,6 +230,7 @@ inline bool makeScalarNaturalOrbitals(
     naturalMO[outputColumn + outputColumn * nOrbitals] = occupation;
     for (size_t p = 0; p < nActive; ++p) {
       const dcomplex rotation = eigenvectors[p + eigColumn * nActive];
+      activeRotation[p + descending * nActive] = rotation;
       for (size_t mu = 0; mu < nAO; ++mu) {
         const dcomplex coefficient = referenceAOCoefficients[mu + (nInactive + p) * nAO];
         noAO[mu + outputColumn * nAO] += coefficient * rotation;
@@ -266,6 +273,7 @@ inline bool makeScalarNaturalOrbitals(
   result.occupations = std::move(occupations);
   result.aoCoefficients = std::move(noAO);
   result.primitiveCoefficients = std::move(noPrimitive);
+  result.activeRotation = std::move(activeRotation);
   result.maxAODensityResidual = maxResidual;
   return true;
 }

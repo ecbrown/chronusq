@@ -68,8 +68,12 @@ bool runDirectAimAnalysis(
   if (!ctx) return false;
 
   int32_t nCps = 0, nAtoms = 0;
-  int32_t rc = aim_h5_run_project(
-      ctx, outH5Path.c_str(), bieMode, populateInts, &nCps, &nAtoms);
+  aim_h5_project_options opt{};
+  opt.compute_bie = bieMode;
+  opt.populate_integrals = populateInts;
+  opt.scale_factor = 1.0;
+  int32_t rc = aim_h5_run_project_selected(
+      ctx, outH5Path.c_str(), &opt, nullptr, nullptr, &nCps, &nAtoms);
   aim_ctx_destroy(ctx);
   if (rc != AIM_OK) return false;
 
@@ -85,6 +89,31 @@ bool runDirectAimAnalysis(
   (void)bieMode;
   (void)populateInts;
   (void)nThreads;
+  return false;
+#endif
+}
+
+bool readDirectAimRefusal(
+    const std::string &h5Path,
+    std::string &codeOut,
+    std::string &reasonOut,
+    int32_t &nDegenerateOut) {
+  codeOut.clear();
+  reasonOut.clear();
+  nDegenerateOut = 0;
+#ifdef CQ_ENABLE_AIM_DIRECT
+  char code[64]{};
+  char reason[256]{};
+  int32_t nDeg = 0;
+  if (aim_h5_read_project_refusal(
+          h5Path.c_str(), code, sizeof(code), reason, sizeof(reason), &nDeg) != AIM_OK)
+    return false;
+  codeOut = code;
+  reasonOut = reason;
+  nDegenerateOut = nDeg;
+  return true;
+#else
+  (void)h5Path;
   return false;
 #endif
 }
@@ -152,7 +181,7 @@ bool runDirectMcAimAnalysis(
           [&snap, &rdm1Link](const RDM2Block &block) {
             return block.stateId == snap.selectedStateId &&
                 block.kind == rdm1Link->densityKind &&
-                block.fullSpaceReconstructionSupported;
+                hasCertifiedFullPair(snap, block);
           });
       const bool pairCertified = !snap.pairUnavailable &&
           snap.fullPairReconstructionSupported &&
@@ -254,7 +283,8 @@ bool runDirectMcAimAnalysis(
       int32_t xcTier = AIM_XC_UNAVAILABLE;
       if (!ewfn || status != AIM_OK ||
           aim_wfn_xc_info(ewfn, &xcTier, nullptr, nullptr) != AIM_OK ||
-          xcTier != AIM_XC_HF_EXCHANGE) {
+          !(xcTier == AIM_XC_HF_EXCHANGE ||
+            (snap.nElectrons == 1 && (xcTier == AIM_XC_NONE || xcTier == AIM_XC_EXACT_2RDM)))) {
         ok = false;
       }
     } else {
@@ -405,9 +435,9 @@ bool runDirectMcAimAnalysis(
     }
     if (ok && ewfn && hasDeterminantPair && !loadDeterminantFromWfx) {
       int32_t xcTier = AIM_XC_UNAVAILABLE;
-      if (!closedShellDeterminant ||
-          aim_wfn_xc_info(ewfn, &xcTier, nullptr, nullptr) != AIM_OK ||
-          xcTier != AIM_XC_HF_EXCHANGE) {
+      if (aim_wfn_xc_info(ewfn, &xcTier, nullptr, nullptr) != AIM_OK ||
+          !((snap.nElectrons == 1 && (xcTier == AIM_XC_NONE || xcTier == AIM_XC_EXACT_2RDM)) ||
+            (closedShellDeterminant && xcTier == AIM_XC_HF_EXCHANGE))) {
         ok = false;
       }
     }

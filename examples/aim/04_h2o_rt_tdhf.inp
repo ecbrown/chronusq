@@ -1,0 +1,30 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 4: Laser-driven H2O RT-TDHF/6-31G(d) — exact geometry of h2o.wfx.
+# Exports time-dependent rt_frames; stationary BIE must refuse the driven frames.
+chronusq: realtime(stepsize = 0.05au, maxsteps = 20, mmut, restartalgorithm=magnus2, autosave=1, autorestart=10)
+
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ O 0.000000000000  0.000000000000  0.117299997662
+ H 0.000000000000  0.757199999171 -0.469200001231
+ H 0.000000000000 -0.757199999171 -0.469200001231
+
+[QM]
+reference = Complex RHF
+job = RT
+
+[RT]
+FIELD:
+  StepField(0.,0.15) Electric 0. 0.001 0.
+
+[BASIS]
+basis = 6-31G(D)
+
+[MISC]
+nsmp = 8
+mem = 512 MB
+
+[PHYSCON]
+LEGACY_CONSTANTS = TRUE

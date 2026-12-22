@@ -52,11 +52,9 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
   d.is_four_component = snap.isFourComp ? 1 : 0;
   d.is_spin_free = (snap.relHamiltonian == "SF-DYALL") ? 1 : 0;
   const bool pairDataExpected = !snap.pairNotApplicable && (snap.nActive > 0 || !snap.twoRDMs.empty());
-  const bool selectedPairCertified = snap.nC == 1 &&
-      hasCertifiedSelectedScalarFullPair(snap);
+  const bool selectedPairCertified = hasCertifiedSelectedFullPair(snap);
   d.pair_density_unavailable =
-      (snap.pairUnavailable ||
-       (snap.nC == 1 && pairDataExpected && !selectedPairCertified)) ? 1 : 0;
+      (snap.pairUnavailable || (pairDataExpected && !selectedPairCertified)) ? 1 : 0;
 
   d.n_atoms = snap.nAtoms;
   d.net_charge = static_cast<double>(snap.netCharge);
@@ -233,7 +231,7 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     r2Blks[i].n_active = snap.twoRDMs[i].nActive;
     r2Blks[i].basis_scope = snap.twoRDMs[i].basisScope.c_str();
     r2Blks[i].full_space_reconstruction_supported =
-        hasCertifiedScalarFullPair(snap, snap.twoRDMs[i]) ? 1 : 0;
+        hasCertifiedFullPair(snap, snap.twoRDMs[i]) ? 1 : 0;
     r2Blks[i].re = snap.twoRDMs[i].re.data();
     r2Blks[i].im = snap.twoRDMs[i].im.empty() ? nullptr : snap.twoRDMs[i].im.data();
   }

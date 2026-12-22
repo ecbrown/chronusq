@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 5a: H2O RB3LYP/6-31G(d) — honest KS-DFT pair-density refusal control.
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ O 0.000000000000  0.000000000000  0.117299997662
+ H 0.000000000000  0.757199999171 -0.469200001231
+ H 0.000000000000 -0.757199999171 -0.469200001231
+
+[QM]
+reference = Real RB3LYP
+job = SCF
+
+[DFTINT]
+INHOUSE = TRUE
+NRAD = 75
+NANG = 302
+NMACRO = 1
+
+[BASIS]
+basis = 6-31G(d)
+
+[MISC]
+nsmp = 8
+mem = 512 MB

@@ -1,0 +1,27 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 5c: Ag2 2C-X2C(ALH)/STO-3G — honest X2C one-electron operator refusal control.
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ Ag 0.0 0.0 0.0
+ Ag 0.0 0.0 2.5
+
+[QM]
+reference = 2CHF
+job = SCF
+x2ctype = OneE
+atomicx2c = ALH
+
+[SCF]
+guess = sad
+
+[BASIS]
+basis = sto-3g
+
+[MISC]
+nsmp = 8
+mem = 512 MB
+
+[PHYSCON]
+LEGACY_CONSTANTS = TRUE

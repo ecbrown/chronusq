@@ -1,0 +1,38 @@
+# Copyright (C) 2026 Eric C. Brown
+# Pillar 2a: H2O finite-Gaussian-nucleus 4C-DCB DHF/STO-3G — exact geometry of h2o.wfx.
+# Produces the compact AIM-WFX-3.0 relativistic water control (h2o_4c_dcb.wfx).
+[Molecule]
+charge = 0
+mult = 1
+geom:
+ O 0.000000000000  0.000000000000  0.117299997662
+ H 0.000000000000  0.757199999171 -0.469200001231
+ H 0.000000000000 -0.757199999171 -0.469200001231
+
+[QM]
+reference = 4CHF
+job = SCF
+
+[BASIS]
+basis = sto-3g
+
+[SCF]
+guess = core
+maxiter = 200
+
+[INTS]
+alg = incore
+libcint = true
+FiniteNuclei = true
+DC = true
+SSSS = true
+Gaunt = true
+Gauge = true
+SCHWARZ = 1e-100
+
+[MISC]
+nsmp = 8
+mem = 1 GB
+
+[PHYSCON]
+LEGACY_CONSTANTS = TRUE

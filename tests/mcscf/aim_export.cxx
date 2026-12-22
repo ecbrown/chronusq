@@ -1247,3 +1247,351 @@ TEST(AIM_EXPORT_SCF_CONVERGENCE, writes_a_skipped_guess_as_nonstationary_without
 #endif
 }
 #endif
+
+TEST(AIM_EXPORT_SPINOR_PAIR, certifies_valid_4c_and_2c_spinor_active_pairs_and_rejects_malformed) {
+  auto makeSpinorSnap = [](int32_t nC, bool isFourComp) {
+    WavefunctionSnapshot snap;
+    snap.nC = nC;
+    snap.isSpinor = true;
+    snap.isFourComp = isFourComp;
+    snap.relHamiltonian = isFourComp ? "4C-DCB" : "2C-GHF";
+    snap.nElectrons = 4;
+    snap.nSpinors = 6;
+    snap.nActive = 4;
+    snap.nFixedInactiveOrbitals = 2;
+    snap.activeIndices0 = {2, 3, 4, 5};
+    snap.selectedStateId = 0;
+
+    StateIdentityRecord state;
+    state.stateId = 0;
+    state.method = "CASSCF";
+    state.densityKind = "CI_UNRELAXED";
+    state.hasNativeRoot = true;
+    state.nativeRoot = 0;
+    state.nativeRootIndexBase = 0;
+    state.nativeRootResolved = true;
+    state.symmetry = "A";
+    state.spinSector = isFourComp ? "four_component_spinor" : "two_component_spinor";
+    state.solved = true;
+    state.converged = true;
+    state.selected = true;
+    state.hasEnergy = true;
+    state.energyHartree = -2.5;
+    snap.stateIdentities.push_back(state);
+
+    RDM1Block one;
+    one.stateIndex0 = 0;
+    one.stateId = 0;
+    one.recordId = 0;
+    one.kind = "CI_UNRELAXED";
+    one.spinComponent = "spinor";
+    one.dimension = 6;
+    one.re.assign(36, 0.0);
+    one.im.assign(36, 0.0);
+    one.re[0 * 6 + 0] = 1.0;
+    one.re[1 * 6 + 1] = 1.0;
+    for (size_t p = 2; p < 6; ++p) one.re[p * 6 + p] = 0.5;
+    snap.oneRDMs.push_back(std::move(one));
+
+    // Exact 2-electron entangled spinor state (|2,3> + exp(i*pi/3)|4,5>)/sqrt(2).
+    const double pi = std::acos(-1.0);
+    const double c = 0.5 * std::cos(pi / 3.0);
+    const double s = 0.5 * std::sin(pi / 3.0);
+    RDM2Block pair;
+    pair.stateIndex0 = 0;
+    pair.stateId = 0;
+    pair.recordId = 1;
+    pair.kind = "CI_UNRELAXED";
+    pair.basisScope = "active_space";
+    pair.spinComponent = "spinor";
+    pair.nActive = 4;
+    pair.re.assign(256, 0.0);
+    pair.im.assign(256, 0.0);
+    auto set = [&pair](size_t p, size_t q, size_t r, size_t t, double re, double im) {
+      const size_t idx = (((p * 4u + q) * 4u + r) * 4u) + t;
+      pair.re[idx] = re;
+      pair.im[idx] = im;
+    };
+    set(0, 0, 1, 1, 0.5, 0.0); set(1, 1, 0, 0, 0.5, 0.0);
+    set(0, 1, 1, 0, -0.5, 0.0); set(1, 0, 0, 1, -0.5, 0.0);
+    set(2, 2, 3, 3, 0.5, 0.0); set(3, 3, 2, 2, 0.5, 0.0);
+    set(2, 3, 3, 2, -0.5, 0.0); set(3, 2, 2, 3, -0.5, 0.0);
+    set(0, 2, 1, 3, c, s); set(1, 3, 0, 2, c, s);
+    set(0, 3, 1, 2, -c, -s); set(1, 2, 0, 3, -c, -s);
+    set(2, 0, 3, 1, c, -s); set(3, 1, 2, 0, c, -s);
+    set(3, 0, 2, 1, -c, s); set(2, 1, 3, 0, -c, s);
+    snap.twoRDMs.push_back(std::move(pair));
+
+    snap.rdmBasisRoots.push_back({"chronusq_electron_spinors", 6});
+    RDMBasisMap activeMap;
+    activeMap.basisId = "chronusq_electron_active_orbitals";
+    activeMap.parentBasisId = "chronusq_electron_spinors";
+    activeMap.stateId = -1;
+    activeMap.nParentFunctions = 6;
+    activeMap.nFunctions = 4;
+    activeMap.coefficientsReal.assign(24, 0.0);
+    for (size_t a = 0; a < 4; ++a) {
+      const int32_t parent = snap.activeIndices0[a];
+      activeMap.coefficientsReal[static_cast<size_t>(parent) * 4u + a] = 1.0;
+      activeMap.activeToParent.push_back(static_cast<uint64_t>(parent));
+    }
+    snap.rdmBasisMaps.push_back(std::move(activeMap));
+    return snap;
+  };
+
+  for (const auto &[nC, is4c] : std::vector<std::pair<int32_t, bool>>{{4, true}, {2, false}}) {
+    auto snap = makeSpinorSnap(nC, is4c);
+    ASSERT_TRUE(canReconstructSpinorFullPair(snap, snap.twoRDMs[0]));
+    snap.twoRDMs[0].fullSpaceReconstructionSupported = true;
+    snap.fullPairReconstructionSupported = true;
+    EXPECT_TRUE(hasCertifiedFullPair(snap, snap.twoRDMs[0]));
+    EXPECT_TRUE(hasCertifiedSelectedFullPair(snap));
+    EXPECT_FALSE(hasCertifiedScalarFullPair(snap, snap.twoRDMs[0]));
+
+    auto badHerm = snap;
+    const size_t idx = (((2u * 4u + 0u) * 4u + 3u) * 4u) + 1u;
+    badHerm.twoRDMs[0].im[idx] = -badHerm.twoRDMs[0].im[idx];
+    EXPECT_FALSE(canReconstructSpinorFullPair(badHerm, badHerm.twoRDMs[0]));
+
+    auto badInact = snap;
+    badInact.nFixedInactiveOrbitals = -1;
+    EXPECT_FALSE(canReconstructSpinorFullPair(badInact, badInact.twoRDMs[0]));
+
+    auto badConv = snap;
+    badConv.stateIdentities[0].converged = false;
+    EXPECT_FALSE(canReconstructSpinorFullPair(badConv, badConv.twoRDMs[0]));
+
+    auto badSpinComp = snap;
+    badSpinComp.twoRDMs[0].spinComponent = "spin_summed";
+    EXPECT_FALSE(canReconstructSpinorFullPair(badSpinComp, badSpinComp.twoRDMs[0]));
+
+    auto badRoot = snap;
+    badRoot.rdmBasisRoots.clear();
+    EXPECT_FALSE(canReconstructSpinorFullPair(badRoot, badRoot.twoRDMs[0]));
+  }
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, correlated_4c_dcb_emits_metadata_and_dc_dcg_omit) {
+  auto makeCorrelated4cSnap = [](const std::string &ham, std::array<int32_t, 4> classes) {
+    WavefunctionSnapshot snap;
+    snap.nC = 4;
+    snap.isSpinor = true;
+    snap.isFourComp = true;
+    snap.relHamiltonian = ham;
+    snap.speedOfLightAU = 137.035999074;
+    snap.nElectrons = 4;
+    snap.nSpinors = 4;
+    snap.selectedStateId = 0;
+    snap.nativeOperator.present = true;
+    snap.nativeOperator.classes = classes;
+    snap.nativeOperator.smallSmallModel = "NONE";
+    snap.nativeEnergy = waterLikeManifest();
+    snap.nativeEnergy.state = "CI_UNRELAXED_ROOT_0";
+
+    StateIdentityRecord state;
+    state.stateId = 0;
+    state.method = "CASSCF";
+    state.densityKind = "CI_UNRELAXED";
+    state.hasNativeRoot = true;
+    state.nativeRoot = 0;
+    state.nativeRootIndexBase = 0;
+    state.nativeRootResolved = true;
+    state.symmetry = "A";
+    state.spinSector = "four_component_spinor";
+    state.solved = true;
+    state.converged = true;
+    state.selected = true;
+    state.hasEnergy = true;
+    state.energyHartree = 9.25 - 123.5 + 38.5;
+    state.links.push_back({0, 1u, 1, "CI_UNRELAXED", "RDM_BLOCK"});
+    snap.stateIdentities.push_back(std::move(state));
+    return snap;
+  };
+
+  auto dcb = makeCorrelated4cSnap("4C-DCB", {1, 1, 1, 1});
+  attachNative4cOperatorMetadata(dcb);
+  ASSERT_FALSE(dcb.native4cOperatorMetadata.empty());
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("OPERATOR 4C-DCB\n"), std::string::npos);
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("DENSITY_KIND CI_UNRELAXED\n"), std::string::npos);
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("NATIVE_ROOT 0\n"), std::string::npos);
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("ROOT_INDEX_BASE 0\n"), std::string::npos);
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("OPERATOR_MATCH EXACT\n"), std::string::npos);
+  EXPECT_NE(dcb.native4cOperatorMetadata.find("COMPLETE 1\n"), std::string::npos);
+
+  auto dc = makeCorrelated4cSnap("4C-DC", {1, 1, 1, 0});
+  attachNative4cOperatorMetadata(dc);
+  EXPECT_TRUE(dc.native4cOperatorMetadata.empty());
+
+  auto dcg = makeCorrelated4cSnap("4C-DCG", {1, 1, 1, 1});
+  attachNative4cOperatorMetadata(dcg);
+  EXPECT_TRUE(dcg.native4cOperatorMetadata.empty());
+}
+
+#if defined(CQ_ENABLE_AIM_DIRECT) && defined(CQ_ENABLE_AIM_WFX) && defined(CQ_ENABLE_AIM_H5)
+TEST(AIM_EXPORT_SPINOR_PAIR, direct_4c_auto_populate_and_1e_neoss_direct_mc_succeed) {
+  const double pi = std::acos(-1.0);
+  // 1-atom 4c spinor with one normalized 1s large component (alpha=1.0) and one px/py/pz small component.
+  const double alpha = 1.0;
+  const double normS = std::pow(2.0 * alpha / pi, 0.75);
+  const double cLight = 137.035999074;
+  // WFX spinor coefficients multiply unnormalized x*exp(-alpha*r^2) whose squared norm is
+  // 1/(4*alpha*normS^2); kinetic balance gives smallScale = (alpha / cLight) * normS.
+  const double smallScale = (alpha / cLight) * normS;
+  const double rawNorm2 = 1.0 + 3.0 * alpha / (4.0 * cLight * cLight);
+  const double invNorm = 1.0 / std::sqrt(rawNorm2);
+
+  WavefunctionSnapshot s4;
+  s4.nAtoms = 1;
+  s4.nC = 4;
+  s4.isSpinor = true;
+  s4.isFourComp = true;
+  s4.relHamiltonian = "4C-DCB";
+  s4.speedOfLightAU = cLight;
+  s4.nElectrons = 1;
+  s4.nAlpha = 1;
+  s4.nBeta = 0;
+  s4.nuclearCharges = {1.0};
+  s4.coordsBohr = {0.0, 0.0, 0.0};
+  s4.nuclearNames = {"H1"};
+  s4.atomicNumbers = {1};
+  s4.nuclearChargeModel = "POINT";
+  s4.largePrims.nPrimitives = 1;
+  s4.largePrims.centerIndex0 = {0};
+  s4.largePrims.lxyz = {0, 0, 0};
+  s4.largePrims.keithType = {1};
+  s4.largePrims.exponents = {alpha};
+  s4.smallPrims.nPrimitives = 3;
+  s4.smallPrims.centerIndex0 = {0, 0, 0};
+  s4.smallPrims.lxyz = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  s4.smallPrims.keithType = {2, 3, 4};
+  s4.smallPrims.exponents = {alpha, alpha, alpha};
+  s4.smallBasisProvenance = "RKB_UNCONTRACTED";
+  s4.nSpinors = 2;
+  s4.nKramersPairs = 1;
+  s4.pairIndex0 = {0, 0};
+  s4.kramersPartner = {1, -1};
+  s4.spinorEnergies = {-0.5, -0.5};
+  s4.spinorOcc = {1.0, 0.0};
+  s4.shellClass = {0, 0};
+  s4.largeAlphaBetaReIm.assign(2u * 1u * 4u, 0.0);
+  s4.smallAlphaBetaReIm.assign(2u * 3u * 4u, 0.0);
+  // Spinor 0: L_alpha = normS * invNorm; S_alpha_z = i * smallScale * invNorm; S_beta = i * smallScale * invNorm * (x + i y)
+  s4.largeAlphaBetaReIm[0] = normS * invNorm;
+  s4.largeAlphaBetaReIm[4] = 0.0;
+  s4.largeAlphaBetaReIm[6] = normS * invNorm;
+  // px (k=0), py (k=1), pz (k=2)
+  s4.smallAlphaBetaReIm[0 * 4 + 3] = smallScale * invNorm;  // S_beta_im for x
+  s4.smallAlphaBetaReIm[1 * 4 + 2] = -smallScale * invNorm; // S_beta_re for y (i*i = -1)
+  s4.smallAlphaBetaReIm[2 * 4 + 1] = smallScale * invNorm;  // S_alpha_im for z
+  s4.smallAlphaBetaReIm[12 + 0 * 4 + 1] = smallScale * invNorm;
+  s4.smallAlphaBetaReIm[12 + 1 * 4 + 0] = smallScale * invNorm;
+  s4.smallAlphaBetaReIm[12 + 2 * 4 + 3] = -smallScale * invNorm;
+
+  RDM1Block r1;
+  r1.stateIndex0 = 0;
+  r1.stateId = 0;
+  r1.recordId = 0;
+  r1.kind = "SCF";
+  r1.spinComponent = "spinor";
+  r1.dimension = 2;
+  r1.re = {1.0, 0.0, 0.0, 0.0};
+  r1.im = {0.0, 0.0, 0.0, 0.0};
+  s4.oneRDMs.push_back(r1);
+  s4.selectedStateId = 0;
+  StateIdentityRecord st4;
+  st4.stateId = 0;
+  st4.method = "4C-HF";
+  st4.densityKind = "SCF";
+  st4.symmetry = "UNKNOWN";
+  st4.spinSector = "four_component_spinor";
+  st4.solved = true;
+  st4.converged = true;
+  st4.selected = true;
+  st4.links.push_back({0, 1u, 1, "SCF", "RDM_BLOCK"});
+  s4.stateIdentities.push_back(st4);
+  s4.rdmBasisRoots.push_back({"chronusq_electron_spinors", 2});
+
+  const std::string base = (std::filesystem::current_path() / "aim_export_direct_4c_test").string();
+  const std::string inH5 = base + ".aimh5";
+  const std::string outH5 = base + "_aim.aimh5";
+  const std::string outWfx = base + "_aim.wfx";
+  RemoveAtExit c1{inH5}, c2{outH5}, c3{outWfx};
+  ASSERT_TRUE(writeH5File(inH5, s4));
+  // Default populateInts=-1 must select 0 for dirac_4c instead of returning AIM_ERR_UNSUPPORTED.
+  EXPECT_TRUE(runDirectAimAnalysis(inH5, outH5, outWfx, 0));
+  EXPECT_TRUE(std::filesystem::exists(outH5));
+  EXPECT_TRUE(std::filesystem::exists(outWfx));
+
+  // 1-electron NEOSS state: aim_wfn_set_1e_exact_cumulant leaves xc_tier = AIM_XC_NONE (0)
+  // with pair_unavailable = 0. Also attach the exact 1x1 cross-species e-a 2-RDM.
+  WavefunctionSnapshot smc;
+  smc.nAtoms = 1;
+  smc.nC = 1;
+  smc.nElectrons = 1;
+  smc.nAlpha = 1;
+  smc.nBeta = 0;
+  smc.nMO = 1;
+  smc.nuclearCharges = {1.0};
+  smc.coordsBohr = {0.0, 0.0, 0.0};
+  smc.nuclearNames = {"H1"};
+  smc.atomicNumbers = {1};
+  smc.nuclearChargeModel = "POINT";
+  smc.largePrims.nPrimitives = 1;
+  smc.largePrims.centerIndex0 = {0};
+  smc.largePrims.lxyz = {0, 0, 0};
+  smc.largePrims.keithType = {1};
+  smc.largePrims.exponents = {alpha};
+  smc.moOcc = {1.0};
+  smc.moSpin = {"Alpha"};
+  smc.moPrimRe = {normS};
+  smc.mcCoordinateFrame = "body_frame";
+  smc.mcRdmNorm = "PARTICLE_COUNTING";
+  smc.selectedStateId = 0;
+  StateIdentityRecord stMc;
+  stMc.stateId = 0;
+  stMc.method = "NEO-HF";
+  stMc.densityKind = "PRIMARY_ORBITALS";
+  stMc.symmetry = "UNKNOWN";
+  stMc.spinSector = "N_alpha=1;N_beta=0";
+  stMc.solved = true;
+  stMc.converged = true;
+  stMc.selected = true;
+  stMc.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
+  smc.stateIdentities.push_back(stMc);
+  smc.rdmBasisRoots.push_back({"chronusq_electron_orbitals", 1});
+
+  WavefunctionSnapshot::QuantumSpeciesExport qp;
+  qp.stateId = 0;
+  qp.symbol = "H";
+  qp.massMe = 1836.15267343;
+  qp.charge = 1.0;
+  qp.spin = 0.5;
+  qp.statistics = "FERMION";
+  qp.nParticles = 1.0;
+  qp.prims.nPrimitives = 1;
+  qp.prims.centerIndex0 = {0};
+  qp.prims.lxyz = {0, 0, 0};
+  qp.prims.keithType = {1};
+  qp.prims.exponents = {4.0};
+  qp.primCentersBohr = {0.0, 0.0, 0.0};
+  qp.nOrb = 1;
+  qp.orbOcc = {1.0};
+  qp.orbCoeffs = {std::pow(2.0 * 4.0 / pi, 0.75)};
+  qp.hasEa2RDM = true;
+  qp.eaNEOrb = 1;
+  qp.eaNSpOrb = 1;
+  qp.gammaEa = {1.0};
+  smc.quantumSpecies.push_back(std::move(qp));
+
+  const std::string mcWfx = (std::filesystem::current_path() / "aim_export_direct_mc_1e.wfx").string();
+  const std::string mcH5 = (std::filesystem::current_path() / "aim_export_direct_mc_1e.aimh5").string();
+  RemoveAtExit c4{mcWfx}, c5{mcH5};
+  ASSERT_TRUE(writeWfxFile(mcWfx, smc));
+  ASSERT_TRUE(writeH5File(mcH5, smc));
+  DirectMcReport report;
+  EXPECT_TRUE(runDirectMcAimAnalysis(smc, 1, &report, mcWfx));
+  EXPECT_GE(report.nBasins, 1);
+  EXPECT_EQ(report.nSpecies, 2);
+  EXPECT_NEAR(report.sumGammaN, 1.0 + 1.0 / 1836.15267343, 5.0e-3);
+}
+#endif
