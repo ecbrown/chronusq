@@ -40,6 +40,9 @@
 #if defined(CQ_ENABLE_AIM_H5)
 #include <hdf5.h>
 #endif
+#if defined(CQ_ENABLE_AIM_DIRECT)
+#include "../../src/aim/aim.h"
+#endif
 
 namespace {
 
@@ -1593,5 +1596,80 @@ TEST(AIM_EXPORT_SPINOR_PAIR, direct_4c_auto_populate_and_1e_neoss_direct_mc_succ
   EXPECT_GE(report.nBasins, 1);
   EXPECT_EQ(report.nSpecies, 2);
   EXPECT_NEAR(report.sumGammaN, 1.0 + 1.0 / 1836.15267343, 5.0e-3);
+}
+
+TEST(AIM_EXPORT_SPINOR_PAIR, td_frames_emit_full_frame_marker_and_load_in_aim) {
+  WavefunctionSnapshot td;
+  td.basisExportValid = true;
+  td.isTDFrame = true;
+  td.hasExtFieldFrame = true;
+  td.timeStepIndex = 0;
+  td.timeAU = 0.0;
+  td.nAtoms = 1;
+  td.nC = 1;
+  td.nElectrons = 2;
+  td.nAlpha = 1;
+  td.nBeta = 1;
+  td.nMO = 1;
+  td.nuclearCharges = {2.0};
+  td.coordsBohr = {0.0, 0.0, 0.0};
+  td.nuclearNames = {"He1"};
+  td.atomicNumbers = {2};
+  td.nuclearChargeModel = "POINT";
+  const double alpha = 1.0;
+  const double pi = 3.14159265358979323846;
+  td.largePrims.nPrimitives = 1;
+  td.largePrims.centerIndex0 = {0};
+  td.largePrims.lxyz = {0, 0, 0};
+  td.largePrims.keithType = {1};
+  td.largePrims.exponents = {alpha};
+  td.moOcc = {2.0};
+  td.moSpin = {"Alpha and Beta"};
+  td.moPrimRe = {std::pow(2.0 * alpha / pi, 0.75)};
+  td.selectedStateId = 0;
+  StateIdentityRecord st;
+  st.stateId = 0;
+  st.method = "C-RHF";
+  st.densityKind = "TD";
+  st.symmetry = "UNKNOWN";
+  st.spinSector = "closed_shell";
+  st.solved = true;
+  st.converged = false;
+  st.selected = true;
+  st.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
+  td.stateIdentities.push_back(st);
+  td.rdmBasisRoots.push_back({"chronusq_electron_orbitals", 1});
+
+  const std::string tdWfx =
+      (std::filesystem::current_path() / "aim_export_td_full_frame.wfx").string();
+  std::error_code ignored;
+  std::filesystem::remove(tdWfx, ignored);
+  RemoveAtExit cleanup{tdWfx};
+  ASSERT_TRUE(writeWfxFile(tdWfx, td));
+
+  auto td2 = td;
+  td2.timeStepIndex = 1;
+  td2.timeAU = 0.05;
+  ASSERT_TRUE(appendTdWfxFrame(tdWfx, td2));
+
+  int32_t stCount = AIM_OK;
+  EXPECT_EQ(aim_wfx_frame_count(tdWfx.c_str(), &stCount), 2);
+  EXPECT_EQ(stCount, AIM_OK);
+
+  int32_t st0 = AIM_OK, st1 = AIM_OK, stFile = AIM_OK, fmt = 0, perm = 0;
+  double orthoErr = 0.0;
+  aim_wfx_frame_meta m0{}, m1{};
+  aim_wfn *w0 = aim_wfx_load_frame(tdWfx.c_str(), 0, &m0, &st0);
+  aim_wfn *w1 = aim_wfx_load_frame(tdWfx.c_str(), 1, &m1, &st1);
+  aim_wfn *wf = aim_wfn_load_file(tdWfx.c_str(), &fmt, &orthoErr, &perm, &stFile);
+  EXPECT_NE(w0, nullptr);
+  EXPECT_EQ(st0, AIM_OK);
+  EXPECT_NE(w1, nullptr);
+  EXPECT_EQ(st1, AIM_OK);
+  EXPECT_NE(wf, nullptr);
+  EXPECT_EQ(stFile, AIM_OK);
+  if (w0) aim_wfn_destroy(w0);
+  if (w1) aim_wfn_destroy(w1);
+  if (wf) aim_wfn_destroy(wf);
 }
 #endif

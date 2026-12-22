@@ -765,6 +765,15 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
   return os.str();
 }
 
+std::string stripTrailingEndOfWfx(std::string body) {
+  static const std::string kEnd = "<End of WFX File>\n";
+  if (body.size() >= kEnd.size() &&
+      body.compare(body.size() - kEnd.size(), kEnd.size(), kEnd) == 0) {
+    body.resize(body.size() - kEnd.size());
+  }
+  return body;
+}
+
 } // namespace
 
 bool exportedStateEnergy(const WavefunctionSnapshot &snap, double &energyHartree) {
@@ -806,10 +815,11 @@ std::string formatWfxString(const WavefunctionSnapshot &snap) {
   os << "<Time-Dependent Wavefunction Frames>\n"
      << "<Number of Frames>\n 1\n</Number of Frames>\n"
      << "<Frame>\n"
+     << "<AIM Full Frame>\n 1\n</AIM Full Frame>\n"
      << "<Time Step Index>\n " << snap.timeStepIndex << "\n</Time Step Index>\n"
      << "<Time Units>\n AU\n</Time Units>\n"
      << "<Time>\n " << std::setprecision(16) << std::scientific << snap.timeAU << "\n</Time>\n"
-     << formatSingleWfxBody(snap)
+     << stripTrailingEndOfWfx(formatSingleWfxBody(snap))
      << "</Frame>\n"
      << "</Time-Dependent Wavefunction Frames>\n"
      << "<End of WFX File>\n";
@@ -864,10 +874,11 @@ bool appendTdWfxFrame(const std::string &path, const WavefunctionSnapshot &snap)
 
   std::ostringstream frame;
   frame << "<Frame>\n"
+        << "<AIM Full Frame>\n 1\n</AIM Full Frame>\n"
         << "<Time Step Index>\n " << snap.timeStepIndex << "\n</Time Step Index>\n"
         << "<Time Units>\n AU\n</Time Units>\n"
         << "<Time>\n " << std::setprecision(16) << std::scientific << snap.timeAU << "\n</Time>\n"
-        << formatSingleWfxBody(snap)
+        << stripTrailingEndOfWfx(formatSingleWfxBody(snap))
         << "</Frame>\n";
   content.insert(pos, frame.str());
 
