@@ -119,6 +119,12 @@ SOFTWARE.
 #include <string.h>
 #include <time.h>
 
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#  include <emmintrin.h>
+#  include <xmmintrin.h>
+#  define AIM_HAVE_X86_SSE2 1
+#endif
+
 #ifdef _OPENMP
 #  include <omp.h>
 #endif
@@ -147,6 +153,14 @@ SOFTWARE.
 #  define AIM_INTERNAL
 #endif
 
+#ifndef AIM_THREAD_LOCAL
+#  if defined(_MSC_VER)
+#    define AIM_THREAD_LOCAL __declspec(thread)
+#  else
+#    define AIM_THREAD_LOCAL _Thread_local
+#  endif
+#endif
+
 /* A helper that only some configurations call (the HDF5 project runner, the WebAssembly module, the HDF5 reader) is not an
  * unused function in the hosted bundle of the others, where AIM_INTERNAL is static: clang -Werror would refuse it. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -154,6 +168,9 @@ SOFTWARE.
 #else
 #  define AIM_MAYBE_UNUSED
 #endif
+
+AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_linalg_parallel_worker_enter(void);
+AIM_INTERNAL AIM_MAYBE_UNUSED void    aim_linalg_parallel_worker_leave(int32_t saved);
 
 #define AIM_PI        3.14159265358979323846264338327950288
 #define AIM_TWO_PI    6.28318530717958647692528676655900577
@@ -729,10 +746,35 @@ static inline int aim_coords_ok(const double *x, size_t n)
 
 static inline int aim_all_finite(const double *v, size_t n)
 {
+#if defined(AIM_HAVE_X86_SSE2)
+    const __m128i exp_mask = _mm_set1_epi32(0x7ff00000);
+    __m128i bad = _mm_setzero_si128();
+    size_t k = 0;
+    for (; k + 4u <= n; k += 4u) {
+        const __m128 p0 = _mm_castpd_ps(_mm_loadu_pd(v + k));
+        const __m128 p1 = _mm_castpd_ps(_mm_loadu_pd(v + k + 2u));
+        const __m128i hi = _mm_castps_si128(_mm_shuffle_ps(p0, p1, _MM_SHUFFLE(3, 1, 3, 1)));
+        const __m128i hi_exp = _mm_and_si128(hi, exp_mask);
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi32(hi_exp, exp_mask));
+    }
+    if (_mm_movemask_epi8(bad) != 0) return 0;
+    for (; k < n; ++k) {
+        if (!isfinite(v[k])) return 0;
+    }
+    return 1;
+#else
     for (size_t k = 0; k < n; ++k) {
         if (!isfinite(v[k])) return 0;
     }
     return 1;
+#endif
+}
+
+static inline double aim_hypot3(double x, double y, double z)
+{
+    const double s = x * x + y * y + z * z;
+    if (s > 1e-290 && s < 1e290) return sqrt(s);
+    return hypot(hypot(x, y), z);
 }
 
 /* Error-free sum of two finite binary64 values (Knuth TwoSum). */
@@ -814,9 +856,45 @@ static inline int aim_tuv_idx(int t, int u, int v)
 
 static inline void aim_boys_vec(int m_max, double T, double *F)
 {
+    static const double aim_boys_inv_odd[256] = {
+        1.0 / 1.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0, 1.0 / 13.0, 1.0 / 15.0,
+        1.0 / 17.0, 1.0 / 19.0, 1.0 / 21.0, 1.0 / 23.0, 1.0 / 25.0, 1.0 / 27.0, 1.0 / 29.0, 1.0 / 31.0,
+        1.0 / 33.0, 1.0 / 35.0, 1.0 / 37.0, 1.0 / 39.0, 1.0 / 41.0, 1.0 / 43.0, 1.0 / 45.0, 1.0 / 47.0,
+        1.0 / 49.0, 1.0 / 51.0, 1.0 / 53.0, 1.0 / 55.0, 1.0 / 57.0, 1.0 / 59.0, 1.0 / 61.0, 1.0 / 63.0,
+        1.0 / 65.0, 1.0 / 67.0, 1.0 / 69.0, 1.0 / 71.0, 1.0 / 73.0, 1.0 / 75.0, 1.0 / 77.0, 1.0 / 79.0,
+        1.0 / 81.0, 1.0 / 83.0, 1.0 / 85.0, 1.0 / 87.0, 1.0 / 89.0, 1.0 / 91.0, 1.0 / 93.0, 1.0 / 95.0,
+        1.0 / 97.0, 1.0 / 99.0, 1.0 / 101.0, 1.0 / 103.0, 1.0 / 105.0, 1.0 / 107.0, 1.0 / 109.0, 1.0 / 111.0,
+        1.0 / 113.0, 1.0 / 115.0, 1.0 / 117.0, 1.0 / 119.0, 1.0 / 121.0, 1.0 / 123.0, 1.0 / 125.0, 1.0 / 127.0,
+        1.0 / 129.0, 1.0 / 131.0, 1.0 / 133.0, 1.0 / 135.0, 1.0 / 137.0, 1.0 / 139.0, 1.0 / 141.0, 1.0 / 143.0,
+        1.0 / 145.0, 1.0 / 147.0, 1.0 / 149.0, 1.0 / 151.0, 1.0 / 153.0, 1.0 / 155.0, 1.0 / 157.0, 1.0 / 159.0,
+        1.0 / 161.0, 1.0 / 163.0, 1.0 / 165.0, 1.0 / 167.0, 1.0 / 169.0, 1.0 / 171.0, 1.0 / 173.0, 1.0 / 175.0,
+        1.0 / 177.0, 1.0 / 179.0, 1.0 / 181.0, 1.0 / 183.0, 1.0 / 185.0, 1.0 / 187.0, 1.0 / 189.0, 1.0 / 191.0,
+        1.0 / 193.0, 1.0 / 195.0, 1.0 / 197.0, 1.0 / 199.0, 1.0 / 201.0, 1.0 / 203.0, 1.0 / 205.0, 1.0 / 207.0,
+        1.0 / 209.0, 1.0 / 211.0, 1.0 / 213.0, 1.0 / 215.0, 1.0 / 217.0, 1.0 / 219.0, 1.0 / 221.0, 1.0 / 223.0,
+        1.0 / 225.0, 1.0 / 227.0, 1.0 / 229.0, 1.0 / 231.0, 1.0 / 233.0, 1.0 / 235.0, 1.0 / 237.0, 1.0 / 239.0,
+        1.0 / 241.0, 1.0 / 243.0, 1.0 / 245.0, 1.0 / 247.0, 1.0 / 249.0, 1.0 / 251.0, 1.0 / 253.0, 1.0 / 255.0,
+        1.0 / 257.0, 1.0 / 259.0, 1.0 / 261.0, 1.0 / 263.0, 1.0 / 265.0, 1.0 / 267.0, 1.0 / 269.0, 1.0 / 271.0,
+        1.0 / 273.0, 1.0 / 275.0, 1.0 / 277.0, 1.0 / 279.0, 1.0 / 281.0, 1.0 / 283.0, 1.0 / 285.0, 1.0 / 287.0,
+        1.0 / 289.0, 1.0 / 291.0, 1.0 / 293.0, 1.0 / 295.0, 1.0 / 297.0, 1.0 / 299.0, 1.0 / 301.0, 1.0 / 303.0,
+        1.0 / 305.0, 1.0 / 307.0, 1.0 / 309.0, 1.0 / 311.0, 1.0 / 313.0, 1.0 / 315.0, 1.0 / 317.0, 1.0 / 319.0,
+        1.0 / 321.0, 1.0 / 323.0, 1.0 / 325.0, 1.0 / 327.0, 1.0 / 329.0, 1.0 / 331.0, 1.0 / 333.0, 1.0 / 335.0,
+        1.0 / 337.0, 1.0 / 339.0, 1.0 / 341.0, 1.0 / 343.0, 1.0 / 345.0, 1.0 / 347.0, 1.0 / 349.0, 1.0 / 351.0,
+        1.0 / 353.0, 1.0 / 355.0, 1.0 / 357.0, 1.0 / 359.0, 1.0 / 361.0, 1.0 / 363.0, 1.0 / 365.0, 1.0 / 367.0,
+        1.0 / 369.0, 1.0 / 371.0, 1.0 / 373.0, 1.0 / 375.0, 1.0 / 377.0, 1.0 / 379.0, 1.0 / 381.0, 1.0 / 383.0,
+        1.0 / 385.0, 1.0 / 387.0, 1.0 / 389.0, 1.0 / 391.0, 1.0 / 393.0, 1.0 / 395.0, 1.0 / 397.0, 1.0 / 399.0,
+        1.0 / 401.0, 1.0 / 403.0, 1.0 / 405.0, 1.0 / 407.0, 1.0 / 409.0, 1.0 / 411.0, 1.0 / 413.0, 1.0 / 415.0,
+        1.0 / 417.0, 1.0 / 419.0, 1.0 / 421.0, 1.0 / 423.0, 1.0 / 425.0, 1.0 / 427.0, 1.0 / 429.0, 1.0 / 431.0,
+        1.0 / 433.0, 1.0 / 435.0, 1.0 / 437.0, 1.0 / 439.0, 1.0 / 441.0, 1.0 / 443.0, 1.0 / 445.0, 1.0 / 447.0,
+        1.0 / 449.0, 1.0 / 451.0, 1.0 / 453.0, 1.0 / 455.0, 1.0 / 457.0, 1.0 / 459.0, 1.0 / 461.0, 1.0 / 463.0,
+        1.0 / 465.0, 1.0 / 467.0, 1.0 / 469.0, 1.0 / 471.0, 1.0 / 473.0, 1.0 / 475.0, 1.0 / 477.0, 1.0 / 479.0,
+        1.0 / 481.0, 1.0 / 483.0, 1.0 / 485.0, 1.0 / 487.0, 1.0 / 489.0, 1.0 / 491.0, 1.0 / 493.0, 1.0 / 495.0,
+        1.0 / 497.0, 1.0 / 499.0, 1.0 / 501.0, 1.0 / 503.0, 1.0 / 505.0, 1.0 / 507.0, 1.0 / 509.0, 1.0 / 511.0
+    };
     if (T <= 1e-15) {
         for (int m = 0; m <= m_max; ++m) {
-            F[m] = 1.0 / (double)(2 * m + 1) - T / (double)(2 * m + 3);
+            const double inv0 = (m < 256) ? aim_boys_inv_odd[m] : (1.0 / (double)(2 * m + 1));
+            const double inv1 = (m + 1 < 256) ? aim_boys_inv_odd[m + 1] : (1.0 / (double)(2 * m + 3));
+            F[m] = inv0 - T * inv1;
         }
         return;
     }
@@ -833,25 +911,24 @@ static inline void aim_boys_vec(int m_max, double T, double *F)
     double exp_mT = exp(-T);
     double T_down = (double)m_max + 18.0;
     if (T < T_down) {
-        int m_seed = m_max + 24;
         double two_T = 2.0 * T;
-        double denom = (double)(2 * m_seed + 1);
-        double term = 1.0 / denom;
+        double term = (m_max < 256) ? aim_boys_inv_odd[m_max] : (1.0 / (double)(2 * m_max + 1));
         double sum = term;
         for (int k = 1; k < 260; ++k) {
-            denom += 2.0;
-            term *= two_T / denom;
+            const int idx = m_max + k;
+            const double inv = (idx < 256) ? aim_boys_inv_odd[idx] : (1.0 / (double)(2 * idx + 1));
+            term *= two_T * inv;
             sum += term;
-            if (term <= 1e-16 * sum && denom > two_T) {
+            if (term <= 1e-16 * sum && (double)(2 * idx + 1) > two_T) {
                 break;
             }
         }
         double fm = exp_mT * sum;
-        for (int m = m_seed - 1; m >= 0; --m) {
-            fm = (two_T * fm + exp_mT) / (double)(2 * m + 1);
-            if (m <= m_max) {
-                F[m] = fm;
-            }
+        F[m_max] = fm;
+        for (int m = m_max - 1; m >= 0; --m) {
+            const double inv = (m < 256) ? aim_boys_inv_odd[m] : (1.0 / (double)(2 * m + 1));
+            fm = (two_T * fm + exp_mT) * inv;
+            F[m] = fm;
         }
     } else {
         double sT = sqrt(T);
@@ -987,6 +1064,7 @@ typedef struct aim_basin_field {
     const double  *attr_weight;   /* [n_attr] or NULL: preference in the choice of the polar axis */
     double         origin[3];     /* the rays start here, inside the target basin: its nucleus or attractor */
     double         origin_Z;      /* nuclear charge there, for the radial break points; 0 where there is none */
+    double         origin_zeta;   /* finite Gaussian nuclear exponent there (bohr^-2); 0 for a point nucleus */
     int32_t        compute_bie;
     int32_t        n_center;      /* further centres of the density (nuclei, basis centres); may be 0 */
     const double  *center_xyz;    /* [3 * n_center] */
@@ -1005,6 +1083,10 @@ typedef struct aim_basin_field {
     int32_t        line_npanel;      /* 0 uses default 64 */
     int32_t        ascent_max_steps; /* 0 uses default 6000 (Tsit5 explicit step budget) */
     int32_t        stiff_max_steps;  /* 0 uses default 3000 (Rodas5P stiff-step budget) */
+    int32_t        phi_fold;         /* 0 or 1: full sphere; >1: certified axial sectors when channels == NULL */
+    int32_t        symmetry_certified;
+    double         ray_frame[9];
+    double         dipole_projector[9];
     const struct aim_basin_channel_field *channels; /* optional strict vector-valued regional field sampling */
 } aim_basin_field;
 
@@ -2824,6 +2906,60 @@ struct aim_wfx_4c_density {
     double *chunk_c_im;
     double *chunk_row_re_max;
     double *chunk_row_im_max;
+    uint8_t *shell_active;
+    uint8_t *chunk_sp_mask;
+    double max_abs_chunk_c;
+    int32_t j0_ready;
+    int32_t j0_nl;
+    int32_t j0_ns;
+    int32_t j0_stride_l;
+    int32_t j0_stride_s;
+    int32_t j0_rank_l;
+    int32_t j0_rank_s;
+    int32_t j0_rstride_l;
+    int32_t j0_rstride_s;
+    int32_t j0_n_eg;
+    int32_t *j0_slot_mu;
+    uint8_t *j0_sh_lmax;
+    uint16_t *j0_sh_eg;
+    uint8_t *j0_sh_comp;
+    int32_t j0_n_l_runs;
+    int32_t j0_n_s_runs;
+    int32_t *j0_l_runs;
+    int32_t *j0_s_runs;
+    uint8_t *j0_l_lxyz;
+    uint8_t *j0_s_lxyz;
+    int32_t *j0_sh_slot_range;
+    double *j0_eg_meta;
+    double *j0_vec_l;
+    double *j0_vec_s;
+    double *j0_vec_l_T;
+    double *j0_vec_s_T;
+    int32_t j0_grp_ready;
+    int32_t j0_n_ctr;
+    double *j0_ctr_xyz;       /* [3 * j0_n_ctr] unique active centers */
+    uint8_t *j0_eg_cid;       /* [j0_n_eg] center index for each eg */
+    double *j0_eg_alpha;      /* [j0_n_eg] pre-validated positive finite alpha */
+    uint8_t *j0_ctr_lmax;     /* [j0_n_ctr] max angular exponent per center */
+    int32_t j0_n_rprof;
+    int32_t *j0_rad_off;      /* [j0_n_rprof + 1] offsets into rad_eg/rad_w0/rad_w1 */
+    uint16_t *j0_rad_eg;      /* [n_rad_terms] eg index */
+    double *j0_rad_w0;        /* [n_rad_terms] contraction weight w_m */
+    double *j0_rad_w1;        /* [n_rad_terms] -2 * alpha_m * w_m */
+    int32_t j0_ngl;
+    int32_t j0_ngs;
+    int32_t j0_grank_l;
+    int32_t j0_grank_s;
+    int32_t j0_grstride_l;
+    int32_t j0_grstride_s;
+    uint8_t *j0_gl_cid;       /* [j0_ngl] center index */
+    uint8_t *j0_gs_cid;       /* [j0_ngs] center index */
+    uint16_t *j0_gl_rad;      /* [j0_ngl] radial profile index */
+    uint16_t *j0_gs_rad;      /* [j0_ngs] radial profile index */
+    uint8_t *j0_gl_lxyz;      /* [3 * j0_ngl] */
+    uint8_t *j0_gs_lxyz;      /* [3 * j0_ngs] */
+    double *j0_gvec_l_T;      /* [j0_ngl * j0_grstride_l] */
+    double *j0_gvec_s_T;      /* [j0_ngs * j0_grstride_s] */
     double  em_efield[3];
     double  em_bfield[3];
     double  em_gauge_origin[3];
@@ -4676,6 +4812,8 @@ typedef struct aim_4c_bie_engine {
     double *c_act_im;
     double *d_dense_re; /* [n_act * n_act] */
     double *d_dense_im; /* [n_act * n_act] */
+    uint8_t d_checked;
+    uint8_t d_is_identity;
 
     /* Optional k2 active spinor dense slice packed [prim_k2][0=re0,1=im0,2=re1,3=im1][nk] */
     int32_t  n_k2_act;
@@ -4782,6 +4920,42 @@ typedef struct aim_4c_pair_transition_basis {
     int32_t n_prims;
     double *coef_re;
     double *coef_im;
+    uint8_t *prim_comp_mask; /* [n_prims] bit 0 = nonzero L (0,1), bit 1 = nonzero S (2,3) */
+    size_t *chan_nz_off;     /* [4 * n_prims + 1] sparse nonzero spinor CSR per (prim, comp) */
+    int32_t *chan_nz_q;
+    double *chan_nz_re;
+    double *chan_nz_im;
+    int32_t n_prim_l_act;
+    int32_t n_prim_s_act;
+    int32_t *prim_l_idx;
+    int32_t *prim_s_idx;
+    double *dense_cl;
+    double *dense_cs;
+    double *dense_cl_half; /* [2 * n_prim_l_act * 2 * n_spinors]: half 0 then half 1, each [nl x 2n] */
+    double *dense_cs_half; /* [2 * n_prim_s_act * 2 * n_spinors]: half 0 then half 1, each [ns x 2n] */
+    int32_t n_cl_cols;
+    int32_t n_cs_cols;
+    int32_t n_clh_cols[2];
+    int32_t n_csh_cols[2];
+    int32_t *cl_col_idx;
+    int32_t *cs_col_idx;
+    int32_t *clh_col_idx[2];
+    int32_t *csh_col_idx[2];
+    double *dense_cl_act;
+    double *dense_cs_act;
+    double *dense_cl_half_act[2];
+    double *dense_cs_half_act[2];
+    int32_t n_grp_l;
+    int32_t n_grp_s;
+    int32_t *prim_l_grp;
+    int32_t *prim_s_grp;
+    double *prim_l_w;
+    double *prim_s_w;
+    double *dense_cl_grp;
+    double *dense_cs_grp;
+    double *dense_cl_tilde; /* [4 * n_grp_l * 2 * n_spinors] */
+    double *dense_clh_grp[2];
+    double *dense_csh_grp[2];
     struct aim_4c_pair_preparation *prepared;
 } aim_4c_pair_transition_basis;
 
@@ -4808,11 +4982,17 @@ typedef struct aim_4c_pair_transition_fields {
     int32_t n_spinors;
     aim_4c_pair_complex *values;
     aim_4c_pair_complex *correction;
+    aim_4c_pair_complex *row_work;
+    aim_4c_pair_complex *row_corr;
+    double *dgemm_work;
+    size_t dgemm_work_count;
     const aim_wfx_4c_density *radial_density;
     struct aim_4c_pair_radial_entry *radial_pairs;
     double *radial_values;
+    int32_t *radial_slot_map; /* [n_prims * n_prims] -> slot in radial_pairs, or -1 */
     size_t radial_pair_count;
     size_t radial_value_count;
+    size_t radial_slot_map_count;
 } aim_4c_pair_transition_fields;
 
 /* One real source mode and its exact free-space Coulomb convolutions at a point. The electric
@@ -5184,6 +5364,9 @@ AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_fields_free(
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_fields_at(
     const aim_wfx_4c_density *density, const aim_4c_pair_transition_basis *basis,
     const double xyz[3], aim_4c_pair_transition_fields *fields);
+AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract_ext(
+    const aim_4c_bie_engine *eng, const aim_4c_pair_transition_fields *fields,
+    int need_flux, aim_4c_pair_field_result *out);
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract(
     const aim_4c_bie_engine *eng, const aim_4c_pair_transition_fields *fields,
     aim_4c_pair_field_result *out);
@@ -6218,6 +6401,60 @@ static void aim_internal_dgemm(
     }
 }
 
+#if defined(AIM_HAVE_MKL) && !defined(AIM_FORCE_INTERNAL_MATHLIB)
+extern int MKL_Set_Num_Threads_Local(int nth);
+#endif
+
+static AIM_THREAD_LOCAL int g_aim_in_parallel_worker = 0;
+
+AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_linalg_parallel_worker_enter(void)
+{
+    int32_t saved = -1;
+    if (g_aim_in_parallel_worker++ == 0) {
+#if defined(AIM_HAVE_MKL) && !defined(AIM_FORCE_INTERNAL_MATHLIB)
+        saved = (int32_t)MKL_Set_Num_Threads_Local(1);
+#endif
+    }
+    return saved;
+}
+
+AIM_INTERNAL AIM_MAYBE_UNUSED void aim_linalg_parallel_worker_leave(int32_t saved)
+{
+    if (g_aim_in_parallel_worker <= 0) return;
+    if (--g_aim_in_parallel_worker == 0 && saved >= 0) {
+#if defined(AIM_HAVE_MKL) && !defined(AIM_FORCE_INTERNAL_MATHLIB)
+        (void)MKL_Set_Num_Threads_Local((int)saved);
+#endif
+    }
+}
+
+static AIM_MAYBE_UNUSED int32_t aim_mkl_serial_guard_enter(int force_serial)
+{
+#if defined(AIM_HAVE_MKL) && !defined(AIM_FORCE_INTERNAL_MATHLIB)
+    if (!g_aim_in_parallel_worker) {
+        int in_par = 0;
+#  if defined(_OPENMP)
+        in_par = omp_in_parallel();
+#  endif
+        if (force_serial || in_par) {
+            return (int32_t)MKL_Set_Num_Threads_Local(1);
+        }
+    }
+#else
+    (void)force_serial;
+#endif
+    return -1;
+}
+
+static AIM_MAYBE_UNUSED void aim_mkl_serial_guard_leave(int32_t saved)
+{
+#if defined(AIM_HAVE_MKL) && !defined(AIM_FORCE_INTERNAL_MATHLIB)
+    if (saved >= 0) (void)MKL_Set_Num_Threads_Local((int)saved);
+#else
+    (void)saved;
+#endif
+}
+
 int32_t aim_dgemm(
     int32_t trans_a, int32_t trans_b,
     int32_t m, int32_t n, int32_t k,
@@ -6245,6 +6482,8 @@ int32_t aim_dgemm(
     /* Check the cached BLAS integer width so LP64 and ILP64 interfaces never mix pointers. */
     int32_t bits = aim_linalg_int_bits();
     if (bits <= 0) goto internal;
+    int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(
+        (int64_t)m * (int64_t)n <= INT64_C(2000000) / (int64_t)(k > 0 ? k : 1));
     /* Row-major C[m x n] = op(A) * op(B) <=> Col-major C^T[n x m] = op(B)^T * op(A)^T */
     char tb_f = trans_b ? 'T' : 'N';
     char ta_f = trans_a ? 'T' : 'N';
@@ -6269,6 +6508,7 @@ int32_t aim_dgemm(
         aim_ext_dgemm(&tb_f, &ta_f, &n_f, &m_f, &k_f, &alpha, B, &ldb_f, A, &lda_f,
                       &beta, C, &ldc_f, (size_t)1, (size_t)1);
     }
+    aim_mkl_serial_guard_leave(aim_mkl_saved);
     return AIM_OK;
 #endif
 #ifdef AIM_USE_EXTERNAL_LINALG
@@ -6334,6 +6574,9 @@ int32_t aim_dgemm_batch(int32_t trans_a, int32_t trans_b, int32_t m, int32_t n, 
         double alphas[1] = {alpha}, betas[1] = {beta};
 #  if defined(AIM_HAVE_MKL)
         if (aim_linalg_int_bits() == (int32_t)(sizeof(MKL_INT) * CHAR_BIT)) {
+            int64_t mn = (int64_t)m * (int64_t)n;
+            int64_t bk = (int64_t)batch_count * (int64_t)(k > 0 ? k : 1);
+            int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(mn <= INT64_C(2000000) / (bk > 0 ? bk : 1));
             MKL_INT m_v[1] = {(MKL_INT)m}, n_v[1] = {(MKL_INT)n}, k_v[1] = {(MKL_INT)k};
             MKL_INT lda_v[1] = {(MKL_INT)(trans_a ? m : k)};
             MKL_INT ldb_v[1] = {(MKL_INT)(trans_b ? k : n)};
@@ -6341,6 +6584,7 @@ int32_t aim_dgemm_batch(int32_t trans_a, int32_t trans_b, int32_t m, int32_t n, 
             cblas_dgemm_batch(CblasRowMajor, ta, tb, m_v, n_v, k_v, alphas,
                               (const double **)A_batch, lda_v, (const double **)B_batch, ldb_v,
                               betas, (double **)C_batch, ldc_v, group_count, group_size);
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             return AIM_OK;
         }
 #  else
@@ -6386,6 +6630,7 @@ int32_t aim_dgemv(int32_t trans_a, int32_t m, int32_t n, double alpha, const dou
     if (m > 4 || n > 4) {
         int32_t bits = aim_linalg_int_bits();
         if (bits > 0) {
+            int32_t aim_mkl_saved = aim_mkl_serial_guard_enter((int64_t)m * (int64_t)n < INT64_C(1000000));
             char trans_f = trans_a ? 'N' : 'T';
             int32_t inc = 1;
             if (bits == 32) {
@@ -6395,6 +6640,7 @@ int32_t aim_dgemv(int32_t trans_a, int32_t m, int32_t n, double alpha, const dou
                 int64_t m_f = n, n_f = m, lda = (n > 0) ? n : 1, inc64 = 1;
                 aim_ext_dgemv(&trans_f, &m_f, &n_f, &alpha, A, &lda, x, &inc64, &beta, y, &inc64, (size_t)1);
             }
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             return AIM_OK;
         }
     }
@@ -6661,7 +6907,9 @@ int32_t aim_dgetrf(int32_t n, double *A_lu, int32_t *pivots, int32_t *bad_pivot_
     int32_t bits = aim_linalg_int_bits();
     if (bits == 32) {
         int32_t info = 0, lda = n;
+        int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(n <= 128);
         aim_ext_dgetrf(&n, &n, A_lu, &lda, pivots, &info);
+        aim_mkl_serial_guard_leave(aim_mkl_saved);
         if (info > 0) { if (bad_pivot_out) *bad_pivot_out = info - 1; return AIM_ERR_CONVERGE; }
         if (info != 0) return AIM_ERR_ARG;
         for (int32_t i = 0; i < n; ++i) if (pivots[i] < 1 || pivots[i] > n) return AIM_ERR_RANGE;
@@ -6672,7 +6920,9 @@ int32_t aim_dgetrf(int32_t n, double *A_lu, int32_t *pivots, int32_t *bad_pivot_
         int64_t *piv64 = (int64_t *)malloc((size_t)n * sizeof(*piv64));
         if (!piv64) return AIM_ERR_NOMEM;
         int64_t nn = n, lda = n, info = 0;
+        int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(n <= 128);
         aim_ext_dgetrf(&nn, &nn, A_lu, &lda, piv64, &info);
+        aim_mkl_serial_guard_leave(aim_mkl_saved);
         if (info > 0) { if (bad_pivot_out) *bad_pivot_out = (int32_t)(info - 1); free(piv64); return AIM_ERR_CONVERGE; }
         if (info != 0) { free(piv64); return AIM_ERR_ARG; }
         for (int32_t i = 0; i < n; ++i) {
@@ -6793,7 +7043,9 @@ int32_t aim_dpotrf(int32_t n, double *A_lower, int32_t *bad_pivot_out)
     if (bits == 32) {
         char uplo = 'U';
         int32_t info = 0, lda = n;
+        int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(n <= 128);
         aim_ext_dpotrf(&uplo, &n, A_lower, &lda, &info, (size_t)1);
+        aim_mkl_serial_guard_leave(aim_mkl_saved);
         if (info > 0) { if (bad_pivot_out) *bad_pivot_out = info - 1; return AIM_ERR_CONVERGE; }
         if (info != 0) return AIM_ERR_ARG;
         return aim_lower_finite(n, A_lower) ? AIM_OK : AIM_ERR_RANGE;
@@ -6801,7 +7053,9 @@ int32_t aim_dpotrf(int32_t n, double *A_lower, int32_t *bad_pivot_out)
     if (bits == 64) {
         char uplo = 'U';
         int64_t nn = n, lda = n, info = 0;
+        int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(n <= 128);
         aim_ext_dpotrf(&uplo, &nn, A_lower, &lda, &info, (size_t)1);
+        aim_mkl_serial_guard_leave(aim_mkl_saved);
         if (info > 0) { if (bad_pivot_out) *bad_pivot_out = (int32_t)(info - 1); return AIM_ERR_CONVERGE; }
         if (info != 0) return AIM_ERR_ARG;
         return aim_lower_finite(n, A_lower) ? AIM_OK : AIM_ERR_RANGE;
@@ -7195,23 +7449,27 @@ int32_t aim_dsyev(int32_t n, const double *A_sym, double *evals_out, double *eve
     char jobz = evecs_out ? 'V' : 'N';
     char uplo = 'U';
     int64_t info_out = 0;
+    int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(n <= 128);
     if (bits == 32) {
         int32_t n_f = n, lda = n, info = 0, lwork = -1;
         double wk_opt = 0.0;
         aim_ext_dsyev(&jobz, &uplo, &n_f, A_col, &lda, evals_out, &wk_opt, &lwork, &info, (size_t)1, (size_t)1);
         if (info != 0 || !isfinite(wk_opt) || wk_opt < 1.0 || wk_opt > INT32_MAX) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return aim_internal_dsyev(n, A_sym, evals_out, evecs_out);
         }
         int64_t lw64 = (int64_t)ceil(wk_opt);
         if (lw64 < 3 * (int64_t)n) lw64 = 3 * (int64_t)n;
         if (lw64 > INT32_MAX || !aim_matrix_fits(1, lw64)) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return aim_internal_dsyev(n, A_sym, evals_out, evecs_out);
         }
         lwork = (int32_t)lw64;
         double *work = (double *)malloc((size_t)lwork * sizeof(double));
         if (!work) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return AIM_ERR_NOMEM;
         }
@@ -7224,17 +7482,20 @@ int32_t aim_dsyev(int32_t n, const double *A_sym, double *evals_out, double *eve
         double wk_opt = 0.0;
         aim_ext_dsyev(&jobz, &uplo, &n_f, A_col, &lda, evals_out, &wk_opt, &lwork, &info, (size_t)1, (size_t)1);
         if (info != 0 || !isfinite(wk_opt) || wk_opt < 1.0 || wk_opt >= 0x1p63) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return aim_internal_dsyev(n, A_sym, evals_out, evecs_out);
         }
         lwork = (int64_t)ceil(wk_opt);
         if (lwork < 3 * n_f) lwork = 3 * n_f;
         if (!aim_matrix_fits(1, lwork)) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return aim_internal_dsyev(n, A_sym, evals_out, evecs_out);
         }
         double *work = (double *)malloc((size_t)lwork * sizeof(double));
         if (!work) {
+            aim_mkl_serial_guard_leave(aim_mkl_saved);
             free(A_col);
             return AIM_ERR_NOMEM;
         }
@@ -7243,6 +7504,7 @@ int32_t aim_dsyev(int32_t n, const double *A_sym, double *evals_out, double *eve
         free(work);
         info_out = info;
     }
+    aim_mkl_serial_guard_leave(aim_mkl_saved);
     if (info_out != 0) {
         free(A_col);
         return aim_internal_dsyev(n, A_sym, evals_out, evecs_out);
@@ -7648,6 +7910,7 @@ int32_t aim_dgemm_i64(
     }
 #ifdef AIM_USE_EXTERNAL_LINALG
     if (aim_linalg_int_bits() == 64) {
+        int32_t aim_mkl_saved = aim_mkl_serial_guard_enter(0);
         char tb_f = trans_b ? 'T' : 'N';
         char ta_f = trans_a ? 'T' : 'N';
         int64_t ldb_f = trans_b ? k : n;
@@ -7658,6 +7921,7 @@ int32_t aim_dgemm_i64(
         if (ldc_f < 1) ldc_f = 1;
         aim_ext_dgemm(&tb_f, &ta_f, &n, &m, &k, &alpha, B, &ldb_f, A, &lda_f,
                       &beta, C, &ldc_f, (size_t)1, (size_t)1);
+        aim_mkl_serial_guard_leave(aim_mkl_saved);
         return AIM_OK;
     }
     if (aim_linalg_int_bits() == 32)
@@ -12920,7 +13184,7 @@ int32_t aim_ode3_unit_jacobian(
     double jac_out[3][3], double *norm_inf_out)
 {
     if (!g || !hess || !jac_out || direction_sign == 0) return AIM_ERR_ARG;
-    const double gn = hypot(hypot(g[0], g[1]), g[2]);
+    const double gn = aim_hypot3(g[0], g[1], g[2]);
     const double gfloor = (grad_floor > 0.0) ? grad_floor : 1e-13;
     if (!(gn > gfloor) || !isfinite(gn)) return AIM_ERR_CONVERGE;
     const double inv_gn = 1.0 / gn;
@@ -12953,7 +13217,7 @@ int32_t aim_ode3_eval_unit(
     const int32_t rc = prob->eval_jet(prob->user, xyz, 1, &val, g, NULL);
     if (evals_io) ++(*evals_io);
     if (rc != AIM_OK) return rc;
-    const double gn = hypot(hypot(g[0], g[1]), g[2]);
+    const double gn = aim_hypot3(g[0], g[1], g[2]);
     const double gfloor = (prob->grad_floor > 0.0) ? prob->grad_floor : 1e-13;
     if (!isfinite(val) || !isfinite(gn) || !(gn > gfloor) ||
         !isfinite(g[0]) || !isfinite(g[1]) || !isfinite(g[2])) {
@@ -15265,11 +15529,6 @@ int32_t aim_quad_build_multicenter_grid(
  * ------------------------------------------------------------------------- */
 
 /* The detail of the last failure on this thread (aim_last_error_detail) */
-#if defined(_MSC_VER)
-#  define AIM_THREAD_LOCAL __declspec(thread)
-#else
-#  define AIM_THREAD_LOCAL _Thread_local
-#endif
 static AIM_THREAD_LOCAL char g_aim_error_detail[512];
 
 void aim_error_detail_set(const char *fmt, ...)
@@ -15597,6 +15856,7 @@ static aim_int aim_min_grain(aim_int n_items, int32_t nt)
 
 static void aim_osqueue_run(aim_osqueue *q, int32_t tid)
 {
+    int32_t saved_blas = aim_linalg_parallel_worker_enter();
     for (;;) {
 #if defined(_WIN32)
         EnterCriticalSection(&q->lock);
@@ -15613,9 +15873,10 @@ static void aim_osqueue_run(aim_osqueue *q, int32_t tid)
 #else
         pthread_mutex_unlock(&q->lock);
 #endif
-        if (b >= q->n_items) return;
+        if (b >= q->n_items) break;
         q->fn(b, e, tid, q->arg);
     }
+    aim_linalg_parallel_worker_leave(saved_blas);
 }
 
 #if defined(_WIN32)
@@ -15889,7 +16150,11 @@ static void aim_gcd_worker(void *opaque, size_t worker_id)
     aim_int extra = q->n_items % (aim_int)q->n_workers;
     aim_int begin = tid * width + ((tid < extra) ? tid : extra);
     aim_int end = begin + width + ((tid < extra) ? 1 : 0);
-    if (begin < end) q->fn(begin, end, (int32_t)worker_id, q->arg);
+    if (begin < end) {
+        int32_t saved_blas = aim_linalg_parallel_worker_enter();
+        q->fn(begin, end, (int32_t)worker_id, q->arg);
+        aim_linalg_parallel_worker_leave(saved_blas);
+    }
 }
 #endif
 
@@ -15910,7 +16175,9 @@ AIM_INTERNAL void aim_parallel_for(const aim_ctx *ctx, aim_int n_items, aim_rang
     }
 
     if (nt <= 1) {
+        int32_t saved_blas = (ctx && ctx->n_threads == 1) ? aim_linalg_parallel_worker_enter() : -1;
         fn(0, n_items, 0, arg);
+        if (ctx && ctx->n_threads == 1) aim_linalg_parallel_worker_leave(saved_blas);
         return;
     }
 
@@ -15935,6 +16202,7 @@ AIM_INTERNAL void aim_parallel_for(const aim_ctx *ctx, aim_int n_items, aim_rang
 #pragma omp parallel num_threads(nt)
         {
             int32_t tid = (int32_t)omp_get_thread_num();
+            int32_t saved_blas = aim_linalg_parallel_worker_enter();
             for (;;) {
                 aim_int b, e;
 #pragma omp critical(aim_chunk_queue)
@@ -15946,6 +16214,7 @@ AIM_INTERNAL void aim_parallel_for(const aim_ctx *ctx, aim_int n_items, aim_rang
                 if (b >= n_items) break;
                 fn(b, e, tid, arg);
             }
+            aim_linalg_parallel_worker_leave(saved_blas);
         }
         return;
     }
@@ -16059,6 +16328,154 @@ AIM_INTERNAL void aim_hermite_seeded_quartet_R(
     int L_top, double X_PC, double Y_PC, double Z_PC, const double *seed_n, double *R0_out)
 {
     if (L_top < 0 || L_top > 4 * AIM_MAX_PRIM_L || !seed_n || !R0_out) return;
+    if (L_top == 0) {
+        R0_out[0] = seed_n[0];
+        return;
+    }
+    if (L_top == 1) {
+        const double s1 = seed_n[1];
+        R0_out[1] = X_PC * s1;
+        R0_out[2] = Y_PC * s1;
+        R0_out[3] = Z_PC * s1;
+        R0_out[0] = seed_n[0];
+        return;
+    }
+    if (L_top == 2) {
+        const double s2 = seed_n[2], s1 = seed_n[1];
+        const double r1 = X_PC * s2, r2 = Y_PC * s2, r3 = Z_PC * s2;
+        R0_out[4] = X_PC * r1 + s1;
+        R0_out[5] = X_PC * r2;
+        R0_out[6] = X_PC * r3;
+        R0_out[7] = Y_PC * r2 + s1;
+        R0_out[8] = Y_PC * r3;
+        R0_out[9] = Z_PC * r3 + s1;
+        R0_out[1] = X_PC * s1;
+        R0_out[2] = Y_PC * s1;
+        R0_out[3] = Z_PC * s1;
+        R0_out[0] = seed_n[0];
+        return;
+    }
+    if (L_top == 3) {
+        const double s3 = seed_n[3], s2 = seed_n[2], s1 = seed_n[1];
+        const double p1 = X_PC * s3, p2 = Y_PC * s3, p3 = Z_PC * s3;
+        const double r4 = X_PC * p1 + s2;
+        const double r5 = X_PC * p2;
+        const double r6 = X_PC * p3;
+        const double r7 = Y_PC * p2 + s2;
+        const double r8 = Y_PC * p3;
+        const double r9 = Z_PC * p3 + s2;
+        const double q1 = X_PC * s2, q2 = Y_PC * s2, q3 = Z_PC * s2;
+        R0_out[10] = X_PC * r4 + 2.0 * q1;
+        R0_out[11] = X_PC * r5 + q2;
+        R0_out[12] = X_PC * r6 + q3;
+        R0_out[13] = X_PC * r7;
+        R0_out[14] = X_PC * r8;
+        R0_out[15] = X_PC * r9;
+        R0_out[16] = Y_PC * r7 + 2.0 * q2;
+        R0_out[17] = Y_PC * r8 + q3;
+        R0_out[18] = Y_PC * r9;
+        R0_out[19] = Z_PC * r9 + 2.0 * q3;
+        R0_out[4] = X_PC * q1 + s1;
+        R0_out[5] = X_PC * q2;
+        R0_out[6] = X_PC * q3;
+        R0_out[7] = Y_PC * q2 + s1;
+        R0_out[8] = Y_PC * q3;
+        R0_out[9] = Z_PC * q3 + s1;
+        R0_out[1] = X_PC * s1;
+        R0_out[2] = Y_PC * s1;
+        R0_out[3] = Z_PC * s1;
+        R0_out[0] = seed_n[0];
+        return;
+    }
+    if (L_top == 4 || L_top == 5) {
+        const double x = X_PC, y = Y_PC, z = Z_PC;
+        if (L_top == 5) {
+            R0_out[0] = seed_n[5];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[4];
+            R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+            R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+            R0_out[9] = z * R0_out[3] + R0_out[0];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[3];
+            R0_out[10] = x * R0_out[4] + 2.0 * R0_out[1]; R0_out[11] = x * R0_out[5] + R0_out[2];
+            R0_out[12] = x * R0_out[6] + R0_out[3]; R0_out[13] = x * R0_out[7];
+            R0_out[14] = x * R0_out[8]; R0_out[15] = x * R0_out[9];
+            R0_out[16] = y * R0_out[7] + 2.0 * R0_out[2]; R0_out[17] = y * R0_out[8] + R0_out[3];
+            R0_out[18] = y * R0_out[9]; R0_out[19] = z * R0_out[9] + 2.0 * R0_out[3];
+            R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+            R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+            R0_out[9] = z * R0_out[3] + R0_out[0];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[2];
+            R0_out[20] = x * R0_out[10] + 3.0 * R0_out[4]; R0_out[21] = x * R0_out[11] + 2.0 * R0_out[5];
+            R0_out[22] = x * R0_out[12] + 2.0 * R0_out[6]; R0_out[23] = x * R0_out[13] + R0_out[7];
+            R0_out[24] = x * R0_out[14] + R0_out[8]; R0_out[25] = x * R0_out[15] + R0_out[9];
+            R0_out[26] = x * R0_out[16]; R0_out[27] = x * R0_out[17];
+            R0_out[28] = x * R0_out[18]; R0_out[29] = x * R0_out[19];
+            R0_out[30] = y * R0_out[16] + 3.0 * R0_out[7]; R0_out[31] = y * R0_out[17] + 2.0 * R0_out[8];
+            R0_out[32] = y * R0_out[18] + R0_out[9]; R0_out[33] = y * R0_out[19];
+            R0_out[34] = z * R0_out[19] + 3.0 * R0_out[9];
+            R0_out[10] = x * R0_out[4] + 2.0 * R0_out[1]; R0_out[11] = x * R0_out[5] + R0_out[2];
+            R0_out[12] = x * R0_out[6] + R0_out[3]; R0_out[13] = x * R0_out[7];
+            R0_out[14] = x * R0_out[8]; R0_out[15] = x * R0_out[9];
+            R0_out[16] = y * R0_out[7] + 2.0 * R0_out[2]; R0_out[17] = y * R0_out[8] + R0_out[3];
+            R0_out[18] = y * R0_out[9]; R0_out[19] = z * R0_out[9] + 2.0 * R0_out[3];
+            R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+            R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+            R0_out[9] = z * R0_out[3] + R0_out[0];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[1];
+            R0_out[35] = x * R0_out[20] + 4.0 * R0_out[10]; R0_out[36] = x * R0_out[21] + 3.0 * R0_out[11];
+            R0_out[37] = x * R0_out[22] + 3.0 * R0_out[12]; R0_out[38] = x * R0_out[23] + 2.0 * R0_out[13];
+            R0_out[39] = x * R0_out[24] + 2.0 * R0_out[14]; R0_out[40] = x * R0_out[25] + 2.0 * R0_out[15];
+            R0_out[41] = x * R0_out[26] + R0_out[16]; R0_out[42] = x * R0_out[27] + R0_out[17];
+            R0_out[43] = x * R0_out[28] + R0_out[18]; R0_out[44] = x * R0_out[29] + R0_out[19];
+            R0_out[45] = x * R0_out[30]; R0_out[46] = x * R0_out[31];
+            R0_out[47] = x * R0_out[32]; R0_out[48] = x * R0_out[33]; R0_out[49] = x * R0_out[34];
+            R0_out[50] = y * R0_out[30] + 4.0 * R0_out[16]; R0_out[51] = y * R0_out[31] + 3.0 * R0_out[17];
+            R0_out[52] = y * R0_out[32] + 2.0 * R0_out[18]; R0_out[53] = y * R0_out[33] + R0_out[19];
+            R0_out[54] = y * R0_out[34]; R0_out[55] = z * R0_out[34] + 4.0 * R0_out[19];
+        } else {
+            R0_out[0] = seed_n[4];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[3];
+            R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+            R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+            R0_out[9] = z * R0_out[3] + R0_out[0];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[2];
+            R0_out[10] = x * R0_out[4] + 2.0 * R0_out[1]; R0_out[11] = x * R0_out[5] + R0_out[2];
+            R0_out[12] = x * R0_out[6] + R0_out[3]; R0_out[13] = x * R0_out[7];
+            R0_out[14] = x * R0_out[8]; R0_out[15] = x * R0_out[9];
+            R0_out[16] = y * R0_out[7] + 2.0 * R0_out[2]; R0_out[17] = y * R0_out[8] + R0_out[3];
+            R0_out[18] = y * R0_out[9]; R0_out[19] = z * R0_out[9] + 2.0 * R0_out[3];
+            R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+            R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+            R0_out[9] = z * R0_out[3] + R0_out[0];
+            R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+            R0_out[0] = seed_n[1];
+        }
+        R0_out[20] = x * R0_out[10] + 3.0 * R0_out[4]; R0_out[21] = x * R0_out[11] + 2.0 * R0_out[5];
+        R0_out[22] = x * R0_out[12] + 2.0 * R0_out[6]; R0_out[23] = x * R0_out[13] + R0_out[7];
+        R0_out[24] = x * R0_out[14] + R0_out[8]; R0_out[25] = x * R0_out[15] + R0_out[9];
+        R0_out[26] = x * R0_out[16]; R0_out[27] = x * R0_out[17];
+        R0_out[28] = x * R0_out[18]; R0_out[29] = x * R0_out[19];
+        R0_out[30] = y * R0_out[16] + 3.0 * R0_out[7]; R0_out[31] = y * R0_out[17] + 2.0 * R0_out[8];
+        R0_out[32] = y * R0_out[18] + R0_out[9]; R0_out[33] = y * R0_out[19];
+        R0_out[34] = z * R0_out[19] + 3.0 * R0_out[9];
+        R0_out[10] = x * R0_out[4] + 2.0 * R0_out[1]; R0_out[11] = x * R0_out[5] + R0_out[2];
+        R0_out[12] = x * R0_out[6] + R0_out[3]; R0_out[13] = x * R0_out[7];
+        R0_out[14] = x * R0_out[8]; R0_out[15] = x * R0_out[9];
+        R0_out[16] = y * R0_out[7] + 2.0 * R0_out[2]; R0_out[17] = y * R0_out[8] + R0_out[3];
+        R0_out[18] = y * R0_out[9]; R0_out[19] = z * R0_out[9] + 2.0 * R0_out[3];
+        R0_out[4] = x * R0_out[1] + R0_out[0]; R0_out[5] = x * R0_out[2]; R0_out[6] = x * R0_out[3];
+        R0_out[7] = y * R0_out[2] + R0_out[0]; R0_out[8] = y * R0_out[3];
+        R0_out[9] = z * R0_out[3] + R0_out[0];
+        R0_out[1] = x * R0_out[0]; R0_out[2] = y * R0_out[0]; R0_out[3] = z * R0_out[0];
+        R0_out[0] = seed_n[0];
+        return;
+    }
     R0_out[0] = seed_n[L_top];
     for (int n = L_top - 1; n >= 0; --n) {
         for (int s = L_top - n; s >= 1; --s) {
@@ -19821,6 +20238,94 @@ AIM_INTERNAL void aim_density_contract_mo_batch(int32_t n_mo, int32_t n_ao, int3
      * contractions on the tuned GEMM provider. */
     const uint64_t work = (uint64_t)n_mo * (uint64_t)n_ao * (uint64_t)n_comp;
     if (work <= 4096u) {
+        if (n_comp == 4) {
+            const double * restrict a0 = ao;
+            const double * restrict a1 = ao + (size_t)n_ao;
+            const double * restrict a2 = ao + 2u * (size_t)n_ao;
+            const double * restrict a3 = ao + 3u * (size_t)n_ao;
+            int32_t i = 0;
+            for (; i + 1 < n_mo; i += 2) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                const double * restrict c1 = c0 + (size_t)n_ao;
+                double s00 = 0.0, s01 = 0.0, s02 = 0.0, s03 = 0.0;
+                double s10 = 0.0, s11 = 0.0, s12 = 0.0, s13 = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) {
+                    const double v0 = c0[mu], v1 = c1[mu];
+                    const double x0 = a0[mu], x1 = a1[mu], x2 = a2[mu], x3 = a3[mu];
+                    s00 += v0 * x0; s01 += v0 * x1; s02 += v0 * x2; s03 += v0 * x3;
+                    s10 += v1 * x0; s11 += v1 * x1; s12 += v1 * x2; s13 += v1 * x3;
+                }
+                double *d = mo_jet + (size_t)i * 4u;
+                d[0] = s00; d[1] = s01; d[2] = s02; d[3] = s03;
+                d[4] = s10; d[5] = s11; d[6] = s12; d[7] = s13;
+            }
+            for (; i < n_mo; ++i) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) {
+                    const double v0 = c0[mu];
+                    s0 += v0 * a0[mu]; s1 += v0 * a1[mu]; s2 += v0 * a2[mu]; s3 += v0 * a3[mu];
+                }
+                double *d = mo_jet + (size_t)i * 4u;
+                d[0] = s0; d[1] = s1; d[2] = s2; d[3] = s3;
+            }
+            return;
+        }
+        if (n_comp == 3) {
+            const double * restrict a0 = ao;
+            const double * restrict a1 = ao + (size_t)n_ao;
+            const double * restrict a2 = ao + 2u * (size_t)n_ao;
+            int32_t i = 0;
+            for (; i + 1 < n_mo; i += 2) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                const double * restrict c1 = c0 + (size_t)n_ao;
+                double s00 = 0.0, s01 = 0.0, s02 = 0.0;
+                double s10 = 0.0, s11 = 0.0, s12 = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) {
+                    const double v0 = c0[mu], v1 = c1[mu];
+                    const double x0 = a0[mu], x1 = a1[mu], x2 = a2[mu];
+                    s00 += v0 * x0; s01 += v0 * x1; s02 += v0 * x2;
+                    s10 += v1 * x0; s11 += v1 * x1; s12 += v1 * x2;
+                }
+                double *d = mo_jet + (size_t)i * 3u;
+                d[0] = s00; d[1] = s01; d[2] = s02;
+                d[3] = s10; d[4] = s11; d[5] = s12;
+            }
+            for (; i < n_mo; ++i) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) {
+                    const double v0 = c0[mu];
+                    s0 += v0 * a0[mu]; s1 += v0 * a1[mu]; s2 += v0 * a2[mu];
+                }
+                double *d = mo_jet + (size_t)i * 3u;
+                d[0] = s0; d[1] = s1; d[2] = s2;
+            }
+            return;
+        }
+        if (n_comp == 1) {
+            const double * restrict a0 = ao;
+            int32_t i = 0;
+            for (; i + 3 < n_mo; i += 4) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                const double * restrict c1 = c0 + (size_t)n_ao;
+                const double * restrict c2 = c1 + (size_t)n_ao;
+                const double * restrict c3 = c2 + (size_t)n_ao;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) {
+                    const double x0 = a0[mu];
+                    s0 += c0[mu] * x0; s1 += c1[mu] * x0; s2 += c2[mu] * x0; s3 += c3[mu] * x0;
+                }
+                mo_jet[i] = s0; mo_jet[i + 1] = s1; mo_jet[i + 2] = s2; mo_jet[i + 3] = s3;
+            }
+            for (; i < n_mo; ++i) {
+                const double * restrict c0 = coeff + (size_t)i * (size_t)n_ao;
+                double sum = 0.0;
+                for (int32_t mu = 0; mu < n_ao; ++mu) sum += c0[mu] * a0[mu];
+                mo_jet[i] = sum;
+            }
+            return;
+        }
         for (int32_t i = 0; i < n_mo; ++i) {
             const double *ci = coeff + (size_t)i * (size_t)n_ao;
             for (int32_t c = 0; c < n_comp; ++c) {
@@ -20823,24 +21328,11 @@ int32_t aim_trace_bond_path(
  * 6. Analytical Boys-Hermite Punctured-Maxwell Fields & Basin Integrator
  * ------------------------------------------------------------------------- */
 
-static void aim_tuv_decode(int index, int *t_out, int *u_out, int *v_out)
-{
-    int degree = 0;
-    while (degree < AIM_MAX_LPAIR + 2 &&
-           index >= (degree + 1) * (degree + 2) * (degree + 3) / 6) ++degree;
-    int rem_index = index - degree * (degree + 1) * (degree + 2) / 6;
-    int rem = 0;
-    while (rem < degree && rem_index >= (rem + 1) * (rem + 2) / 2) ++rem;
-    int v = rem_index - rem * (rem + 1) / 2;
-    *t_out = degree - rem;
-    *u_out = rem - v;
-    *v_out = v;
-}
-
 static int32_t aim_eval_hermite_potentials_core(
     const aim_wfn *wfn,
     const double *pt,
     int derivative_order,
+    int need_potential,
     double *mode_scratch)
 {
     if (!wfn || !pt || !mode_scratch || derivative_order < 0 || derivative_order > 2 ||
@@ -20900,19 +21392,28 @@ static int32_t aim_eval_hermite_potentials_core(
                     hyz = m4pi_f2 * Y_PC * Z_PC;
                     hzz = m4pi_f1 + m4pi_f2 * Z_PC * Z_PC;
                 }
-                for (int32_t im = 0; im < n_tot; ++im) {
-                    double w = hc[im];
-                    p_loc[im]  += w * rp;
-                    ex_loc[im] += w * rex;
-                    ey_loc[im] += w * rey;
-                    ez_loc[im] += w * rez;
-                    if (derivative_order >= 2) {
-                        hxx_loc[im] += w * hxx;
-                        hxy_loc[im] += w * hxy;
-                        hxz_loc[im] += w * hxz;
-                        hyy_loc[im] += w * hyy;
-                        hyz_loc[im] += w * hyz;
-                        hzz_loc[im] += w * hzz;
+                if (derivative_order == 1 && !need_potential) {
+                    for (int32_t im = 0; im < n_tot; ++im) {
+                        const double w = hc[im];
+                        ex_loc[im] += w * rex;
+                        ey_loc[im] += w * rey;
+                        ez_loc[im] += w * rez;
+                    }
+                } else {
+                    for (int32_t im = 0; im < n_tot; ++im) {
+                        const double w = hc[im];
+                        p_loc[im]  += w * rp;
+                        ex_loc[im] += w * rex;
+                        ey_loc[im] += w * rey;
+                        ez_loc[im] += w * rez;
+                        if (derivative_order >= 2) {
+                            hxx_loc[im] += w * hxx;
+                            hxy_loc[im] += w * hxy;
+                            hxz_loc[im] += w * hxz;
+                            hyy_loc[im] += w * hyy;
+                            hyz_loc[im] += w * hyz;
+                            hzz_loc[im] += w * hzz;
+                        }
                     }
                 }
             } else {
@@ -20921,43 +21422,95 @@ static int32_t aim_eval_hermite_potentials_core(
             continue;
         }
 
-        aim_hermite_coulomb_R0(Lc + (derivative_order >= 2 ? 2 : (derivative_order == 1 ? 1 : 0)),
-                               ctr->p, X_PC, Y_PC, Z_PC, R0);
-        for (int id0 = 0; id0 < ctr->n_tuv; ++id0) {
-            double rp = R0[id0];
-            const double *row = hc + (aim_int)id0 * n_tot;
-            if (derivative_order >= 1) {
-                int t = 0, u = 0, v = 0;
-                aim_tuv_decode(id0, &t, &u, &v);
-                double rex = R0[aim_tuv_idx(t + 1, u, v)];
-                double rey = R0[aim_tuv_idx(t, u + 1, v)];
-                double rez = R0[aim_tuv_idx(t, u, v + 1)];
-                double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                if (derivative_order >= 2) {
-                    hxx = R0[aim_tuv_idx(t + 2, u, v)];
-                    hxy = R0[aim_tuv_idx(t + 1, u + 1, v)];
-                    hxz = R0[aim_tuv_idx(t + 1, u, v + 1)];
-                    hyy = R0[aim_tuv_idx(t, u + 2, v)];
-                    hyz = R0[aim_tuv_idx(t, u + 1, v + 1)];
-                    hzz = R0[aim_tuv_idx(t, u, v + 2)];
-                }
+        aim_hermite_coulomb_R0(Lc + deriv_add, ctr->p, X_PC, Y_PC, Z_PC, R0);
+        if (derivative_order == 0) {
+            for (int id0 = 0; id0 < ctr->n_tuv; ++id0) {
+                const double rp = R0[id0];
+                const double *row = hc + (aim_int)id0 * n_tot;
                 for (int32_t im = 0; im < n_tot; ++im) {
-                    double w = row[im];
-                    p_loc[im]  += w * rp;
-                    ex_loc[im] += w * rex;
-                    ey_loc[im] += w * rey;
-                    ez_loc[im] += w * rez;
-                    if (derivative_order >= 2) {
-                        hxx_loc[im] += w * hxx;
-                        hxy_loc[im] += w * hxy;
-                        hxz_loc[im] += w * hxz;
-                        hyy_loc[im] += w * hyy;
-                        hyz_loc[im] += w * hyz;
-                        hzz_loc[im] += w * hzz;
+                    p_loc[im] += row[im] * rp;
+                }
+            }
+        } else if (derivative_order == 1 && !need_potential) {
+            int id0 = 0;
+            for (int deg = 0; deg <= Lc && id0 < ctr->n_tuv; ++deg) {
+                const int d1 = (deg + 1) * (deg + 2) * (deg + 3) / 6;
+                for (int rem = 0; rem <= deg && id0 < ctr->n_tuv; ++rem) {
+                    const int r0 = rem * (rem + 1) / 2;
+                    const int r1 = (rem + 1) * (rem + 2) / 2;
+                    for (int v = 0; v <= rem && id0 < ctr->n_tuv; ++v, ++id0) {
+                        const double rex = R0[d1 + r0 + v];
+                        const double rey = R0[d1 + r1 + v];
+                        const double rez = R0[d1 + r1 + v + 1];
+                        const double *row = hc + (aim_int)id0 * n_tot;
+                        for (int32_t im = 0; im < n_tot; ++im) {
+                            const double w = row[im];
+                            ex_loc[im] += w * rex;
+                            ey_loc[im] += w * rey;
+                            ez_loc[im] += w * rez;
+                        }
                     }
                 }
-            } else {
-                for (int32_t im = 0; im < n_tot; ++im) p_loc[im] += row[im] * rp;
+            }
+        } else if (derivative_order == 1) {
+            int id0 = 0;
+            for (int deg = 0; deg <= Lc && id0 < ctr->n_tuv; ++deg) {
+                const int d1 = (deg + 1) * (deg + 2) * (deg + 3) / 6;
+                for (int rem = 0; rem <= deg && id0 < ctr->n_tuv; ++rem) {
+                    const int r0 = rem * (rem + 1) / 2;
+                    const int r1 = (rem + 1) * (rem + 2) / 2;
+                    for (int v = 0; v <= rem && id0 < ctr->n_tuv; ++v, ++id0) {
+                        const double rp = R0[id0];
+                        const double rex = R0[d1 + r0 + v];
+                        const double rey = R0[d1 + r1 + v];
+                        const double rez = R0[d1 + r1 + v + 1];
+                        const double *row = hc + (aim_int)id0 * n_tot;
+                        for (int32_t im = 0; im < n_tot; ++im) {
+                            const double w = row[im];
+                            p_loc[im]  += w * rp;
+                            ex_loc[im] += w * rex;
+                            ey_loc[im] += w * rey;
+                            ez_loc[im] += w * rez;
+                        }
+                    }
+                }
+            }
+        } else {
+            int id0 = 0;
+            for (int deg = 0; deg <= Lc && id0 < ctr->n_tuv; ++deg) {
+                const int d1 = (deg + 1) * (deg + 2) * (deg + 3) / 6;
+                const int d2 = (deg + 2) * (deg + 3) * (deg + 4) / 6;
+                for (int rem = 0; rem <= deg && id0 < ctr->n_tuv; ++rem) {
+                    const int r0 = rem * (rem + 1) / 2;
+                    const int r1 = (rem + 1) * (rem + 2) / 2;
+                    const int r2 = (rem + 2) * (rem + 3) / 2;
+                    for (int v = 0; v <= rem && id0 < ctr->n_tuv; ++v, ++id0) {
+                        const double rp = R0[id0];
+                        const double rex = R0[d1 + r0 + v];
+                        const double rey = R0[d1 + r1 + v];
+                        const double rez = R0[d1 + r1 + v + 1];
+                        const double hxx = R0[d2 + r0 + v];
+                        const double hxy = R0[d2 + r1 + v];
+                        const double hxz = R0[d2 + r1 + v + 1];
+                        const double hyy = R0[d2 + r2 + v];
+                        const double hyz = R0[d2 + r2 + v + 1];
+                        const double hzz = R0[d2 + r2 + v + 2];
+                        const double *row = hc + (aim_int)id0 * n_tot;
+                        for (int32_t im = 0; im < n_tot; ++im) {
+                            const double w = row[im];
+                            p_loc[im]   += w * rp;
+                            ex_loc[im]  += w * rex;
+                            ey_loc[im]  += w * rey;
+                            ez_loc[im]  += w * rez;
+                            hxx_loc[im] += w * hxx;
+                            hxy_loc[im] += w * hxy;
+                            hxz_loc[im] += w * hxz;
+                            hyy_loc[im] += w * hyy;
+                            hyz_loc[im] += w * hyz;
+                            hzz_loc[im] += w * hzz;
+                        }
+                    }
+                }
             }
         }
     }
@@ -20977,7 +21530,8 @@ AIM_INTERNAL void aim_eval_maxwell_point(
     double *u_bie_p)
 {
     int32_t n_tot = 1 + wfn->n_xc_modes;
-    aim_eval_hermite_potentials_core(wfn, pt, 1, mode_scratch);
+    const int need_potential = (phi_tot_p != NULL || phi_e_p != NULL);
+    aim_eval_hermite_potentials_core(wfn, pt, 1, need_potential, mode_scratch);
     double *p_loc  = mode_scratch + 0 * n_tot;
     double *ex_loc = mode_scratch + 1 * n_tot;
     double *ey_loc = mode_scratch + 2 * n_tot;
@@ -21001,7 +21555,7 @@ AIM_INTERNAL void aim_eval_maxwell_point(
         double r = sqrt(r2);
         double inv_r3 = aim_wfn_nuclear_field_factor(wfn, c, r2, r);
         double ecx = dx * inv_r3, ecy = dy * inv_r3, ecz = dz * inv_r3;
-        phi_nuc += aim_wfn_nuclear_phi(wfn, c, r);
+        if (need_potential) phi_nuc += aim_wfn_nuclear_phi(wfn, c, r);
         En_x += ecx; En_y += ecy; En_z += ecz;
         if (aim_wfn_is_external_charge(wfn, c)) {
             pc_cross += 2.0 * (Epc_x * ecx + Epc_y * ecy + Epc_z * ecz);
@@ -21064,7 +21618,7 @@ AIM_INTERNAL int32_t aim_eval_maxwell_bie_energy_point(
         if (!isfinite(wfn->xc_lambdas[im])) return AIM_ERR_ARG;
     }
 
-    const int32_t rc = aim_eval_hermite_potentials_core(wfn, pt, 1, mode_scratch);
+    const int32_t rc = aim_eval_hermite_potentials_core(wfn, pt, 1, 0, mode_scratch);
     if (rc != AIM_OK) return rc;
     if (!aim_all_finite(mode_scratch, 4u * n_tot_size)) return AIM_ERR_RANGE;
 
@@ -21149,7 +21703,7 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_eval_maxwell_green_flux_point(
         if (!isfinite(wfn->xc_lambdas[im])) return AIM_ERR_ARG;
     }
 
-    int32_t rc = aim_eval_hermite_potentials_core(wfn, pt, 1, mode_scratch);
+    int32_t rc = aim_eval_hermite_potentials_core(wfn, pt, 1, 1, mode_scratch);
     if (rc != AIM_OK) return rc;
     for (size_t k = 0; k < n_scratch; ++k) {
         if (!isfinite(mode_scratch[k])) return AIM_ERR_RANGE;
@@ -21392,7 +21946,7 @@ AIM_INTERNAL void aim_eval_wfn_bie_potentials_point(
         return;
     }
 
-    (void)aim_eval_hermite_potentials_core(wfn, pt, 0, p_loc);
+    (void)aim_eval_hermite_potentials_core(wfn, pt, 0, 1, p_loc);
     double rho = 0.0;
     double phi_nuc = 0.0;
     for (int32_t c = 0; c < wfn->n_atoms; ++c) {
@@ -21533,7 +22087,7 @@ AIM_INTERNAL void aim_eval_wfn_bie_rho_vne_point(
 AIM_INTERNAL int32_t aim_eval_wfn_hermite_potentials_jet2(
     const aim_wfn *wfn, const double pt[3], double *mode_pot_field_hessian10)
 {
-    return aim_eval_hermite_potentials_core(wfn, pt, 2, mode_pot_field_hessian10);
+    return aim_eval_hermite_potentials_core(wfn, pt, 2, 1, mode_pot_field_hessian10);
 }
 
 static double aim_eval_jet2_scalar(const double *jet, int32_t n_tot, int32_t mode,
@@ -22890,8 +23444,17 @@ AIM_INTERNAL int32_t aim_eval_logdensity_ext(
     }
     for (int32_t mu = 0; mu < nao; ++mu) {
         /* Keep the four component sums in registers until the AO row is complete. */
+        const int32_t it_beg = wfn->ao_term_off[mu];
+        const int32_t it_end = wfn->ao_term_off[mu + 1];
+        if (it_end == it_beg + 1 && gauss[group[it_beg]] == 0.0) {
+            scratch[0u * (size_t)nao + (size_t)mu] = 0.0;
+            scratch[1u * (size_t)nao + (size_t)mu] = 0.0;
+            scratch[2u * (size_t)nao + (size_t)mu] = 0.0;
+            scratch[3u * (size_t)nao + (size_t)mu] = 0.0;
+            continue;
+        }
         double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        for (int32_t it = wfn->ao_term_off[mu]; it < wfn->ao_term_off[mu + 1]; ++it) {
+        for (int32_t it = it_beg; it < it_end; ++it) {
             const aim_prim_term *t = &wfn->terms[it];
             double decay = gauss[group[it]];
             if (decay == 0.0) continue;
@@ -22904,6 +23467,44 @@ AIM_INTERNAL int32_t aim_eval_logdensity_ext(
                 a1 += e * (0.0 - 2.0 * t->alpha * d[0]);
                 a2 += e * (0.0 - 2.0 * t->alpha * d[1]);
                 a3 += e * (0.0 - 2.0 * t->alpha * d[2]);
+                continue;
+            }
+            const int32_t lx = t->exp_xyz[0];
+            const int32_t ly = t->exp_xyz[1];
+            const int32_t lz = t->exp_xyz[2];
+            if ((lx | ly | lz) == 0) {
+                a0 += e;
+                a1 += e * (0.0 - 2.0 * t->alpha * d[0]);
+                a2 += e * (0.0 - 2.0 * t->alpha * d[1]);
+                a3 += e * (0.0 - 2.0 * t->alpha * d[2]);
+                continue;
+            }
+            if (lx >= 0 && ly >= 0 && lz >= 0 && lx + ly + lz == 1) {
+                if (lx == 1) {
+                    const double dv0 = 1.0 - 2.0 * t->alpha * d[0] * d[0];
+                    const double dv1 = 0.0 - 2.0 * t->alpha * d[1];
+                    const double dv2 = 0.0 - 2.0 * t->alpha * d[2];
+                    a0 += e * d[0];
+                    a1 += e * dv0;
+                    a2 += (e * d[0]) * dv1;
+                    a3 += (e * d[0]) * dv2;
+                } else if (ly == 1) {
+                    const double dv0 = 0.0 - 2.0 * t->alpha * d[0];
+                    const double dv1 = 1.0 - 2.0 * t->alpha * d[1] * d[1];
+                    const double dv2 = 0.0 - 2.0 * t->alpha * d[2];
+                    a0 += e * d[1];
+                    a1 += (e * dv0) * d[1];
+                    a2 += e * dv1;
+                    a3 += (e * d[1]) * dv2;
+                } else {
+                    const double dv0 = 0.0 - 2.0 * t->alpha * d[0];
+                    const double dv1 = 0.0 - 2.0 * t->alpha * d[1];
+                    const double dv2 = 1.0 - 2.0 * t->alpha * d[2] * d[2];
+                    a0 += e * d[2];
+                    a1 += (e * dv0) * d[2];
+                    a2 += (e * dv1) * d[2];
+                    a3 += e * dv2;
+                }
                 continue;
             }
             for (int k = 0; k < 3; ++k) aim_cartesian_factor(t->exp_xyz[k], t->alpha, d[k], &v[k], &dv[k]);
@@ -23452,6 +24053,8 @@ static int32_t aim_basin_integrate(aim_ctx *ctx, const aim_wfn *wfn, aim_basin_f
         if (ctx->guide.n_scratch > fd->n_scratch) fd->n_scratch = ctx->guide.n_scratch;
         guide_field = *fd;
         guide_field.guide = NULL;
+        guide_field.phi_fold = 0;
+        guide_field.symmetry_certified = 0;
         guide_field.user = &guide_user;
         guide_field.log_density = aim_guide_log_density;
         guide_field.log_hessian = aim_guide_log_hessian;
@@ -23554,6 +24157,13 @@ static int32_t aim_basin_integrate(aim_ctx *ctx, const aim_wfn *wfn, aim_basin_f
         if (!scratch) {
             status = AIM_ERR_NOMEM;
         } else if (aim_basin_owner(&in_unit, x, 3e-7, scratch, NULL, NULL, NULL) == fd->target) {
+            const double dx = nucleus[0] - fd->origin[0];
+            const double dy = nucleus[1] - fd->origin[1];
+            const double dz = nucleus[2] - fd->origin[2];
+            if (dx * dx + dy * dy + dz * dz > 4e-16) {
+                in_unit.phi_fold = 0;
+                in_unit.symmetry_certified = 0;
+            }
             for (int q = 0; q < 3; ++q) {
                 fd->origin[q] = nucleus[q];
                 in_unit.origin[q] = x[q];
@@ -23611,6 +24221,8 @@ static void aim_atom_from_accum(int32_t index, const double center[3], double Z,
     ar_out->lambda_loc = NAN;
 }
 
+static void aim_wfn_scalar_prepare_fold(aim_ctx *ctx, const aim_wfn *wfn, aim_basin_field *fd);
+
 static int32_t aim_integrate_atom_tol(
     aim_ctx *ctx,
     const aim_wfn *wfn,
@@ -23620,6 +24232,7 @@ static int32_t aim_integrate_atom_tol(
     double tol_E,
     int64_t max_rays,
     int32_t compute_bie,
+    int32_t allow_phi_fold,
     aim_atom_result *ar_out,
     aim_basin_report *rep_out)
 {
@@ -23640,6 +24253,10 @@ static int32_t aim_integrate_atom_tol(
     if (status == AIM_OK) {
         bad_balls = aim_basin_fit(wfn, &fd, att + 3 * wfn->n_atoms);
         if (bad_balls < 0) status = bad_balls;
+    }
+    if (status == AIM_OK && allow_phi_fold &&
+        (!ctx || aim_sym_mode(ctx) == AIM_SYM_MODE_AUTO) && wfn->n_atoms > 1) {
+        aim_wfn_scalar_prepare_fold(ctx, wfn, &fd);
     }
     if (status == AIM_OK) {
         status = aim_basin_integrate(ctx, wfn, &fd, NULL, 0.0, &tol, max_rays,
@@ -23689,7 +24306,7 @@ AIM_INTERNAL int32_t aim_integrate_single_atom(
     const int64_t use_max_rays = aim_ctx_param_is_set_key(ctx, "basin.max_rays")
         ? aim_ctx_param_i64_or(ctx, "basin.max_rays", AIM_BASIN_MAX_RAYS) : AIM_BASIN_MAX_RAYS;
     int32_t rc = aim_integrate_atom_tol(ctx, wfn, a_idx, tol_n, tol_l,
-                                        tol_e, use_max_rays, compute_bie, ar_out, &rep);
+                                        tol_e, use_max_rays, compute_bie, 0, ar_out, &rep);
     if (rc == AIM_OK && !rep.converged) rc = AIM_ERR_CONVERGE;
     return rc;
 }
@@ -23718,7 +24335,7 @@ int32_t aim_integrate_atom_adaptive(
     double tol_L = aim_ctx_param_is_set_key(ctx, "basin.laplacian_tol")
         ? aim_ctx_param_f64_or(ctx, "basin.laplacian_tol", def_tol_L) : def_tol_L;
     return aim_integrate_atom_tol(ctx, wfn, atom, use_tol_N, tol_L, use_tol_E, use_max_rays,
-                                  compute_bie, atom_out, report_out);
+                                  compute_bie, 0, atom_out, report_out);
 }
 
 #define AIM_NUCLEAR_MAXIMUM_RADIUS 0.3 /* bohr */
@@ -24220,16 +24837,202 @@ static int aim_wfn_regional_op_sentinel(
     return 1;
 }
 
-static int32_t aim_wfn_regional_prepare_fold(
+static int aim_wfn_scalar_fixes_point(const aim_sym_group *group, const aim_sym_op *op, const double point[3])
+{
+    double image[3], r2 = 0.0;
+    aim_sym_apply_point(op, group->com, point, image);
+    for (int32_t q = 0; q < 3; ++q) {
+        const double d = image[q] - point[q];
+        r2 += d * d;
+    }
+    return isfinite(r2) && r2 <= 4e-16;
+}
+
+static int aim_wfn_scalar_op_sentinel(
+    const aim_sym_group *group, const aim_basin_field *fd, const aim_wfn *wfn,
+    int32_t op_index, double *scratch)
+{
+    static const double probes[7][3] = {
+        {0.17, 0.08, 0.04}, {-0.11, 0.19, 0.06}, {0.09, -0.07, 0.23},
+        {0.71, 0.24, -0.18}, {-0.43, -0.53, 0.42}, {1.17, -0.85, 1.54},
+        {3.17, 4.71, -2.33}
+    };
+    const aim_sym_op *op = &group->ops[op_index];
+    const double unit = aim_basin_unit(wfn, fd->n_attr, fd->attr_xyz);
+    const double scale = unit < 1.0 ? unit : 1.0;
+    aim_basin_view *view = unit < 1.0 ? aim_basin_view_create(fd, unit) : NULL;
+    const aim_basin_field *owner_fd = view ? aim_basin_view_field(view) : fd;
+    if (unit < 1.0 && !view) return 0;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]) && ok; ++i) {
+        double x[3], y[3], sa[4] = {0.0}, sb[4] = {0.0};
+        for (int32_t q = 0; q < 3; ++q) x[q] = fd->origin[q] + scale * probes[i][q];
+        aim_sym_apply_point(op, group->com, x, y);
+        aim_wfn_sample(fd->user, x, scratch, sa);
+        aim_wfn_sample(fd->user, y, scratch, sb);
+        for (int32_t q = 0; q < 4; ++q) {
+            if (!isfinite(sa[q]) || !isfinite(sb[q]) ||
+                fabs(sa[q] - sb[q]) > 2e-8 * fmax(1.0, fmax(fabs(sa[q]), fabs(sb[q])))) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) break;
+        const double sx[3] = {x[0] / unit, x[1] / unit, x[2] / unit};
+        const double sy[3] = {y[0] / unit, y[1] / unit, y[2] / unit};
+        int ul_x = 0, cap_x = 0, ul_y = 0, cap_y = 0;
+        const int32_t ox = aim_basin_owner(owner_fd, sx, 3e-7, scratch, NULL, &ul_x, &cap_x);
+        const int32_t oy = aim_basin_owner(owner_fd, sy, 3e-7, scratch, NULL, &ul_y, &cap_y);
+        if (!cap_x || !cap_y || ul_x || ul_y || (ox == fd->target) != (oy == fd->target)) {
+            ok = 0;
+        }
+    }
+    aim_basin_view_destroy(view);
+    return ok;
+}
+
+static int32_t aim_wfn_scalar_prepare_fold_mode(
+    const aim_sym_group *group, const aim_wfn *wfn, aim_basin_field *fd, int32_t allow_mirror)
+{
+    fd->phi_fold = 1;
+    fd->symmetry_certified = 0;
+    memset(fd->ray_frame, 0, sizeof(fd->ray_frame));
+    memset(fd->dipole_projector, 0, sizeof(fd->dipole_projector));
+    if (!group || group->n_ops < 2 || group->n_ops > AIM_SYM_MAX_OPS || !group->ops) return 1;
+    aim_sym_site_wedge wedge = {0};
+    if (aim_sym_build_site_wedge(group, fd->target, fd->origin, &wedge) != AIM_OK) {
+        aim_sym_site_wedge_free(&wedge);
+        return 1;
+    }
+    const double *e1 = &wedge.frame[0], *e2 = &wedge.frame[3], *pole = &wedge.frame[6];
+    const int32_t use_phi_mirror = allow_mirror && wedge.mirror_phi;
+    if (use_phi_mirror) {
+        const int32_t expected_fold = 2 * wedge.n_fold_phi;
+        if (!wedge.has_wedge_sector || expected_fold < 2 || expected_fold > AIM_FLOW_WEDGE_MAX_OPS ||
+            fabs(wedge.phi_min) > 2e-8 ||
+            fabs((wedge.phi_max - wedge.phi_min) - 2.0 * AIM_PI / (double)expected_fold) > 2e-8) goto done;
+    }
+    int32_t op_index[AIM_SYM_MAX_OPS], n_ops = 0, n_rot_ops = 0, n_mirror_ops = 0;
+    double op_angle[AIM_SYM_MAX_OPS];
+    uint8_t op_mirror[AIM_SYM_MAX_OPS];
+    uint8_t rot_used[AIM_SYM_MAX_OPS] = {0};
+    uint8_t mirror_used[AIM_SYM_MAX_OPS] = {0};
+    for (int32_t k = 0; k < wedge.n_stab_ops; ++k) {
+        const int32_t i = wedge.stab_op_indices[k];
+        const aim_sym_op *op = &group->ops[i];
+        double local[9], translation2 = 0.0;
+        for (int32_t q = 0; q < 3; ++q) translation2 += op->t[q] * op->t[q];
+        if (translation2 > 1e-20) continue;
+        const double *frame[3] = {e1, e2, pole};
+        for (int32_t a = 0; a < 3; ++a) {
+            for (int32_t b = 0; b < 3; ++b) {
+                double image[3], dot = 0.0;
+                aim_sym_apply_vec(op, frame[b], image);
+                for (int32_t q = 0; q < 3; ++q) dot += frame[a][q] * image[q];
+                local[3 * a + b] = dot;
+            }
+        }
+        if (fabs(local[2]) > 2e-8 || fabs(local[5]) > 2e-8 || fabs(local[6]) > 2e-8 ||
+            fabs(local[7]) > 2e-8 || fabs(local[8] - 1.0) > 2e-8) continue;
+        const double det2 = local[0] * local[4] - local[1] * local[3];
+        const int32_t is_rotation = op->det > 0.0 && fabs(det2 - 1.0) <= 2e-8 &&
+                                    fabs(local[0] - local[4]) <= 2e-8 && fabs(local[1] + local[3]) <= 2e-8;
+        const int32_t is_phi_mirror = use_phi_mirror && op->det < 0.0 && fabs(det2 + 1.0) <= 2e-8 &&
+                                      fabs(local[0] + local[4]) <= 2e-8 && fabs(local[1] - local[3]) <= 2e-8;
+        if (!is_rotation && !is_phi_mirror) continue;
+        if (!aim_wfn_scalar_fixes_point(group, op, fd->origin)) continue;
+        if (!aim_wfn_scalar_fixes_point(group, op, fd->attr_xyz + 3u * (size_t)fd->target)) continue;
+        double angle = atan2(local[3], local[0]);
+        if (angle < 0.0) angle += 2.0 * AIM_PI;
+        if (n_ops >= AIM_SYM_MAX_OPS || !isfinite(angle)) goto done;
+        op_index[n_ops] = i;
+        op_angle[n_ops] = angle;
+        op_mirror[n_ops] = (uint8_t)(is_phi_mirror != 0);
+        ++n_ops;
+        if (is_phi_mirror) ++n_mirror_ops;
+        else ++n_rot_ops;
+    }
+    const int32_t n_rot = use_phi_mirror ? wedge.n_fold_phi : n_rot_ops;
+    const int32_t fold = n_rot * (use_phi_mirror ? 2 : 1);
+    if (fold < 2 || fold > AIM_FLOW_WEDGE_MAX_OPS || n_rot < 1 || n_rot_ops != n_rot ||
+        n_mirror_ops != (use_phi_mirror ? n_rot : 0) || n_ops != fold) goto done;
+    for (int32_t k = 0; k < n_ops; ++k) {
+        const double angle = op_angle[k];
+        const int32_t slot = (int32_t)lround(angle * (double)n_rot / (2.0 * AIM_PI)) % n_rot;
+        if (slot < 0 || slot >= n_rot ||
+            fabs(remainder(angle - 2.0 * AIM_PI * (double)slot / (double)n_rot, 2.0 * AIM_PI)) > 2e-8) goto done;
+        if (op_mirror[k]) {
+            if (mirror_used[slot]) goto done;
+            mirror_used[slot] = 1;
+        } else {
+            if (rot_used[slot]) goto done;
+            rot_used[slot] = 1;
+        }
+    }
+    if (use_phi_mirror && !mirror_used[0]) goto done;
+    for (int32_t k = 0; k < n_rot; ++k)
+        if (!rot_used[k] || (use_phi_mirror && !mirror_used[k])) goto done;
+
+    double average[9] = {0.0};
+    for (int32_t k = 0; k < n_ops; ++k) {
+        const double *rotation = group->ops[op_index[k]].R;
+        for (int32_t q = 0; q < 9; ++q) average[q] += rotation[q] / (double)fold;
+    }
+    for (int32_t i = 0; i < 3; ++i) {
+        double pole_image = 0.0;
+        for (int32_t j = 0; j < 3; ++j) pole_image += average[3 * i + j] * pole[j];
+        if (!isfinite(pole_image) || fabs(pole_image - pole[i]) > 2e-8) goto done;
+        for (int32_t j = 0; j < 3; ++j) {
+            double projected = 0.0;
+            for (int32_t q = 0; q < 3; ++q) projected += average[3 * i + q] * average[3 * q + j];
+            if (!isfinite(average[3 * i + j]) ||
+                fabs(average[3 * i + j] - average[3 * j + i]) > 2e-8 ||
+                fabs(projected - average[3 * i + j]) > 2e-8) goto done;
+        }
+    }
+    double *scratch = (double *)malloc((size_t)(fd->n_scratch > 0 ? fd->n_scratch : 1) * sizeof(*scratch));
+    if (!scratch) goto done;
+    int invariant = 1;
+    for (int32_t k = 0; invariant && k < n_ops; ++k) {
+        if (!group->ops[op_index[k]].is_identity &&
+            !aim_wfn_scalar_op_sentinel(group, fd, wfn, op_index[k], scratch))
+            invariant = 0;
+    }
+    free(scratch);
+    if (invariant) {
+        fd->phi_fold = fold;
+        fd->symmetry_certified = 1;
+        memcpy(fd->ray_frame, wedge.frame, sizeof(fd->ray_frame));
+        memcpy(fd->dipole_projector, average, sizeof(fd->dipole_projector));
+    }
+done:
+    aim_sym_site_wedge_free(&wedge);
+    return fd->phi_fold;
+}
+
+static void aim_wfn_scalar_prepare_fold(aim_ctx *ctx, const aim_wfn *wfn, aim_basin_field *fd)
+{
+    aim_sym_group group;
+    memset(&group, 0, sizeof(group));
+    if (aim_sym_get_wfn(ctx, wfn, &group) != AIM_OK || group.n_ops < 2) {
+        aim_sym_group_free(&group);
+        return;
+    }
+    if (aim_wfn_scalar_prepare_fold_mode(&group, wfn, fd, 1) <= 1)
+        (void)aim_wfn_scalar_prepare_fold_mode(&group, wfn, fd, 0);
+    aim_sym_group_free(&group);
+}
+
+static int32_t aim_wfn_regional_prepare_fold_mode(
     const aim_sym_group *group, const aim_basin_field *field, aim_wfn_regional_sampler *sampler,
-    aim_basin_channel_field *channels)
+    aim_basin_channel_field *channels, int32_t allow_mirror)
 {
     channels->phi_fold = 1;
     channels->symmetry_certified = channels->channels_invariant = 0;
     sampler->project_dipole = 0;
     memset(sampler->dipole_projector, 0, sizeof(sampler->dipole_projector));
     memset(channels->dipole_projector, 0, sizeof(channels->dipole_projector));
-    if (!group || group->n_ops < 2 || !group->ops) return 1;
+    if (!group || group->n_ops < 2 || group->n_ops > AIM_SYM_MAX_OPS || !group->ops) return 1;
     const aim_wfn_regional_origin *origin = &sampler->origins[sampler->origin_slot];
     const double *origin_xyz = sampler->rows[origin->row].center;
     aim_sym_site_wedge wedge = {0};
@@ -24237,93 +25040,171 @@ static int32_t aim_wfn_regional_prepare_fold(
         aim_sym_site_wedge_free(&wedge);
         return 1;
     }
-    double *scratch = (double *)malloc((size_t)sampler->n_scratch * sizeof(*scratch));
-    if (!scratch) {
-        aim_sym_site_wedge_free(&wedge);
-        return 1;
-    }
-
-    int32_t n_stabilizer = 0;
-    double projector[9] = {0.0};
-    int all_sentinels_pass = 1;
-    for (int32_t k = 0; k < wedge.n_stab_ops; ++k) {
-        const int32_t op_index = wedge.stab_op_indices[k];
-        if (!aim_wfn_regional_op_preserves_partition(group, field, sampler, op_index)) continue;
-        if (!group->ops[op_index].is_identity &&
-            !aim_wfn_regional_op_sentinel(group, field, sampler, op_index, scratch)) {
-            all_sentinels_pass = 0;
-            break;
-        }
-        for (int32_t q = 0; q < 9; ++q) projector[q] += group->ops[op_index].R[q];
-        ++n_stabilizer;
-    }
-    free(scratch);
-    if (!all_sentinels_pass || n_stabilizer <= 1) {
-        aim_sym_site_wedge_free(&wedge);
-        return 1;
-    }
-    for (int32_t q = 0; q < 9; ++q) projector[q] /= (double)n_stabilizer;
-    for (int32_t i = 0; i < 3; ++i) {
-        for (int32_t j = 0; j < 3; ++j) {
-            double square = 0.0;
-            for (int32_t q = 0; q < 3; ++q) square += projector[3 * i + q] * projector[3 * q + j];
-            if (!isfinite(projector[3 * i + j]) ||
-                fabs(projector[3 * i + j] - projector[3 * j + i]) > 2e-8 ||
-                fabs(square - projector[3 * i + j]) > 2e-8) {
-                aim_sym_site_wedge_free(&wedge);
-                return 1;
-            }
-        }
-    }
-
-    sampler->project_dipole = 1;
-    memcpy(sampler->dipole_projector, projector, sizeof(projector));
-    memcpy(channels->dipole_projector, projector, sizeof(projector));
-    const int32_t n_rot = wedge.n_fold_phi;
-    if (n_rot > 1 && n_rot <= AIM_FLOW_WEDGE_MAX_OPS) {
-        uint8_t rot_used[AIM_FLOW_WEDGE_MAX_OPS] = {0};
-        int32_t n_rot_ops = 0;
-        for (int32_t k = 0; k < wedge.n_stab_ops; ++k) {
-            const int32_t op_index = wedge.stab_op_indices[k];
-            if (!aim_wfn_regional_op_preserves_partition(group, field, sampler, op_index)) continue;
-            const aim_sym_op *op = &group->ops[op_index];
-            if (op->det <= 0.0) continue;
-            const double *frame[3] = {&wedge.frame[0], &wedge.frame[3], &wedge.frame[6]};
-            double local[9];
-            for (int32_t a = 0; a < 3; ++a) {
-                for (int32_t b = 0; b < 3; ++b) {
-                    double image[3], dot = 0.0;
-                    aim_sym_apply_vec(op, frame[b], image);
-                    for (int32_t q = 0; q < 3; ++q) dot += frame[a][q] * image[q];
-                    local[3 * a + b] = dot;
+    if (allow_mirror && wedge.n_fold_phi == 1 && !wedge.mirror_phi && wedge.mirror_z) {
+        double n_mir[3] = {wedge.frame[6], wedge.frame[7], wedge.frame[8]};
+        const double n_norm = aim_hypot3(n_mir[0], n_mir[1], n_mir[2]);
+        if (n_norm > 0.5) {
+            for (int q = 0; q < 3; ++q) n_mir[q] /= n_norm;
+            double best_d2 = DBL_MAX;
+            double v[3] = {0.0, 0.0, 0.0};
+            for (int32_t b = 0; b < field->n_attr; ++b) {
+                if (b == field->target) continue;
+                const double dx = field->attr_xyz[3 * b + 0] - origin_xyz[0];
+                const double dy = field->attr_xyz[3 * b + 1] - origin_xyz[1];
+                const double dz = field->attr_xyz[3 * b + 2] - origin_xyz[2];
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > 1e-12 && d2 < best_d2) {
+                    const double dot = dx * n_mir[0] + dy * n_mir[1] + dz * n_mir[2];
+                    const double px = dx - dot * n_mir[0];
+                    const double py = dy - dot * n_mir[1];
+                    const double pz = dz - dot * n_mir[2];
+                    if (aim_hypot3(px, py, pz) > 1e-6) {
+                        best_d2 = d2;
+                        v[0] = px; v[1] = py; v[2] = pz;
+                    }
                 }
             }
-            if (fabs(local[2]) > 2e-8 || fabs(local[5]) > 2e-8 || fabs(local[6]) > 2e-8 ||
-                fabs(local[7]) > 2e-8 || fabs(local[8] - 1.0) > 2e-8) continue;
-            const double det2 = local[0] * local[4] - local[1] * local[3];
-            if (fabs(det2 - 1.0) > 2e-8 || fabs(local[0] - local[4]) > 2e-8 ||
-                fabs(local[1] + local[3]) > 2e-8) continue;
-            double angle = atan2(local[3], local[0]);
-            if (angle < 0.0) angle += 2.0 * AIM_PI;
-            const int32_t slot = (int32_t)lround(angle * (double)n_rot / (2.0 * AIM_PI)) % n_rot;
-            if (slot < 0 || slot >= n_rot ||
-                fabs(remainder(angle - 2.0 * AIM_PI * slot / n_rot, 2.0 * AIM_PI)) > 2e-8 || rot_used[slot]) {
-                n_rot_ops = -1;
-                break;
+            if (best_d2 == DBL_MAX) {
+                const double dot = wedge.frame[0] * n_mir[0] + wedge.frame[1] * n_mir[1] +
+                                   wedge.frame[2] * n_mir[2];
+                v[0] = wedge.frame[0] - dot * n_mir[0];
+                v[1] = wedge.frame[1] - dot * n_mir[1];
+                v[2] = wedge.frame[2] - dot * n_mir[2];
             }
-            rot_used[slot] = 1;
-            ++n_rot_ops;
-        }
-        int complete = n_rot_ops == n_rot;
-        for (int32_t slot = 0; complete && slot < n_rot; ++slot) if (!rot_used[slot]) complete = 0;
-        if (complete) {
-            channels->phi_fold = n_rot;
-            channels->symmetry_certified = channels->channels_invariant = 1;
-            memcpy(channels->ray_frame, wedge.frame, sizeof(channels->ray_frame));
+            const double p_norm = aim_hypot3(v[0], v[1], v[2]);
+            if (p_norm > 1e-6) {
+                const double pole_cs[3] = {v[0] / p_norm, v[1] / p_norm, v[2] / p_norm};
+                const double e2_cs[3] = {n_mir[0], n_mir[1], n_mir[2]};
+                const double e1_cs[3] = {
+                    e2_cs[1] * pole_cs[2] - e2_cs[2] * pole_cs[1],
+                    e2_cs[2] * pole_cs[0] - e2_cs[0] * pole_cs[2],
+                    e2_cs[0] * pole_cs[1] - e2_cs[1] * pole_cs[0]
+                };
+                memcpy(&wedge.frame[0], e1_cs, sizeof(e1_cs));
+                memcpy(&wedge.frame[3], e2_cs, sizeof(e2_cs));
+                memcpy(&wedge.frame[6], pole_cs, sizeof(pole_cs));
+                wedge.mirror_phi = 1;
+                wedge.mirror_z = 0;
+                wedge.has_wedge_sector = 1;
+                wedge.phi_min = 0.0;
+                wedge.phi_max = AIM_PI;
+            }
         }
     }
+    const double *e1 = &wedge.frame[0], *e2 = &wedge.frame[3], *pole = &wedge.frame[6];
+    const int32_t use_phi_mirror = allow_mirror && wedge.mirror_phi;
+    if (use_phi_mirror) {
+        const int32_t expected_fold = 2 * wedge.n_fold_phi;
+        if (!wedge.has_wedge_sector || expected_fold < 2 || expected_fold > AIM_FLOW_WEDGE_MAX_OPS ||
+            fabs(wedge.phi_min) > 2e-8 ||
+            fabs((wedge.phi_max - wedge.phi_min) - 2.0 * AIM_PI / (double)expected_fold) > 2e-8) goto done;
+    }
+    int32_t op_index[AIM_SYM_MAX_OPS], n_ops = 0, n_rot_ops = 0, n_mirror_ops = 0;
+    double op_angle[AIM_SYM_MAX_OPS];
+    uint8_t op_mirror[AIM_SYM_MAX_OPS];
+    uint8_t rot_used[AIM_SYM_MAX_OPS] = {0};
+    uint8_t mirror_used[AIM_SYM_MAX_OPS] = {0};
+    for (int32_t k = 0; k < wedge.n_stab_ops; ++k) {
+        const int32_t i = wedge.stab_op_indices[k];
+        if (!aim_wfn_regional_op_preserves_partition(group, field, sampler, i)) continue;
+        const aim_sym_op *op = &group->ops[i];
+        double local[9], translation2 = 0.0;
+        for (int32_t q = 0; q < 3; ++q) translation2 += op->t[q] * op->t[q];
+        if (translation2 > 1e-20) continue;
+        const double *frame[3] = {e1, e2, pole};
+        for (int32_t a = 0; a < 3; ++a) {
+            for (int32_t b = 0; b < 3; ++b) {
+                double image[3], dot = 0.0;
+                aim_sym_apply_vec(op, frame[b], image);
+                for (int32_t q = 0; q < 3; ++q) dot += frame[a][q] * image[q];
+                local[3 * a + b] = dot;
+            }
+        }
+        if (fabs(local[2]) > 2e-8 || fabs(local[5]) > 2e-8 || fabs(local[6]) > 2e-8 ||
+            fabs(local[7]) > 2e-8 || fabs(local[8] - 1.0) > 2e-8) continue;
+        const double det2 = local[0] * local[4] - local[1] * local[3];
+        const int32_t is_rotation = op->det > 0.0 && fabs(det2 - 1.0) <= 2e-8 &&
+                                    fabs(local[0] - local[4]) <= 2e-8 && fabs(local[1] + local[3]) <= 2e-8;
+        const int32_t is_phi_mirror = use_phi_mirror && op->det < 0.0 && fabs(det2 + 1.0) <= 2e-8 &&
+                                      fabs(local[0] + local[4]) <= 2e-8 && fabs(local[1] - local[3]) <= 2e-8;
+        if (!is_rotation && !is_phi_mirror) continue;
+        double angle = atan2(local[3], local[0]);
+        if (angle < 0.0) angle += 2.0 * AIM_PI;
+        if (n_ops >= AIM_SYM_MAX_OPS || !isfinite(angle)) goto done;
+        op_index[n_ops] = i;
+        op_angle[n_ops] = angle;
+        op_mirror[n_ops] = (uint8_t)(is_phi_mirror != 0);
+        ++n_ops;
+        if (is_phi_mirror) ++n_mirror_ops;
+        else ++n_rot_ops;
+    }
+    const int32_t n_rot = use_phi_mirror ? wedge.n_fold_phi : n_rot_ops;
+    const int32_t fold = n_rot * (use_phi_mirror ? 2 : 1);
+    if (fold < 2 || fold > AIM_FLOW_WEDGE_MAX_OPS || n_rot < 1 || n_rot_ops != n_rot ||
+        n_mirror_ops != (use_phi_mirror ? n_rot : 0) || n_ops != fold) goto done;
+    for (int32_t k = 0; k < n_ops; ++k) {
+        const double angle = op_angle[k];
+        const int32_t slot = (int32_t)lround(angle * (double)n_rot / (2.0 * AIM_PI)) % n_rot;
+        if (slot < 0 || slot >= n_rot ||
+            fabs(remainder(angle - 2.0 * AIM_PI * (double)slot / (double)n_rot, 2.0 * AIM_PI)) > 2e-8) goto done;
+        if (op_mirror[k]) {
+            if (mirror_used[slot]) goto done;
+            mirror_used[slot] = 1;
+        } else {
+            if (rot_used[slot]) goto done;
+            rot_used[slot] = 1;
+        }
+    }
+    if (use_phi_mirror && !mirror_used[0]) goto done;
+    for (int32_t k = 0; k < n_rot; ++k)
+        if (!rot_used[k] || (use_phi_mirror && !mirror_used[k])) goto done;
+
+    double average[9] = {0.0};
+    for (int32_t k = 0; k < n_ops; ++k) {
+        const double *rotation = group->ops[op_index[k]].R;
+        for (int32_t q = 0; q < 9; ++q) average[q] += rotation[q] / (double)fold;
+    }
+    for (int32_t i = 0; i < 3; ++i) {
+        double pole_image = 0.0;
+        for (int32_t j = 0; j < 3; ++j) pole_image += average[3 * i + j] * pole[j];
+        if (!isfinite(pole_image) || fabs(pole_image - pole[i]) > 2e-8) goto done;
+        for (int32_t j = 0; j < 3; ++j) {
+            double projected = 0.0;
+            for (int32_t q = 0; q < 3; ++q) projected += average[3 * i + q] * average[3 * q + j];
+            if (!isfinite(average[3 * i + j]) ||
+                fabs(average[3 * i + j] - average[3 * j + i]) > 2e-8 ||
+                fabs(projected - average[3 * i + j]) > 2e-8) goto done;
+        }
+    }
+    double *scratch = (double *)malloc((size_t)sampler->n_scratch * sizeof(*scratch));
+    if (!scratch) goto done;
+    int invariant = 1;
+    for (int32_t k = 0; invariant && k < n_ops; ++k) {
+        if (!group->ops[op_index[k]].is_identity &&
+            !aim_wfn_regional_op_sentinel(group, field, sampler, op_index[k], scratch))
+            invariant = 0;
+    }
+    free(scratch);
+    if (invariant) {
+        channels->phi_fold = fold;
+        channels->symmetry_certified = channels->channels_invariant = 1;
+        sampler->project_dipole = 1;
+        memcpy(sampler->dipole_projector, average, sizeof(average));
+        memcpy(channels->dipole_projector, average, sizeof(average));
+        memcpy(channels->ray_frame, wedge.frame, sizeof(channels->ray_frame));
+    }
+done:
     aim_sym_site_wedge_free(&wedge);
     return channels->phi_fold;
+}
+
+static int32_t aim_wfn_regional_prepare_fold(
+    const aim_sym_group *group, const aim_basin_field *field, aim_wfn_regional_sampler *sampler,
+    aim_basin_channel_field *channels)
+{
+    const int32_t fold = aim_wfn_regional_prepare_fold_mode(group, field, sampler, channels, 1);
+    if (fold > 1) return fold;
+    return aim_wfn_regional_prepare_fold_mode(group, field, sampler, channels, 0);
 }
 
 /* Build a finite cyclic stabilizer for a shared owner-labelled ray origin. Each operation maps attractor owners and
@@ -24340,8 +25221,8 @@ static int32_t aim_wfn_regional_prepare_owner_identity(
     memset(frame_out, 0, 9u * sizeof(*frame_out));
     const int32_t nattr = sampler->n_owner_attrs;
     if ((size_t)nattr > SIZE_MAX / sizeof(int32_t)) return AIM_ERR_RANGE;
-    int32_t *permutation = (int32_t *)malloc((size_t)nattr * sizeof(*permutation));
-    double *rotation = (double *)malloc(9u * sizeof(*rotation));
+    int32_t *permutation = (int32_t *)calloc((size_t)nattr, sizeof(*permutation));
+    double *rotation = (double *)calloc(9u, sizeof(*rotation));
     if (!permutation || !rotation) {
         free(permutation);
         free(rotation);
@@ -25502,6 +26383,12 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_integrate_wfn_regional_adaptive(
         return AIM_ERR_ARG;
     double *theta_population_error_by_row = NULL;
     double *phi_population_error_by_row = NULL;
+    int32_t *rep = NULL;
+    int32_t *rep_op = NULL;
+    uint8_t *row_converged = NULL;
+    aim_sym_group orb_group = {0};
+    aim_sym_orbits orb = {0};
+    int have_orb_group = 0;
     if (wfn->pair_unavailable || wfn->wfx_is_spinor || wfn->n_edf != 0 || wfn->xc_trunc_residual != 0.0)
         return AIM_ERR_UNSUPPORTED;
     const double use_tol_N = aim_basin_effective_population_tolerance(ctx, tol_N);
@@ -25721,8 +26608,92 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_integrate_wfn_regional_adaptive(
             radial_error_E_out, angular_error_E_out, theta_population_error_by_row,
             phi_population_error_by_row, &diagnostics, &sum_population, &sum_energy,
             &sum_population_error, &sum_energy_error, n_basins_out);
-    } else
+    } else {
+        rep = (int32_t *)malloc((size_t)nattr * sizeof(*rep));
+        rep_op = (int32_t *)malloc((size_t)nattr * sizeof(*rep_op));
+        row_converged = (uint8_t *)calloc((size_t)n_rows, sizeof(*row_converged));
+        if (!rep || !rep_op || !row_converged) {
+            status = AIM_ERR_NOMEM;
+            goto regional_done;
+        }
+        for (int32_t k = 0; k < nattr; ++k) {
+            rep[k] = k;
+            rep_op[k] = -1;
+        }
+        if (symmetry && symmetry->n_ops > 1 && (!ctx || aim_sym_mode(ctx) != AIM_SYM_MODE_OFF) &&
+            aim_sym_group_copy(symmetry, &orb_group) == AIM_OK) {
+            have_orb_group = 1;
+            if (aim_sym_group_filter_sites(ctx, &orb_group, nattr, attr_xyz,
+                                           "scalar regional attractors") == AIM_OK &&
+                orb_group.n_ops > 1 &&
+                aim_sym_build_orbits(&orb_group, nattr, attr_xyz, 0.0, &orb) == AIM_OK &&
+                orb.site_rep && orb.site_rep_op) {
+                double *sent_scratch = (double *)malloc(
+                    (size_t)(partition.field.n_scratch > 0 ? partition.field.n_scratch : 1) * sizeof(*sent_scratch));
+                aim_wfn_regional_sampler sent_sampler = {0};
+                sent_sampler.wfn = wfn;
+                if (sent_scratch) {
+                    static const double probes[7][3] = {
+                        {0.17, 0.08, 0.04}, {-0.11, 0.19, 0.06}, {0.09, -0.07, 0.23},
+                        {0.71, 0.24, -0.18}, {-0.43, -0.53, 0.42}, {1.17, -0.85, 1.54},
+                        {3.17, 4.71, -2.33}
+                    };
+                    for (int32_t k = 0; k < nattr; ++k) {
+                        const int32_t r = orb.site_rep[k];
+                        const int32_t op_idx = orb.site_rep_op[k];
+                        if (r == k || r < 0 || r >= nattr || op_idx < 0 || op_idx >= orb_group.n_ops) continue;
+                        const int32_t row_r = row_of_attr[r], row_k = row_of_attr[k];
+                        if (row_r == row_k ||
+                            atoms_out[row_r].nuclear_charge != atoms_out[row_k].nuclear_charge ||
+                            (atoms_out[row_r].atom_index < 0) != (atoms_out[row_k].atom_index < 0)) continue;
+                        const aim_sym_op *op = &orb_group.ops[op_idx];
+                        if (!op->atom_perm || orb_group.n_atoms != nat) continue;
+                        int host_ok = 1;
+                        for (int32_t a = 0; a < nat; ++a) {
+                            const int32_t b = op->atom_perm[a];
+                            if (b < 0 || b >= nat) { host_ok = 0; break; }
+                            const int in_r = (a == row_r || atoms_out[a].host_basin == row_r + 1);
+                            const int in_k = (b == row_k || atoms_out[b].host_basin == row_k + 1);
+                            if (in_r != in_k) { host_ok = 0; break; }
+                        }
+                        if (!host_ok) continue;
+                        int sent_ok = 1;
+                        for (size_t pi = 0; pi < sizeof(probes) / sizeof(probes[0]) && sent_ok; ++pi) {
+                            double x[3], y[3], va[4], vb[4];
+                            for (int32_t q = 0; q < 3; ++q) x[q] = atoms_out[row_r].center[q] + probes[pi][q];
+                            aim_sym_apply_point(op, orb_group.com, x, y);
+                            if (aim_wfn_regional_field_point(&sent_sampler, x, sent_scratch, va) != AIM_OK ||
+                                aim_wfn_regional_field_point(&sent_sampler, y, sent_scratch, vb) != AIM_OK) {
+                                sent_ok = 0;
+                                break;
+                            }
+                            for (int32_t q = 0; q < 4; ++q) {
+                                if (fabs(va[q] - vb[q]) > 2e-8 * fmax(1.0, fmax(fabs(va[q]), fabs(vb[q])))) {
+                                    sent_ok = 0;
+                                    break;
+                                }
+                            }
+                            if (!sent_ok) break;
+                            int32_t ox = -1, oy = -1;
+                            if (aim_wfn_regional_owner(&partition.field, x, sent_scratch, &ox) != AIM_OK ||
+                                aim_wfn_regional_owner(&partition.field, y, sent_scratch, &oy) != AIM_OK ||
+                                (ox == r) != (oy == k)) {
+                                sent_ok = 0;
+                            }
+                        }
+                        if (sent_ok) {
+                            rep[k] = r;
+                            rep_op[k] = op_idx;
+                        }
+                    }
+                    free(sent_scratch);
+                }
+            }
+        }
+    }
+    if (shared_origin_owner < 0)
     for (int32_t k = 0; k < nattr; ++k) {
+        if (rep[k] != k) continue;
         const int32_t row = row_of_attr[k];
         int32_t n_origins = 1;
         for (int32_t a = 0; a < nat; ++a) if (atoms_out[a].host_basin == row + 1) ++n_origins;
@@ -26005,8 +26976,50 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_integrate_wfn_regional_adaptive(
                 radial_error_E_out[row] + angular_error_E_out[row], region_tol_E);
             status = AIM_ERR_CONVERGE;
         }
+        if (row_converged) row_converged[row] = (uint8_t)(region_converged != 0);
         *n_basins_out = n_rows;
         if (status != AIM_OK && status != AIM_ERR_CONVERGE) goto regional_done;
+    }
+    if (shared_origin_owner < 0) {
+        for (int32_t k = 0; k < nattr; ++k) {
+            if (rep[k] == k) continue;
+            const int32_t r = rep[k];
+            const int32_t row_r = row_of_attr[r];
+            const int32_t row_k = row_of_attr[k];
+            const int32_t saved_atom = atoms_out[row_k].atom_index;
+            const int32_t saved_host = atoms_out[row_k].host_basin;
+            const double saved_Z = atoms_out[row_k].nuclear_charge;
+            double saved_center[3];
+            memcpy(saved_center, atoms_out[row_k].center, sizeof(saved_center));
+            atoms_out[row_k] = atoms_out[row_r];
+            atoms_out[row_k].atom_index = saved_atom;
+            atoms_out[row_k].host_basin = saved_host;
+            atoms_out[row_k].nuclear_charge = saved_Z;
+            memcpy(atoms_out[row_k].center, saved_center, sizeof(saved_center));
+            atoms_out[row_k].q = saved_Z - atoms_out[row_k].N;
+            aim_sym_apply_vec(&orb_group.ops[rep_op[k]], atoms_out[row_r].dipole, atoms_out[row_k].dipole);
+            errors_out[row_k] = errors_out[row_r];
+            errors_out[row_k].n_points = 0;
+            radial_error_E_out[row_k] = radial_error_E_out[row_r];
+            angular_error_E_out[row_k] = angular_error_E_out[row_r];
+            theta_population_error_by_row[row_k] = theta_population_error_by_row[row_r];
+            phi_population_error_by_row[row_k] = phi_population_error_by_row[row_r];
+            row_converged[row_k] = row_converged[row_r];
+            if (reports_out) {
+                reports_out[row_k] = reports_out[row_r];
+                reports_out[row_k].n_rays = 0;
+                reports_out[row_k].n_points = 0;
+            }
+            const double pop_err_r = errors_out[row_r].radial_error_N +
+                theta_population_error_by_row[row_r] + phi_population_error_by_row[row_r];
+            const double pop_err_k = reports_out ? (reports_out[row_r].radial_error_N + reports_out[row_r].angular_error_N)
+                                                 : pop_err_r;
+            sum_population += atoms_out[row_k].N;
+            sum_energy += atoms_out[row_k].E_BIE;
+            sum_population_error += pop_err_k;
+            sum_energy_error += radial_error_E_out[row_k] + angular_error_E_out[row_k];
+            *n_basins_out = n_rows;
+        }
     }
     *n_basins_out = n_rows;
     if (status == AIM_OK) {
@@ -26064,6 +27077,11 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_integrate_wfn_regional_adaptive(
     }
 
 regional_done:
+    aim_sym_orbits_free(&orb);
+    if (have_orb_group) aim_sym_group_free(&orb_group);
+    free(rep);
+    free(rep_op);
+    free(row_converged);
     free(theta_population_error_by_row);
     free(phi_population_error_by_row);
     free(nucleus_owner);
@@ -26913,7 +27931,7 @@ int32_t aim_integrate_basins_tol_estimates(
         if (angular_error_E_estimate_out) angular_error_E_estimate_out[a] = NAN;
         aim_basin_report r;
         int32_t rc = aim_integrate_atom_tol(ctx, wfn, a, use_tol_N, use_tol_L, tol_e,
-                                            use_max_rays, compute_bie, &atoms_out[a], &r);
+                                            use_max_rays, compute_bie, 1, &atoms_out[a], &r);
         if (rc != AIM_OK) {
             aim_sym_orbits_free(&sym_orb);
             aim_sym_group_free(&sym_grp);
@@ -27020,6 +28038,14 @@ int32_t aim_integrate_basins_flat(
  * SPDX-License-Identifier: MIT
  */
 
+#if !defined(__wasm__) && !defined(AIM_DISABLE_PTHREADS)
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    include <intrin.h>
+#  else
+#    include <stdatomic.h>
+#  endif
+#endif
+
 #define AIM_RAY_FAR      1e4
 #define AIM_RAY_EMPTY    1e-10 /* beyond every centre, a ray without BIE ends once rho and rho r^2 are below */
 #define AIM_RAY_EMPTY_R2 1e-9
@@ -27063,6 +28089,30 @@ static int aim_basin_channel_frame_ok(const aim_basin_channel_field *channels)
         }
     }
     const double *f = channels->ray_frame;
+    const double det = f[0] * (f[4] * f[8] - f[5] * f[7]) - f[1] * (f[3] * f[8] - f[5] * f[6]) +
+                       f[2] * (f[3] * f[7] - f[4] * f[6]);
+    return fabs(det - 1.0) <= 1e-10;
+}
+
+static int aim_basin_scalar_symmetry_ok(const aim_basin_field *fd)
+{
+    if (!fd || fd->phi_fold <= 1) return fd && fd->phi_fold >= 0;
+    if (fd->phi_fold > AIM_FLOW_WEDGE_MAX_OPS || !fd->symmetry_certified ||
+        !aim_all_finite(fd->ray_frame, 9) || !aim_all_finite(fd->dipole_projector, 9)) return 0;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double dot = 0.0, projected = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                dot += fd->ray_frame[3 * i + k] * fd->ray_frame[3 * j + k];
+                projected += fd->dipole_projector[3 * i + k] * fd->dipole_projector[3 * k + j];
+            }
+            const double want_dot = i == j ? 1.0 : 0.0;
+            if (fabs(dot - want_dot) > 1e-10 ||
+                fabs(fd->dipole_projector[3 * i + j] - fd->dipole_projector[3 * j + i]) > 1e-10 ||
+                fabs(projected - fd->dipole_projector[3 * i + j]) > 1e-10) return 0;
+        }
+    }
+    const double *f = fd->ray_frame;
     const double det = f[0] * (f[4] * f[8] - f[5] * f[7]) - f[1] * (f[3] * f[8] - f[5] * f[6]) +
                        f[2] * (f[3] * f[7] - f[4] * f[6]);
     return fabs(det - 1.0) <= 1e-10;
@@ -27266,7 +28316,7 @@ static int aim_basin_stationary_gradient_ok(const aim_basin_field *fd, const dou
     double ln_rho = 0.0, g[3] = {0.0, 0.0, 0.0};
     fd->log_density(fd->user, xyz, scratch, &ln_rho, g);
     if (!isfinite(ln_rho) || !aim_all_finite(g, 3)) return 0;
-    const double gn = hypot(hypot(g[0], g[1]), g[2]);
+    const double gn = aim_hypot3(g[0], g[1], g[2]);
     return isfinite(gn) && gn <= AIM_STATIONARY_GRAD_TOL;
 }
 
@@ -27289,7 +28339,7 @@ static int aim_basin_tau_stiffness(
     if (!(lambda_fast > 0.0) || !isfinite(lambda_fast)) return 0;
 
     double lambda_soft = INFINITY;
-    const double gradient_norm = hypot(hypot(g[0], g[1]), g[2]);
+    const double gradient_norm = aim_hypot3(g[0], g[1], g[2]);
     const double projection_floor = 64.0 * DBL_EPSILON * gradient_norm;
     for (int i = 0; i < 3; ++i) {
         const double rate = fabs(lambda[i]);
@@ -27378,7 +28428,7 @@ static int32_t aim_basin_trace_stiff_tau(
             if (captured_out) *captured_out = 1;
             return min_a;
         }
-        *gn_io = hypot(hypot(g_io[0], g_io[1]), g_io[2]);
+        *gn_io = aim_hypot3(g_io[0], g_io[1], g_io[2]);
         if (!isfinite(*ln_io) || !isfinite(*gn_io) || !(*gn_io > 2e-15)) return -1;
         if (may_resume && st >= 4 && *gn_io > 0.02 && *gn_io > 8.0 * gn0) return -2;
 
@@ -27401,7 +28451,7 @@ static int32_t aim_basin_trace_stiff_tau(
             cur, g_io, &h_tau, &rej_tau, &rleft_tau, NULL, &accepted_tau, &used_rodas);
         if (steps_taken_io) ++(*steps_taken_io);
         if (rc != AIM_OK) {
-            *gn_io = hypot(hypot(g_io[0], g_io[1]), g_io[2]);
+            *gn_io = aim_hypot3(g_io[0], g_io[1], g_io[2]);
             return (isfinite(*gn_io) && !(*gn_io > 2e-15)) ? -1 : -3;
         }
         const double h_ratio = (h_max_tau > 0.0) ? accepted_tau / h_max_tau : INFINITY;
@@ -27423,9 +28473,9 @@ static int32_t aim_basin_trace_stiff_tau(
             continue;
         }
         *ln_io = ln_new;
-        *gn_io = hypot(hypot(g_io[0], g_io[1]), g_io[2]);
+        *gn_io = aim_hypot3(g_io[0], g_io[1], g_io[2]);
         if (gmin_out) aim_gradient_minimum(g_prev, g_io, gmin_out);
-        const double disp = hypot(hypot(cur[0] - y_prev[0], cur[1] - y_prev[1]), cur[2] - y_prev[2]);
+        const double disp = aim_hypot3(cur[0] - y_prev[0], cur[1] - y_prev[1], cur[2] - y_prev[2]);
         const int32_t post_min_a = aim_nearest_attractor(fd, cur, &d1);
         *d1_out = d1;
         *min_a_out = post_min_a;
@@ -27439,7 +28489,7 @@ static int32_t aim_basin_trace_stiff_tau(
          * distance from it, mark a stationary candidate. On a mirrored interatomic surface the candidate is the saddle
          * whose in-plane gradient is only rounding asymmetry. A flat region can also make small steps; the signed-Hessian
          * check below defers this declaration when a separated, excited slow mode is still active. */
-        const double d_anchor = hypot(hypot(cur[0] - anchor[0], cur[1] - anchor[1]), cur[2] - anchor[2]);
+        const double d_anchor = aim_hypot3(cur[0] - anchor[0], cur[1] - anchor[1], cur[2] - anchor[2]);
         int folded_candidate = 0;
         if (d_anchor <= tol_tau) {
             ++n_still;
@@ -27508,7 +28558,7 @@ static int32_t aim_basin_trace_ode(
     double cur[3] = {pt_in[0], pt_in[1], pt_in[2]};
     double ln_rho = 0.0, g[3] = {0.0, 0.0, 0.0};
     fd->log_density(fd->user, cur, scratch, &ln_rho, g);
-    double gn = hypot(hypot(g[0], g[1]), g[2]);
+    double gn = aim_hypot3(g[0], g[1], g[2]);
     if (gmin_out && isfinite(gn)) *gmin_out = gn;
 
     const int32_t max_ascent = (fd->ascent_max_steps > 0) ? fd->ascent_max_steps : AIM_ASCENT_STEPS;
@@ -27576,6 +28626,8 @@ static int32_t aim_basin_trace_ode(
         }
         min_stop = min_a;
         d_stop = d1;
+        if (step == 0 && d1 > 4.0)
+            h = (lat_tol <= AIM_BRACKET_TOL) ? fmin(0.04 * d1, 16.0) : fmin(0.10 * d1, 64.0);
 
         if (!isfinite(ln_rho) || !isfinite(gn)) {
             if (fd->channels) unfinished = 1;
@@ -27592,9 +28644,11 @@ static int32_t aim_basin_trace_ode(
         int32_t rc = AIM_ERR_CONVERGE;
         if (!switch_stiff) {
             double u[3] = {g[0] / gn, g[1] / gn, g[2] / gn};
+            const int relaxed_probe = fast_only && lat_tol > AIM_BRACKET_TOL;
+            const double near_cap = relaxed_probe ? 0.50 : 0.22;
             const double h_max = (d1 > 4.0)
-                ? (0.18 * d1)
-                : ((0.35 * d1 < 0.22) ? (0.35 * d1) : 0.22);
+                ? ((relaxed_probe ? (d1 > 16.0 ? 0.40 : 0.22) : 0.18) * d1)
+                : ((0.35 * d1 < near_cap) ? (0.35 * d1) : near_cap);
             const double step_tol = (d1 > 4.0) ? (lat_tol * 0.25 * d1) : lat_tol;
             const double h_min = fmin(1e-5, 0.1 * h_max);
             const aim_ode3_ctrl ctrl = {
@@ -27623,7 +28677,7 @@ static int32_t aim_basin_trace_ode(
         }
 
         if (fast_only) return -1;
-        gn = hypot(hypot(g[0], g[1]), g[2]);
+        gn = aim_hypot3(g[0], g[1], g[2]);
         if (isfinite(gn) && !(gn > 1e-14)) {
             stopped_at_cp = 1;
             stationary_endpoint = 1;
@@ -28065,6 +29119,7 @@ AIM_INTERNAL aim_basin_view *aim_basin_view_create(const aim_basin_field *fd, do
     v->f.attr_cap = cap;
     v->f.center_xyz = nc ? center : NULL;
     v->f.origin_Z = fd->origin_Z * unit;
+    v->f.origin_zeta = fd->origin_zeta * unit * unit;
     for (int q = 0; q < 3; ++q) v->f.origin[q] = fd->origin[q] / unit;
     if (fd->n_mirror > 0) {
         for (int q = 0; q < 3; ++q) v->mirror_point[q] = fd->mirror_point[q] / unit;
@@ -28166,10 +29221,17 @@ static aim_probe aim_ray_probe(aim_ray_scan *s, double r, double lat_tol)
     p.stationary = 0;
     if (s->strict_channels) {
         int resolved = 0, missing_topology = 0;
+        const double use_tol = lat_tol > AIM_BOUNDARY_TOL ? lat_tol : AIM_BOUNDARY_TOL;
         if (s->probe_stage >= 0 && s->probe_stage < AIM_RAY_PROBE_STAGE_COUNT)
             ++s->owner_probe_calls[s->probe_stage];
-        p.owner = aim_basin_owner_channels(s->fd, pt, AIM_BOUNDARY_TOL, s->scratch,
+        p.owner = aim_basin_owner_channels(s->fd, pt, use_tol, s->scratch,
                                             &p.g, &resolved, &p.stationary, &missing_topology);
+        if (!resolved && use_tol > AIM_BOUNDARY_TOL) {
+            p.stationary = 0;
+            missing_topology = 0;
+            p.owner = aim_basin_owner_channels(s->fd, pt, AIM_BOUNDARY_TOL, s->scratch,
+                                                &p.g, &resolved, &p.stationary, &missing_topology);
+        }
         if (missing_topology) s->missing_topology = 1;
         p.captured = resolved;
         if (!resolved) {
@@ -28178,10 +29240,11 @@ static aim_probe aim_ray_probe(aim_ray_scan *s, double r, double lat_tol)
             s->ownership_unresolved = 1;
             s->unlisted = 1;
         }
+        p.fine = (lat_tol <= AIM_BOUNDARY_TOL);
     } else {
         p.owner = aim_basin_owner(s->fd, pt, lat_tol, s->scratch, &p.g, &s->unlisted, &p.captured);
+        p.fine = lat_tol <= AIM_BOUNDARY_TOL;
     }
-    p.fine = s->strict_channels || lat_tol <= AIM_BOUNDARY_TOL;
     return p;
 }
 
@@ -28371,14 +29434,15 @@ static int aim_ray_guide_bracket(aim_ray_scan *s, aim_probe lo, aim_probe hi)
 
 /* Use the fast Tsit5(4) trace only to propose a bracket. Verify the endpoints
  * with the full fine ascent before changing the ray's probe list. */
-static int aim_ray_fast_bracket(aim_ray_scan *s, aim_probe lo, aim_probe hi)
+static int aim_ray_fast_bracket(aim_ray_scan *s, aim_probe lo, aim_probe hi, double stop_w)
 {
-    if (s->n > s->cap - 2 || hi.r - lo.r < 8.0 * aim_ray_bracket_width(lo.r)) return 0;
+    if (s->n > s->cap - 2 || hi.r - lo.r < 8.0 * stop_w) return 0;
     double a = lo.r, b = hi.r;
-    for (int step = 0; step < 32 && b - a > aim_ray_bracket_width(a); ++step) {
+    for (int step = 0; step < 32 && b - a > stop_w; ++step) {
         double mid = 0.5 * (a + b), x[3];
         for (int q = 0; q < 3; ++q) x[q] = s->fd->origin[q] + mid * s->dir[q];
-        int32_t owner = aim_basin_owner_fast(s->fd, x, AIM_BOUNDARY_TOL, s->scratch);
+        const double tol_step = (b - a > 64.0 * stop_w) ? AIM_BRACKET_TOL : AIM_BOUNDARY_TOL;
+        int32_t owner = aim_basin_owner_fast(s->fd, x, tol_step, s->scratch);
         if (owner == lo.owner) a = mid;
         else if (owner == hi.owner) b = mid;
         else if (owner < 0) break;
@@ -28398,10 +29462,20 @@ static int aim_ray_fast_bracket(aim_ray_scan *s, aim_probe lo, aim_probe hi)
  * no more than AIM_RAY_SHEET). A coarse ascent close to a surface can end in the wrong basin, so both probes of a
  * change are first confirmed at AIM_BOUNDARY_TOL. A probe whose owner changes on confirmation makes both of its
  * intervals candidates again; the passes repeat until every change is bracketed by confirmed probes at its width. */
-static void aim_ray_settle(aim_ray_scan *s, double theta, const aim_ray_hint hint[2])
+static int aim_ray_interval_tried(const double *tried, int n_tried, double a, double b)
+{
+    for (int i = 0; i < n_tried; ++i) {
+        if (tried[2 * i] == a && tried[2 * i + 1] == b) return 1;
+    }
+    return 0;
+}
+
+static void aim_ray_settle(aim_ray_scan *s, double theta, const aim_ray_hint hint[2], int32_t integrate)
 {
     int32_t target = s->fd->target;
-    int narrowed = 0, bisected = 0, trial_done = 0, guide_done = 0;
+    int narrowed = 0, bisected = 0;
+    double guide_tried[16][2], fast_tried[16][2];
+    int n_guide_tried = 0, n_fast_tried = 0;
     while (!s->overflow) {
         int changed = 0;
         for (int i = 0; i + 1 < s->n; ++i) {
@@ -28414,7 +29488,7 @@ static void aim_ray_settle(aim_ray_scan *s, double theta, const aim_ray_hint hin
         }
         if (changed) continue;
         /* The first midpoint remains an independent check of the change. */
-        if (hint && bisected && !narrowed) {
+        if (hint && bisected && !narrowed && !(s->strict_channels && !integrate)) {
             aim_ray_narrow(s, theta, hint);
             narrowed = 1;
         }
@@ -28422,23 +29496,36 @@ static void aim_ray_settle(aim_ray_scan *s, double theta, const aim_ray_hint hin
             aim_probe lo = s->p[i], hi = s->p[i + 1];
             if (lo.owner == hi.owner) continue;
             double w = hi.r - lo.r, mid = 0.5 * (lo.r + hi.r);
-            if (w <= aim_ray_bracket_width(lo.r)) continue;
+            const double stop_w = (s->strict_channels && !integrate)
+                ? (2e-3 * (1.0 + lo.r)) : aim_ray_bracket_width(lo.r);
+            if (w <= stop_w) continue;
             if (!s->strict_channels && lo.owner != target && hi.owner != target &&
                 aim_ray_density_max(s, lo.r, mid, hi.r) * w <= AIM_RAY_SHEET) {
                 continue;
             }
-            if (bisected && !guide_done && s->fd->guide && !s->unlisted && (lo.owner == target || hi.owner == target)) {
-                guide_done = 1;
-                if (aim_ray_only_change(s) == i && aim_ray_guide_bracket(s, lo, hi)) {
-                    changed = 1;
-                    break;
+            const int can_bracket_owners = (s->fd->channels && s->fd->channels->sample_owner)
+                ? 1 : (lo.owner == target || hi.owner == target);
+            const double min_bracket_w = 8.0 * stop_w;
+            if (bisected && !s->unlisted && can_bracket_owners && w > min_bracket_w) {
+                if (s->fd->guide && n_guide_tried < 16 &&
+                    !aim_ray_interval_tried(&guide_tried[0][0], n_guide_tried, lo.r, hi.r)) {
+                    guide_tried[n_guide_tried][0] = lo.r;
+                    guide_tried[n_guide_tried][1] = hi.r;
+                    ++n_guide_tried;
+                    if (aim_ray_guide_bracket(s, lo, hi)) {
+                        changed = 1;
+                        break;
+                    }
                 }
-            }
-            if (bisected && !trial_done && !s->unlisted && (lo.owner == target || hi.owner == target)) {
-                trial_done = 1;
-                if (aim_ray_only_change(s) == i && aim_ray_fast_bracket(s, lo, hi)) {
-                    changed = 1;
-                    break;
+                if (n_fast_tried < 16 &&
+                    !aim_ray_interval_tried(&fast_tried[0][0], n_fast_tried, lo.r, hi.r)) {
+                    fast_tried[n_fast_tried][0] = lo.r;
+                    fast_tried[n_fast_tried][1] = hi.r;
+                    ++n_fast_tried;
+                    if (aim_ray_fast_bracket(s, lo, hi, stop_w)) {
+                        changed = 1;
+                        break;
+                    }
                 }
             }
             if (!aim_ray_insert(s, aim_ray_probe(s, mid, AIM_BOUNDARY_TOL))) break;
@@ -28455,6 +29542,8 @@ static void aim_ray_settle(aim_ray_scan *s, double theta, const aim_ray_hint hin
  * finish, strict channel integration refuses the ray instead of treating an unchecked complement as empty. */
 static int aim_ray_complement_pass(aim_ray_scan *s)
 {
+    const double u = aim_unit(s->fd), u_small = u < 1.0 ? u : 1.0;
+    const double r_mol = fmax(2.4 / u_small, aim_basin_reach(s->fd) + 1.2 / u_small);
     int found_any = 0;
     int i = 0;
     while (i + 1 < s->n) {
@@ -28462,13 +29551,49 @@ static int aim_ray_complement_pass(aim_ray_scan *s)
         int inserted = 0;
         if (left.owner == right.owner) {
             const double lo = left.r, hi = right.r;
-            for (int part = 1; part <= 2; ++part) {
+            if (left.captured && right.captured && left.owner >= 0 && left.owner < s->fd->n_attr) {
+                const double *ax = &s->fd->attr_xyz[3 * left.owner];
+                const double cap = s->fd->attr_cap[left.owner];
+                const double cap2 = cap * cap;
+                double dlo2 = 0.0, dhi2 = 0.0;
+                for (int q = 0; q < 3; ++q) {
+                    const double plo = s->fd->origin[q] + lo * s->dir[q] - ax[q];
+                    const double phi = s->fd->origin[q] + hi * s->dir[q] - ax[q];
+                    dlo2 += plo * plo;
+                    dhi2 += phi * phi;
+                }
+                if (dlo2 < cap2 && dhi2 < cap2) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if (left.fine && right.fine && (hi - lo) <= 16.0 * aim_ray_bracket_width(lo)) {
+                i += 1;
+                continue;
+            }
+            const int single_staggered = (lo >= r_mol) ||
+                (left.g >= 1.0 && right.g >= 1.0 && (hi - lo) <= 0.31 / u_small);
+            const int n_parts = single_staggered ? 1 : 2;
+            for (int part = 1; part <= n_parts; ++part) {
                 if (s->complement_checks >= AIM_RAY_COMPLEMENT_CHECK_CAP) {
                     s->complement_limit = 1;
                     return -1;
                 }
                 ++s->complement_checks;
-                aim_probe probe = aim_ray_probe(s, lo + (hi - lo) * ((double)part / 3.0), AIM_BOUNDARY_TOL);
+                const double frac = single_staggered ? 0.381966011250105 : ((double)part / 3.0);
+                const double r_test = lo + (hi - lo) * frac;
+                double pt[3] = {
+                    s->fd->origin[0] + r_test * s->dir[0],
+                    s->fd->origin[1] + r_test * s->dir[1],
+                    s->fd->origin[2] + r_test * s->dir[2]
+                };
+                aim_basin_stats_add(AIM_STAT_PROBES, 1);
+                if (s->probe_stage >= 0 && s->probe_stage < AIM_RAY_PROBE_STAGE_COUNT)
+                    ++s->owner_probe_calls[s->probe_stage];
+                const double screen_tol = (left.g >= 0.5 && right.g >= 0.5) ? AIM_PROBE_TOL : AIM_BRACKET_TOL;
+                const int32_t fast_owner = aim_basin_owner_fast(s->fd, pt, screen_tol, s->scratch);
+                if (left.captured && fast_owner >= 0 && fast_owner == left.owner) continue;
+                aim_probe probe = aim_ray_probe(s, r_test, AIM_BOUNDARY_TOL);
                 if (!probe.captured || probe.owner == left.owner) continue;
                 if (!aim_ray_insert(s, probe)) {
                     s->complement_limit = 1;
@@ -28489,13 +29614,13 @@ static int aim_ray_complement_pass(aim_ray_scan *s)
 static void aim_ray_settle_complements(aim_ray_scan *s, double theta, const aim_ray_hint hint[2])
 {
     s->probe_stage = AIM_RAY_PROBE_SETTLE;
-    aim_ray_settle(s, theta, hint);
+    aim_ray_settle(s, theta, hint, 1);
     while (!s->overflow && !s->complement_limit) {
         s->probe_stage = AIM_RAY_PROBE_COMPLEMENT;
         const int found = aim_ray_complement_pass(s);
         if (found <= 0) break;
         s->probe_stage = AIM_RAY_PROBE_SETTLE;
-        aim_ray_settle(s, theta, hint);
+        aim_ray_settle(s, theta, hint, 1);
     }
 }
 
@@ -28572,7 +29697,7 @@ static void aim_ray_meridian(const aim_ray_scan *s, double axis[3])
 }
 
 static void aim_ray_turn_probe(aim_ray_scan *s, double a, double b, const double ga[3],
-                                 const double gb[3], const double meridian[3])
+                                 const double gb[3], const double meridian[3], int32_t integrate)
 {
     if (s->overflow) return;
     const double *axis = meridian;
@@ -28582,7 +29707,9 @@ static void aim_ray_turn_probe(aim_ray_scan *s, double a, double b, const double
         va = aim_transverse_projection(ga, ga);
         if (aim_transverse_projection(gb, ga) >= 0.0) return;
     }
-    while (b - a > aim_ray_bracket_width(a)) {
+    const double stop_w = (s->strict_channels && !integrate)
+        ? (2e-3 * (1.0 + a)) : aim_ray_bracket_width(a);
+    while (b - a > stop_w) {
         double m = 0.5 * (a + b), gm[3];
         aim_ray_transverse_gradient(s, m, gm);
         if (va * aim_transverse_projection(axis, gm) > 0.0) a = m;
@@ -28591,7 +29718,7 @@ static void aim_ray_turn_probe(aim_ray_scan *s, double a, double b, const double
     aim_ray_insert(s, aim_ray_probe(s, 0.5 * (a + b), AIM_BOUNDARY_TOL));
 }
 
-static void aim_ray_turns(aim_ray_scan *s, const aim_probe *scan, int n)
+static void aim_ray_turns(aim_ray_scan *s, const aim_probe *scan, int n, int32_t integrate)
 {
     if (s->fd->n_attr < 2) return;
     double ga[3], gm[3], gb[3], meridian[3];
@@ -28604,8 +29731,8 @@ static void aim_ray_turns(aim_ray_scan *s, const aim_probe *scan, int n)
         if (s->strict_channels || fmax(fa, fmax(fm, fb)) * (b - a) > AIM_RAY_SHEET) {
             /* Two reversals within one coarse interval can give its ends the
              * same transverse direction. Test each half of the interval. */
-            aim_ray_turn_probe(s, a, m, ga, gm, meridian);
-            aim_ray_turn_probe(s, m, b, gm, gb, meridian);
+            aim_ray_turn_probe(s, a, m, ga, gm, meridian, integrate);
+            aim_ray_turn_probe(s, m, b, gm, gb, meridian, integrate);
         }
         fa = fb;
         memcpy(ga, gb, sizeof(ga));
@@ -28622,8 +29749,13 @@ static double aim_ray_step(const aim_basin_field *fd, const double dir[3], doubl
         double rb = r * u;
         coarsest = (rb < 8.0 ? 0.3 : 0.3 * rb) / u;
     }
-    if (r < 8.0) return 0.3 < coarsest ? 0.3 : coarsest;
-    double h = 0.3 * r < coarsest ? 0.3 * r : coarsest;
+    const double u_small = u < 1.0 ? u : 1.0;
+    const double reach = aim_basin_reach(fd);
+    const double r_mol = fmax(2.4 / u_small, reach + 1.2 / u_small);
+    if (r < r_mol) return 0.3 < coarsest ? 0.3 : coarsest;
+    double h = 0.3 + 0.50 * (r - r_mol);
+    if (0.40 * r < h) h = 0.40 * r;
+    if (coarsest < h) h = coarsest;
     for (int32_t k = 0; k < fd->n_attr + fd->n_center; ++k) {
         const double *c = k < fd->n_attr ? &fd->attr_xyz[3 * k] : &fd->center_xyz[3 * (k - fd->n_attr)];
         double far2 = 0.0, near2 = 0.0;
@@ -28632,7 +29764,7 @@ static double aim_ray_step(const aim_basin_field *fd, const double dir[3], doubl
             far2 += du * du;
             near2 += v * v;
         }
-        if (far2 > 36.0) {
+        if (far2 > 1e-8) {
             double hc = 0.3 * sqrt(near2);
             if (hc < 0.3) hc = 0.3;
             if (hc < h) h = hc;
@@ -28790,7 +29922,7 @@ static int aim_ray_segments(const aim_basin_field *fd, const double dir[3], int3
     }
     memcpy(scan, s->p, (size_t)n_scan * sizeof(aim_probe));
     s->probe_stage = AIM_RAY_PROBE_SEARCH;
-    aim_ray_turns(s, scan, n_scan);
+    aim_ray_turns(s, scan, n_scan, integrate);
     for (int i = 1; i + 1 < n_scan && !s->overflow; ++i) {
         const aim_probe *a = &scan[i - 1], *m = &scan[i], *b = &scan[i + 1];
         if (a->owner == m->owner && b->owner == m->owner && m->g < AIM_RAY_DIP && m->g <= a->g && m->g < b->g) {
@@ -28798,13 +29930,11 @@ static int aim_ray_segments(const aim_basin_field *fd, const double dir[3], int3
         }
     }
     free(scan);
-    /* All-owner signature-only rays place angular surface breaks but contribute no volume. Their exact coarse scan
-     * and observed crossing settlement remain; integrated rays retain strict complementary probes. Actual radial
-     * quadrature nodes classify their owner independently, and nested angular value comparisons control contribution
-     * errors. The scout signature is not accepted as a basin coverage certificate. */
-    if (strict_channels && all_owner_channels && !integrate) aim_ray_settle(s, theta, hint);
+    /* Signature-only scout rays place angular surface breaks and contribute no volume; integrated rays
+     * retain strict complementary pocket probes. */
+    if (strict_channels && !integrate) aim_ray_settle(s, theta, hint, 0);
     else if (strict_channels) aim_ray_settle_complements(s, theta, hint);
-    else aim_ray_settle(s, theta, hint);
+    else aim_ray_settle(s, theta, hint, integrate);
     int nc = 0, ov = s->overflow;
     const int probe_list_overflow = s->overflow;
     int crossing_limit = 0, segment_limit = 0;
@@ -28903,6 +30033,7 @@ static int aim_ray_segments(const aim_basin_field *fd, const double dir[3], int3
 typedef struct aim_rpanel {
     double  a, b;
     double  r0;       /* offset of the unbounded map */
+    double  sc;       /* scale of the unbounded map (0 -> max(2, r0)) */
     int32_t kind;     /* 0: variable ln r, 1: r, 2: unbounded */
     int32_t depth;
 } aim_rpanel;
@@ -29066,6 +30197,29 @@ static void aim_basin_channel_unfold(aim_ray_accum *total, const aim_basin_chann
     }
 }
 
+static void aim_basin_scalar_unfold(aim_ray_accum *total, const aim_basin_field *fd)
+{
+    const int32_t fold = fd->phi_fold > 1 ? fd->phi_fold : 1;
+    if (fold <= 1) return;
+    double dip[3] = {total->dip[0], total->dip[1], total->dip[2]};
+    for (int i = 0; i < 3; ++i) {
+        double projected = 0.0;
+        for (int j = 0; j < 3; ++j) projected += fd->dipole_projector[3 * i + j] * dip[j];
+        total->dip[i] = (double)fold * projected;
+    }
+    total->N *= fold;
+    total->vol *= fold;
+    total->G *= fold;
+    total->K *= fold;
+    total->V_BIE *= fold;
+    total->err_N *= fold;
+    total->err_L *= fold;
+    total->err_V *= fold;
+    total->angular_error_N *= fold;
+    total->theta_error_N *= fold;
+    total->phi_error_N *= fold;
+}
+
 /* adds the integrals over [r0, r1] of one ray to tot (r1 < 0: to infinity) */
 static void aim_ray_radial(const aim_basin_field *fd, const aim_ray_tol *tol, const double *dir, double r0, double r1,
                              double *scratch, aim_ray_accum *tot)
@@ -29080,7 +30234,7 @@ static void aim_ray_radial(const aim_basin_field *fd, const aim_ray_tol *tol, co
     for (int i = 0; i < 9 && lo < r_end; ++i) {
         double hi = brk[i] > r_end ? r_end : brk[i];
         if (hi > lo) {
-            aim_rpanel p = {lo, hi, 0.0, 1, 0};
+            aim_rpanel p = {lo, hi, 0.0, 0.0, 1, 0};
             if (i < 5) { p.a = log(lo); p.b = log(hi); p.kind = 0; }
             stack[n0++] = p;
             lo = hi;
@@ -29088,10 +30242,10 @@ static void aim_ray_radial(const aim_basin_field *fd, const aim_ray_tol *tol, co
     }
     if (lo < r_end) {
         if (r1 < 0.0) {
-            aim_rpanel p = {0.0, 1.0, lo, 2, 0};
+            aim_rpanel p = {0.0, 1.0, lo, 0.0, 2, 0};
             stack[n0++] = p;
         } else {
-            aim_rpanel p = {log(lo), log(r_end), 0.0, 0, 0};
+            aim_rpanel p = {log(lo), log(r_end), 0.0, 0.0, 0, 0};
             stack[n0++] = p;
         }
     }
@@ -29136,71 +30290,342 @@ static void aim_ray_radial(const aim_basin_field *fd, const aim_ray_tol *tol, co
     if (work != work_stack) free(work);
 }
 
+static void aim_ray_panel_rv(const aim_rpanel *pn, double v, double *rv_out, double *drdv_out)
+{
+    if (pn->kind == 0) {
+        const double rv = exp(v);
+        *rv_out = rv;
+        *drdv_out = rv;
+    } else if (pn->kind == 1) {
+        *rv_out = v;
+        *drdv_out = 1.0;
+    } else {
+        const double om = 1.0 - v;
+        const double sc = pn->sc > 0.0 ? pn->sc : (pn->r0 > 2.0 ? pn->r0 : 2.0);
+        *rv_out = pn->r0 + sc * v / om;
+        *drdv_out = sc / (om * om);
+    }
+}
+
+static double aim_ray_tail_scale(const aim_basin_field *fd, const double dir[3], double r0)
+{
+    const double unit = aim_unit(fd);
+    double r_box = DBL_MAX;
+    for (int q = 0; q < 3; ++q) {
+        const double ad = fabs(dir[q]);
+        if (ad <= 1e-18) continue;
+        const double avail = (AIM_COORD_MAX - fabs(unit * fd->origin[q])) / unit;
+        if (!(avail > 0.0) || !isfinite(avail)) return 0.0;
+        const double rq = avail / ad;
+        if (rq < r_box) r_box = rq;
+    }
+    const double r_safe = 0.95 * r_box;
+    const double sc_cap = (r_safe > r0) ? ((r_safe - r0) / 234.0) : 0.0;
+    const double sc_def = r0 > 2.0 ? r0 : 2.0;
+    return sc_def < sc_cap ? sc_def : sc_cap;
+}
+
+static int aim_ray_split_rpanel(
+    const aim_basin_field *fd, const double dir[3], const aim_rpanel *p,
+    double v_cut, int32_t next_depth, aim_rpanel *left_out, aim_rpanel *right_out)
+{
+    static const double xk_outer = 0.991455371120812639206854697526329;
+    if (p->kind == 2 && p->b == 1.0) {
+        double r_lo = p->r0, dr_lo = 0.0, r_cut = 0.0, dr_cut = 0.0;
+        if (p->a > 0.0) aim_ray_panel_rv(p, p->a, &r_lo, &dr_lo);
+        aim_ray_panel_rv(p, v_cut, &r_cut, &dr_cut);
+        if (!(r_lo > 0.0) || !isfinite(r_lo) || !isfinite(r_cut) ||
+            !(r_cut > r_lo * (1.0 + 1e-12))) return 0;
+        const double sc_right = aim_ray_tail_scale(fd, dir, r_cut);
+        if (!(sc_right > 1e-9 * fmax(1.0, r_cut))) return 0;
+        const aim_rpanel right = {0.0, 1.0, r_cut, sc_right, 2, next_depth};
+        const double vm = 0.5 * (right.a + right.b) + 0.5 * (right.b - right.a) * xk_outer;
+        double rv_max = 0.0, dr_max = 0.0;
+        aim_ray_panel_rv(&right, vm, &rv_max, &dr_max);
+        if (!isfinite(rv_max) || !(rv_max >= 0.0)) return 0;
+        const double pt[3] = {
+            fd->origin[0] + rv_max * dir[0],
+            fd->origin[1] + rv_max * dir[1],
+            fd->origin[2] + rv_max * dir[2]
+        };
+        if (!aim_basin_physical_coords_ok(fd, pt)) return 0;
+        const aim_rpanel left = {log(r_lo), log(r_cut), 0.0, 0.0, 0, next_depth};
+        *left_out = left;
+        *right_out = right;
+        return 1;
+    }
+    aim_rpanel left = *p, right = *p;
+    left.b = v_cut;
+    right.a = v_cut;
+    left.depth = right.depth = next_depth;
+    if (p->kind == 2) {
+        const double vm = 0.5 * (right.a + right.b) + 0.5 * (right.b - right.a) * xk_outer;
+        double rv_max = 0.0, dr_max = 0.0;
+        aim_ray_panel_rv(&right, vm, &rv_max, &dr_max);
+        if (!isfinite(rv_max) || !(rv_max >= 0.0)) return 0;
+        const double pt[3] = {
+            fd->origin[0] + rv_max * dir[0],
+            fd->origin[1] + rv_max * dir[1],
+            fd->origin[2] + rv_max * dir[2]
+        };
+        if (!aim_basin_physical_coords_ok(fd, pt)) return 0;
+    }
+    *left_out = left;
+    *right_out = right;
+    return 1;
+}
+
 /* Vector fields use exact point ownership at every radial node. A verified stationary saddle has no volume owner; an
  * ascent that terminates anywhere else without a capture is counted unresolved and contributes no fabricated value. */
 static void aim_ray_channel_panel(const aim_basin_field *fd, void *workspace, const double *dir,
-                                   const aim_rpanel *pn, double *scratch, aim_ray_accum *k_out,
-                                   double *dN, double d_channel[AIM_BASIN_MAX_CHANNELS])
+                                   const aim_rpanel *pn, double cert_lo, double cert_hi,
+                                   double *scratch, int allow_early_owner_cut, int *early_owner_cut_out,
+                                   aim_ray_accum *k_out,
+                                   double *dN, double d_channel[AIM_BASIN_MAX_CHANNELS],
+                                   int *has_owner_change_out, double *chg_v_lo_out,
+                                   int32_t *chg_owner_lo_out, double *chg_v_hi_out,
+                                   int32_t *chg_owner_hi_out)
 {
     const int32_t n_channels = fd->channels->n_channels;
     aim_ray_accum acc;
     double gN = 0.0, g_channel[AIM_BASIN_MAX_CHANNELS] = {0.0};
-    memset(&acc, 0, sizeof(acc));
-    acc.n_channels = n_channels;
     const double mid = 0.5 * (pn->a + pn->b), half = 0.5 * (pn->b - pn->a);
     const double volume_floor = 0.001 * aim_unit(fd) * aim_unit(fd) * aim_unit(fd);
+    memset(&acc, 0, sizeof(acc));
+    acc.n_channels = n_channels;
+    if (early_owner_cut_out) *early_owner_cut_out = 0;
+    if (has_owner_change_out) *has_owner_change_out = 0;
+
+    double wk_arr[15], wg_arr[15], v_arr[15], rv_arr[15], drdv_arr[15], jac_arr[15], pt_arr[15][3];
+    uint8_t node_ok[15], node_done[15], node_resolved[15], node_boundary[15], node_missing[15];
+    int32_t node_owner[15];
+    memset(node_ok, 0, sizeof(node_ok));
+    memset(node_done, 0, sizeof(node_done));
+    memset(node_resolved, 0, sizeof(node_resolved));
+    memset(node_boundary, 0, sizeof(node_boundary));
+    memset(node_missing, 0, sizeof(node_missing));
     for (int i = 0; i < 15; ++i) {
         double x, wk, wg;
         aim_quad_g7k15_node(i, &x, &wk, &wg);
         const double v = mid + half * x;
         double rv, drdv;
-        if (pn->kind == 0) {
-            rv = exp(v);
-            drdv = rv;
-        } else if (pn->kind == 1) {
-            rv = v;
-            drdv = 1.0;
-        } else {
-            const double om = 1.0 - v;
-            const double sc = 2.0;
-            rv = pn->r0 + sc * v / om;
-            drdv = sc / (om * om);
-        }
-        double pt[3] = {0.0, 0.0, 0.0};
+        aim_ray_panel_rv(pn, v, &rv, &drdv);
+        wk_arr[i] = wk;
+        wg_arr[i] = wg;
+        v_arr[i] = v;
+        rv_arr[i] = rv;
+        drdv_arr[i] = drdv;
+        node_owner[i] = -1;
+        jac_arr[i] = 0.0;
         if (!isfinite(rv) || !(rv >= 0.0)) {
             ++acc.n_unresolved_nodes;
             ++acc.n_coordinate_limit_nodes;
             ++acc.n_coordinate_limit_events;
             continue;
         }
-        int point_ok = 1;
-        for (int q = 0; q < 3; ++q) {
-            pt[q] = fd->origin[q] + rv * dir[q];
-        }
-        if (!aim_basin_physical_coords_ok(fd, pt)) point_ok = 0;
-        if (!point_ok) {
+        for (int q = 0; q < 3; ++q) pt_arr[i][q] = fd->origin[q] + rv * dir[q];
+        if (!aim_basin_physical_coords_ok(fd, pt_arr[i])) {
             ++acc.n_unresolved_nodes;
             ++acc.n_coordinate_limit_nodes;
             ++acc.n_coordinate_limit_events;
             continue;
         }
-        int resolved = 0, boundary = 0, missing_topology = 0;
-        ++acc.work.n_radial_owner_calls;
-        const int32_t owner = aim_basin_owner_channels(fd, pt, AIM_BOUNDARY_TOL, scratch, NULL,
-                                                        &resolved, &boundary, &missing_topology);
-        if (missing_topology) ++acc.n_unlisted_max_nodes;
-        if (!resolved) {
+        node_ok[i] = 1u;
+    }
+
+    /* Pass 1: classify ownership at every radial node before evaluating any field sample. */
+    if (!fd->channels->sample_owner && pn->kind == 2) {
+        int anchors_uniform = 1;
+        int have_anchor = 0;
+        int anchor_target = 0;
+        for (int i = 0; i < 15; ++i) {
+            if (!node_ok[i]) continue;
+            if (cert_lo < cert_hi && rv_arr[i] >= cert_lo && rv_arr[i] <= cert_hi) {
+                node_owner[i] = fd->target;
+                node_resolved[i] = 1u;
+                node_boundary[i] = 0u;
+                node_missing[i] = 0u;
+                node_done[i] = 1u;
+                have_anchor = 1;
+                anchor_target = 1;
+            }
+        }
+        int first_u = -1, last_u = -1;
+        for (int i = 0; i < 15; ++i) {
+            if (!node_ok[i]) {
+                anchors_uniform = 0;
+                continue;
+            }
+            if (node_done[i]) continue;
+            if (first_u < 0) first_u = i;
+            last_u = i;
+        }
+        int anchor_idx[2];
+        int n_anchor = 0;
+        if (first_u >= 0) anchor_idx[n_anchor++] = first_u;
+        if (last_u >= 0 && last_u != first_u) anchor_idx[n_anchor++] = last_u;
+        for (int a = 0; a < n_anchor; ++a) {
+            const int idx = anchor_idx[a];
+            int r = 0, b = 0, m = 0;
+            ++acc.work.n_radial_owner_calls;
+            const int32_t o = aim_basin_owner_channels(fd, pt_arr[idx], AIM_BOUNDARY_TOL, scratch, NULL,
+                                                       &r, &b, &m);
+            node_owner[idx] = o;
+            node_resolved[idx] = (uint8_t)(r != 0);
+            node_boundary[idx] = (uint8_t)(b != 0);
+            node_missing[idx] = (uint8_t)(m != 0);
+            node_done[idx] = 1u;
+            if (!r || b || m) {
+                anchors_uniform = 0;
+            } else {
+                const int t = (o == fd->target);
+                if (!have_anchor) {
+                    have_anchor = 1;
+                    anchor_target = t;
+                } else if (t != anchor_target) {
+                    anchors_uniform = 0;
+                }
+            }
+        }
+        if (allow_early_owner_cut && !anchors_uniform && has_owner_change_out &&
+            acc.n_coordinate_limit_nodes == 0 && acc.n_unresolved_nodes == 0) {
+            int done_ok = 1;
+            int prev_idx = -1;
+            int best_lo = -1, best_hi = -1;
+            for (int i = 0; i < 15; ++i) {
+                if (!node_ok[i] || !node_done[i]) continue;
+                if (!node_resolved[i] || node_boundary[i] || node_missing[i]) {
+                    done_ok = 0;
+                    break;
+                }
+                if (prev_idx >= 0 &&
+                    ((node_owner[i] == fd->target) != (node_owner[prev_idx] == fd->target))) {
+                    if (best_lo < 0 || (i - prev_idx) < (best_hi - best_lo)) {
+                        best_lo = prev_idx;
+                        best_hi = i;
+                    }
+                }
+                prev_idx = i;
+            }
+            if (done_ok && best_lo >= 0) {
+                *has_owner_change_out = 1;
+                *chg_v_lo_out = v_arr[best_lo];
+                *chg_owner_lo_out = node_owner[best_lo];
+                *chg_v_hi_out = v_arr[best_hi];
+                *chg_owner_hi_out = node_owner[best_hi];
+                if (early_owner_cut_out) *early_owner_cut_out = 1;
+                acc.n_points = 0;
+                *dN = 0.0;
+                memset(d_channel, 0, sizeof(double) * (size_t)n_channels);
+                *k_out = acc;
+                return;
+            }
+        }
+        const double tail_tol = (pn->kind == 2 && pn->r0 >= fmax(16.0, 4.0 * aim_basin_reach(fd)))
+            ? AIM_PROBE_TOL : AIM_BRACKET_TOL;
+        for (int i = 0; i < 15; ++i) {
+            if (!node_ok[i] || node_done[i]) continue;
+            if (anchors_uniform && have_anchor) {
+                ++acc.work.n_radial_owner_calls;
+                const int32_t fast_owner = aim_basin_owner_fast(fd, pt_arr[i], tail_tol, scratch);
+                if (fast_owner >= 0 && ((fast_owner == fd->target) == anchor_target)) {
+                    node_owner[i] = fast_owner;
+                    node_resolved[i] = 1u;
+                    node_boundary[i] = 0u;
+                    node_missing[i] = 0u;
+                    node_done[i] = 1u;
+                    continue;
+                }
+            }
+            int r = 0, b = 0, m = 0;
+            ++acc.work.n_radial_owner_calls;
+            const int32_t o = aim_basin_owner_channels(fd, pt_arr[i], AIM_BOUNDARY_TOL, scratch, NULL,
+                                                       &r, &b, &m);
+            node_owner[i] = o;
+            node_resolved[i] = (uint8_t)(r != 0);
+            node_boundary[i] = (uint8_t)(b != 0);
+            node_missing[i] = (uint8_t)(m != 0);
+            node_done[i] = 1u;
+        }
+    } else {
+        for (int i = 0; i < 15; ++i) {
+            if (!node_ok[i]) continue;
+            if (!fd->channels->sample_owner && pn->kind != 2 &&
+                cert_lo < cert_hi && rv_arr[i] >= cert_lo && rv_arr[i] <= cert_hi) {
+                node_owner[i] = fd->target;
+                node_resolved[i] = 1u;
+                node_boundary[i] = 0u;
+                node_missing[i] = 0u;
+            } else {
+                int r = 0, b = 0, m = 0;
+                ++acc.work.n_radial_owner_calls;
+                const int32_t o = aim_basin_owner_channels(fd, pt_arr[i], AIM_BOUNDARY_TOL, scratch, NULL,
+                                                           &r, &b, &m);
+                node_owner[i] = o;
+                node_resolved[i] = (uint8_t)(r != 0);
+                node_boundary[i] = (uint8_t)(b != 0);
+                node_missing[i] = (uint8_t)(m != 0);
+            }
+            node_done[i] = 1u;
+        }
+    }
+
+    int prev_have = 0;
+    double prev_v = 0.0;
+    int32_t prev_owner = -1;
+    for (int i = 0; i < 15; ++i) {
+        if (!node_ok[i]) continue;
+        if (node_missing[i]) ++acc.n_unlisted_max_nodes;
+        if (!node_resolved[i]) {
             ++acc.work.n_radial_owner_failures;
             ++acc.n_unresolved_nodes;
             continue;
         }
-        const double jac = half * drdv * rv * rv;
+        const double jac = half * drdv_arr[i] * rv_arr[i] * rv_arr[i];
         if (!(jac >= 0.0) || !isfinite(jac)) {
             ++acc.n_unresolved_nodes;
+            node_ok[i] = 0u;
             continue;
         }
+        jac_arr[i] = jac;
+        if (node_boundary[i]) continue;
+        const int32_t owner = node_owner[i];
+        const int same_class = fd->channels->sample_owner
+            ? (owner == prev_owner)
+            : ((owner == fd->target) == (prev_owner == fd->target));
+        if (prev_have && !same_class && has_owner_change_out && !*has_owner_change_out) {
+            *has_owner_change_out = 1;
+            *chg_v_lo_out = prev_v;
+            *chg_owner_lo_out = prev_owner;
+            *chg_v_hi_out = v_arr[i];
+            *chg_owner_hi_out = owner;
+        }
+        prev_have = 1;
+        prev_v = v_arr[i];
+        prev_owner = owner;
+    }
+
+    if (allow_early_owner_cut && has_owner_change_out && *has_owner_change_out &&
+        acc.n_coordinate_limit_nodes == 0 && acc.n_unresolved_nodes == 0) {
+        if (early_owner_cut_out) *early_owner_cut_out = 1;
+        acc.n_points = 0;
+        *dN = 0.0;
+        memset(d_channel, 0, sizeof(double) * (size_t)n_channels);
+        *k_out = acc;
+        return;
+    }
+
+    /* Pass 2: accumulate field samples in exact node order. */
+    for (int i = 0; i < 15; ++i) {
+        if (!node_ok[i] || !node_resolved[i]) continue;
+        const double jac = jac_arr[i];
+        const double wk = wk_arr[i];
+        const double wg = wg_arr[i];
+        const double rv = rv_arr[i];
+        const double *pt = pt_arr[i];
+        const int32_t owner = node_owner[i];
         double values[AIM_BASIN_MAX_CHANNELS] = {0.0}, rho = NAN;
-        if (boundary) {
+        if (node_boundary[i]) {
             const int32_t sample_status = fd->channels->sample_owner
                 ? fd->channels->sample_owner(fd->channels->shared, workspace, owner, pt, values, &rho)
                 : fd->channels->sample(fd->channels->shared, workspace, pt, values, &rho);
@@ -29239,6 +30664,196 @@ static void aim_ray_channel_panel(const aim_basin_field *fd, void *workspace, co
     *k_out = acc;
 }
 
+static int aim_ray_bisect_panel_owner_change(
+    const aim_basin_field *fd, const double *dir, const aim_rpanel *pn,
+    double v_lo, int32_t owner_lo, double v_hi, int32_t owner_hi,
+    double *scratch, aim_ray_work *work, double *v_cut_out)
+{
+    (void)owner_hi;
+    int hit_boundary = 0;
+    double v_cut = 0.0;
+    {
+        double a = v_lo, b = v_hi;
+        if (fd->guide) {
+            double ga = a, gb = b;
+            int g_ok = 1;
+            for (int step = 0; step < 24; ++step) {
+                const double tol_v = (pn->kind == 2)
+                    ? (1e-8 * fmax(1e-12, 1.0 - ga))
+                    : (1e-8 * (1.0 + fabs(ga)));
+                if (gb - ga <= 16.0 * tol_v) break;
+                const double vm = 0.5 * (ga + gb);
+                double rv, drdv;
+                aim_ray_panel_rv(pn, vm, &rv, &drdv);
+                if (!isfinite(rv) || !(rv >= 0.0)) { g_ok = 0; break; }
+                double pt[3];
+                for (int q = 0; q < 3; ++q) pt[q] = fd->origin[q] + rv * dir[q];
+                if (!aim_basin_physical_coords_ok(fd, pt)) { g_ok = 0; break; }
+                const int32_t og = aim_basin_owner_fast(fd->guide, pt, AIM_BRACKET_TOL, scratch);
+                if (og < 0) { g_ok = 0; break; }
+                const int same_g = fd->channels->sample_owner
+                    ? (og == owner_lo)
+                    : ((og == fd->target) == (owner_lo == fd->target));
+                if (same_g) ga = vm;
+                else gb = vm;
+            }
+            if (g_ok && 8.0 * (gb - ga) <= (b - a)) {
+                double ra, dra, rb, drb, pta[3], ptb[3];
+                aim_ray_panel_rv(pn, ga, &ra, &dra);
+                aim_ray_panel_rv(pn, gb, &rb, &drb);
+                if (isfinite(ra) && ra >= 0.0 && isfinite(rb) && rb >= 0.0) {
+                    for (int q = 0; q < 3; ++q) {
+                        pta[q] = fd->origin[q] + ra * dir[q];
+                        ptb[q] = fd->origin[q] + rb * dir[q];
+                    }
+                    if (aim_basin_physical_coords_ok(fd, pta) && aim_basin_physical_coords_ok(fd, ptb)) {
+                        int r_a = 0, b_a = 0, m_a = 0, r_b = 0, b_b = 0, m_b = 0;
+                        int32_t oa = owner_lo, ob = owner_hi;
+                        if (ga == v_lo) { r_a = 1; }
+                        else {
+                            ++work->n_radial_owner_calls;
+                            oa = aim_basin_owner_channels(fd, pta, AIM_BOUNDARY_TOL, scratch, NULL,
+                                                          &r_a, &b_a, &m_a);
+                            if (!r_a) ++work->n_radial_owner_failures;
+                        }
+                        if (r_a && !b_a && !m_a) {
+                            if (gb == v_hi) { r_b = 1; }
+                            else {
+                                ++work->n_radial_owner_calls;
+                                ob = aim_basin_owner_channels(fd, ptb, AIM_BOUNDARY_TOL, scratch, NULL,
+                                                              &r_b, &b_b, &m_b);
+                                if (!r_b) ++work->n_radial_owner_failures;
+                            }
+                        }
+                        if (r_a && !b_a && !m_a && r_b && !b_b && !m_b) {
+                            const int a_same = fd->channels->sample_owner
+                                ? (oa == owner_lo) : ((oa == fd->target) == (owner_lo == fd->target));
+                            const int b_same = fd->channels->sample_owner
+                                ? (ob == owner_lo) : ((ob == fd->target) == (owner_lo == fd->target));
+                            if (a_same && !b_same) {
+                                a = ga;
+                                b = gb;
+                                v_lo = ga;
+                                v_hi = gb;
+                                owner_hi = ob;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int step = 0; step < 32; ++step) {
+            const double tol_v = (pn->kind == 2)
+                ? (1e-8 * fmax(1e-12, 1.0 - a))
+                : (1e-8 * (1.0 + fabs(a)));
+            if (b - a <= tol_v) break;
+            const double vm = 0.5 * (a + b);
+            double rv, drdv;
+            aim_ray_panel_rv(pn, vm, &rv, &drdv);
+            if (!isfinite(rv) || !(rv >= 0.0)) break;
+            double pt[3];
+            for (int q = 0; q < 3; ++q) pt[q] = fd->origin[q] + rv * dir[q];
+            if (!aim_basin_physical_coords_ok(fd, pt)) break;
+            const int32_t om_fast = aim_basin_owner_fast(
+                fd, pt, (b - a > 64.0 * tol_v) ? AIM_BRACKET_TOL : AIM_BOUNDARY_TOL, scratch);
+            if (om_fast < 0) break;
+            const int same_fast = fd->channels->sample_owner
+                ? (om_fast == owner_lo)
+                : ((om_fast == fd->target) == (owner_lo == fd->target));
+            if (same_fast) a = vm;
+            else b = vm;
+        }
+        if (8.0 * (b - a) <= (v_hi - v_lo)) {
+            int a_ok = (a == v_lo), b_ok = (b == v_hi);
+            int32_t oa = owner_lo, ob = owner_hi;
+            if (!a_ok) {
+                double rv, drdv, pt[3];
+                aim_ray_panel_rv(pn, a, &rv, &drdv);
+                if (isfinite(rv) && rv >= 0.0) {
+                    for (int q = 0; q < 3; ++q) pt[q] = fd->origin[q] + rv * dir[q];
+                    if (aim_basin_physical_coords_ok(fd, pt)) {
+                        int resolved = 0, boundary = 0, missing_topology = 0;
+                        ++work->n_radial_owner_calls;
+                        oa = aim_basin_owner_channels(fd, pt, AIM_BOUNDARY_TOL, scratch, NULL,
+                                                      &resolved, &boundary, &missing_topology);
+                        if (!resolved) ++work->n_radial_owner_failures;
+                        else if (missing_topology) return 0;
+                        else if (boundary) { v_cut = a; hit_boundary = 1; }
+                        else a_ok = 1;
+                    }
+                }
+            }
+            if (!hit_boundary && !b_ok) {
+                double rv, drdv, pt[3];
+                aim_ray_panel_rv(pn, b, &rv, &drdv);
+                if (isfinite(rv) && rv >= 0.0) {
+                    for (int q = 0; q < 3; ++q) pt[q] = fd->origin[q] + rv * dir[q];
+                    if (aim_basin_physical_coords_ok(fd, pt)) {
+                        int resolved = 0, boundary = 0, missing_topology = 0;
+                        ++work->n_radial_owner_calls;
+                        ob = aim_basin_owner_channels(fd, pt, AIM_BOUNDARY_TOL, scratch, NULL,
+                                                      &resolved, &boundary, &missing_topology);
+                        if (!resolved) ++work->n_radial_owner_failures;
+                        else if (missing_topology) return 0;
+                        else if (boundary) { v_cut = b; hit_boundary = 1; }
+                        else b_ok = 1;
+                    }
+                }
+            }
+            if (!hit_boundary && a_ok && b_ok) {
+                const int a_same = fd->channels->sample_owner
+                    ? (oa == owner_lo) : ((oa == fd->target) == (owner_lo == fd->target));
+                const int b_same = fd->channels->sample_owner
+                    ? (ob == owner_lo) : ((ob == fd->target) == (owner_lo == fd->target));
+                if (a_same && !b_same) {
+                    v_lo = a;
+                    v_hi = b;
+                    owner_hi = ob;
+                }
+            }
+        }
+    }
+    for (int step = 0; !hit_boundary && step < 36; ++step) {
+        const double tol_v = (pn->kind == 2)
+            ? (1e-8 * fmax(1e-12, 1.0 - v_lo))
+            : (1e-8 * (1.0 + fabs(v_lo)));
+        if (v_hi - v_lo <= tol_v) break;
+        const double vm = 0.5 * (v_lo + v_hi);
+        double rv, drdv;
+        aim_ray_panel_rv(pn, vm, &rv, &drdv);
+        if (!isfinite(rv) || !(rv >= 0.0)) return 0;
+        double pt[3];
+        for (int q = 0; q < 3; ++q) pt[q] = fd->origin[q] + rv * dir[q];
+        if (!aim_basin_physical_coords_ok(fd, pt)) return 0;
+        int resolved = 0, boundary = 0, missing_topology = 0;
+        ++work->n_radial_owner_calls;
+        const int32_t om = aim_basin_owner_channels(fd, pt, AIM_BOUNDARY_TOL, scratch, NULL,
+                                                    &resolved, &boundary, &missing_topology);
+        if (!resolved) {
+            ++work->n_radial_owner_failures;
+            return 0;
+        }
+        if (missing_topology) return 0;
+        if (boundary) {
+            v_cut = vm;
+            hit_boundary = 1;
+            break;
+        }
+        if (fd->channels->sample_owner) {
+            if (om == owner_lo) v_lo = vm;
+            else { v_hi = vm; owner_hi = om; }
+        } else {
+            if ((om == fd->target) == (owner_lo == fd->target)) v_lo = vm;
+            else v_hi = vm;
+        }
+    }
+    if (!hit_boundary) v_cut = 0.5 * (v_lo + v_hi);
+    const double span = pn->b - pn->a;
+    if (!(span > 0.0) || !(v_cut > pn->a + 1e-13 * span && v_cut < pn->b - 1e-13 * span)) return 0;
+    *v_cut_out = v_cut;
+    return 1;
+}
+
 /* Adds [r0,r1], or the compactified [r0,infinity) tail when r1 is negative. Every 15-point panel node is classified;
  * no density threshold or last-owner extrapolation limits the vector field. */
 static void aim_basin_channel_panel_progress(
@@ -29255,69 +30870,139 @@ static void aim_basin_channel_panel_progress(
 }
 
 static void aim_ray_radial_channels(const aim_basin_field *fd, const aim_ray_tol *tol, void *workspace,
-                                      const double *dir, double r0, double r1, double *scratch,
+                                      const double *dir, double r0, double r1,
+                                      double cert_lo, double cert_hi, double *scratch,
                                       aim_ray_accum *tot)
 {
     double Z = fd->origin_Z;
     if (!(Z > 1.0)) Z = 1.0;
     const double r_end = r1 < 0.0 ? 1e300 : r1;
-    aim_rpanel initial[16];
+    aim_rpanel initial[24];
     int n_initial = 0;
-    const double brk[9] = {1e-3 / Z, 1e-2 / Z, 0.1 / Z, 0.5 / Z, 2.0 / Z,
-                           8.0 / Z < 1.5 ? 8.0 / Z : 1.5, 1.5, 3.5, 7.0};
     double lo = r0 > AIM_RAY_RMIN ? r0 : AIM_RAY_RMIN;
-    for (int i = 0; i < 9 && lo < r_end; ++i) {
-        const double hi = brk[i] > r_end ? r_end : brk[i];
+    const double pbrk[6] = {0.03 / Z, 0.25 / Z, 1.2 / Z, 0.9, 3.2, 11.0};
+    if (fd->origin_zeta > 0.0 && isfinite(fd->origin_zeta)) {
+        const double r_nuc2 = 2.0 / sqrt(fd->origin_zeta);
+        if (r_nuc2 > lo && r_nuc2 < pbrk[0] && lo < r_end) {
+            const double hi0 = r_nuc2 > r_end ? r_end : r_nuc2;
+            if (hi0 > lo) {
+                const aim_rpanel p = {log(lo), log(hi0), 0.0, 0.0, 0, 0};
+                initial[n_initial++] = p;
+                lo = hi0;
+            }
+            if (lo < r_end && 64.0 * r_nuc2 < pbrk[0]) {
+                const double r_mid = sqrt(r_nuc2 * pbrk[0]);
+                const double hi1 = r_mid > r_end ? r_end : r_mid;
+                if (hi1 > lo) {
+                    const aim_rpanel p = {log(lo), log(hi1), 0.0, 0.0, 0, 0};
+                    initial[n_initial++] = p;
+                    lo = hi1;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 6 && lo < r_end; ++i) {
+        const double hi = pbrk[i] > r_end ? r_end : pbrk[i];
         if (hi > lo) {
-            aim_rpanel p = {lo, hi, 0.0, 1, 0};
-            if (i < 5) { p.a = log(lo); p.b = log(hi); p.kind = 0; }
+            aim_rpanel p = {lo, hi, 0.0, 0.0, 1, 0};
+            if (i != 4) { p.a = log(lo); p.b = log(hi); p.kind = 0; }
             initial[n_initial++] = p;
             lo = hi;
         }
     }
     if (lo < r_end) {
         if (r1 < 0.0) {
-            const aim_rpanel p = {0.0, 1.0, lo, 2, 0};
-            initial[n_initial++] = p;
+            const double sc_tail = aim_ray_tail_scale(fd, dir, lo);
+            if (sc_tail > 0.0) {
+                const aim_rpanel p = {0.0, 1.0, lo, sc_tail, 2, 0};
+                initial[n_initial++] = p;
+            }
         } else {
-            const aim_rpanel p = {log(lo), log(r_end), 0.0, 0, 0};
+            const aim_rpanel p = {log(lo), log(r_end), 0.0, 0.0, 0, 0};
             initial[n_initial++] = p;
         }
     }
     int32_t max_depth = fd->ray_max_depth > 0 ? fd->ray_max_depth : AIM_RAY_DEPTH;
     if (max_depth < 2) max_depth = 2;
     if (max_depth > 30) max_depth = 30;
-    /* Depth-first bisection retains at most max_depth + 1 pending panels. */
-    aim_rpanel work[32];
+    /* Depth-first bisection retains at most max_depth + 1 pending panels plus bounded owner cuts. */
+    aim_rpanel work[48];
     const double per = 1.0 / (4.0 * AIM_PI) / 8.0;
     const double share_N = tol->N * per;
     for (int ip = 0; ip < n_initial; ++ip) {
+        int32_t owner_cuts = 0;
+        const int32_t max_owner_cuts = 8;
         int sp = 0;
         work[sp++] = initial[ip];
         while (sp > 0) {
             aim_rpanel p = work[--sp];
             aim_ray_accum k;
             double dN, d_channel[AIM_BASIN_MAX_CHANNELS] = {0.0};
-            aim_ray_channel_panel(fd, workspace, dir, &p, scratch, &k, &dN, d_channel);
+            int has_owner_change = 0;
+            double chg_v_lo = 0.0, chg_v_hi = 0.0;
+            int32_t chg_owner_lo = -1, chg_owner_hi = -1;
+            const int allow_early_cut = (owner_cuts < max_owner_cuts && sp + 2 <= 48);
+            int early_owner_cut = 0;
+            aim_ray_channel_panel(fd, workspace, dir, &p, cert_lo, cert_hi, scratch,
+                                  allow_early_cut, &early_owner_cut, &k, &dN, d_channel,
+                                  &has_owner_change, &chg_v_lo, &chg_owner_lo, &chg_v_hi, &chg_owner_hi);
             const double scale = ldexp(1.0, -p.depth);
+            if (early_owner_cut) {
+                double v_cut = 0.0;
+                aim_rpanel left, right;
+                if (aim_ray_bisect_panel_owner_change(fd, dir, &p, chg_v_lo, chg_owner_lo,
+                                                      chg_v_hi, chg_owner_hi, scratch, &tot->work, &v_cut) &&
+                    aim_ray_split_rpanel(fd, dir, &p, v_cut, p.depth, &left, &right)) {
+                    if (fd->channels->panel_progress)
+                        aim_basin_channel_panel_progress(fd, workspace, p.depth, 0, dN, share_N * scale,
+                                                         d_channel, tol, per, scale);
+                    tot->n_points += k.n_points;
+                    aim_ray_work_add(&tot->work, &k.work);
+                    work[sp++] = right;
+                    work[sp++] = left;
+                    ++owner_cuts;
+                    continue;
+                }
+                aim_ray_channel_panel(fd, workspace, dir, &p, cert_lo, cert_hi, scratch,
+                                      0, NULL, &k, &dN, d_channel,
+                                      &has_owner_change, &chg_v_lo, &chg_owner_lo, &chg_v_hi, &chg_owner_hi);
+            }
             int good = k.n_unresolved_nodes == 0 && dN <= share_N * scale;
             for (int32_t ch = 0; ch < fd->channels->n_channels; ++ch)
                 if (d_channel[ch] > tol->channel_abs[ch] * per * scale) good = 0;
+            if (!good && k.n_coordinate_limit_nodes == 0 && k.n_unresolved_nodes == 0 &&
+                has_owner_change && owner_cuts < max_owner_cuts && sp + 2 <= 48) {
+                double v_cut = 0.0;
+                aim_rpanel left, right;
+                if (aim_ray_bisect_panel_owner_change(fd, dir, &p, chg_v_lo, chg_owner_lo,
+                                                      chg_v_hi, chg_owner_hi, scratch, &tot->work, &v_cut) &&
+                    aim_ray_split_rpanel(fd, dir, &p, v_cut, p.depth, &left, &right)) {
+                    if (fd->channels->panel_progress)
+                        aim_basin_channel_panel_progress(fd, workspace, p.depth, 0, dN, share_N * scale,
+                                                         d_channel, tol, per, scale);
+                    tot->n_points += k.n_points;
+                    aim_ray_work_add(&tot->work, &k.work);
+                    work[sp++] = right;
+                    work[sp++] = left;
+                    ++owner_cuts;
+                    continue;
+                }
+            }
             if (!good && k.n_coordinate_limit_nodes == 0 && p.depth < max_depth) {
-                if (fd->channels->panel_progress)
-                    aim_basin_channel_panel_progress(fd, workspace, p.depth, 0, dN, share_N * scale,
-                                                     d_channel, tol, per, scale);
-                tot->n_points += k.n_points;
-                /* The rejected estimate is discarded, but its exact ownership work still happened. Preserve only
-                 * the work counters here; aim_ray_accum_add below remains reserved for accepted physical values. */
-                aim_ray_work_add(&tot->work, &k.work);
+                aim_rpanel left, right;
                 const double mid = 0.5 * (p.a + p.b);
-                aim_rpanel right = p, left = p;
-                right.a = mid; left.b = mid;
-                right.depth = left.depth = p.depth + 1;
-                work[sp++] = right;
-                work[sp++] = left;
-                continue;
+                if (aim_ray_split_rpanel(fd, dir, &p, mid, p.depth + 1, &left, &right)) {
+                    if (fd->channels->panel_progress)
+                        aim_basin_channel_panel_progress(fd, workspace, p.depth, 0, dN, share_N * scale,
+                                                         d_channel, tol, per, scale);
+                    tot->n_points += k.n_points;
+                    /* The rejected estimate is discarded, but its exact ownership work still happened. Preserve only
+                     * the work counters here; aim_ray_accum_add below remains reserved for accepted physical values. */
+                    aim_ray_work_add(&tot->work, &k.work);
+                    work[sp++] = right;
+                    work[sp++] = left;
+                    continue;
+                }
             }
             if (fd->channels->panel_progress)
                 aim_basin_channel_panel_progress(fd, workspace, p.depth, good ? 1 : 2, dN, share_N * scale,
@@ -29377,7 +31062,7 @@ static void aim_ray_eval(const aim_basin_field *fd, const aim_ray_tol *tol, cons
                               &missing_topology, &coordinate_limit, &unresolved_causes,
                               &complement_checks, &complement_pockets, &out->a.work);
     for (int32_t stage = 0; stage < AIM_RAY_PROBE_STAGE_COUNT; ++stage) {
-        if (integrate) {
+        if (integrate == 1) {
             out->a.work.n_integrated_owner_probe_calls[stage] = out->a.work.n_owner_probe_calls[stage];
             out->a.work.n_integrated_owner_probe_failures[stage] = out->a.work.n_owner_probe_failures[stage];
         } else {
@@ -29409,14 +31094,21 @@ static void aim_ray_eval(const aim_basin_field *fd, const aim_ray_tol *tol, cons
         if (coordinate_limit) out->a.n_coordinate_limit_events = 1;
     }
     if (!out->unresolved && n_cross == 1) out->single_crossing = cross[0];
-    if (integrate && fd->channels) {
+    if (integrate == 1 && fd->channels) {
+        const int single_target_cert = !fd->channels->sample_owner && !out->unresolved;
         for (int k = 0; k < ns; ++k) {
-            aim_ray_radial_channels(fd, tol, channel_workspace, dir, seg[2 * k], seg[2 * k + 1], scratch, &out->a);
+            double cert_lo = 1.0, cert_hi = 0.0;
+            if (single_target_cert && seg[2 * k + 1] > seg[2 * k]) {
+                cert_lo = seg[2 * k] == 0.0 ? 0.0 : seg[2 * k] + 16.0 * aim_ray_bracket_width(seg[2 * k]);
+                cert_hi = seg[2 * k + 1] - 16.0 * aim_ray_bracket_width(seg[2 * k + 1]);
+            }
+            aim_ray_radial_channels(fd, tol, channel_workspace, dir, seg[2 * k], seg[2 * k + 1],
+                                    cert_lo, cert_hi, scratch, &out->a);
         }
         /* Every target gets its own compactified exterior. The last finite owner is never extended to infinity. */
-        aim_ray_radial_channels(fd, tol, channel_workspace, dir, r_far, -1.0, scratch, &out->a);
+        aim_ray_radial_channels(fd, tol, channel_workspace, dir, r_far, -1.0, 1.0, 0.0, scratch, &out->a);
     } else {
-        for (int k = 0; integrate && k < ns; ++k) {
+        for (int k = 0; integrate == 1 && k < ns; ++k) {
             aim_ray_radial(fd, tol, dir, seg[2 * k], seg[2 * k + 1], scratch, &out->a);
         }
     }
@@ -29572,10 +31264,10 @@ static void aim_line_ray(const aim_cub *c, aim_line *ln, double theta, int integ
     ln->hint[1] = ln->hint[0];
     ln->hint[0] = (aim_ray_hint){theta, out->single_crossing};
     ln->n_rays += 1;
-    if (integrate) ++ln->work.n_integrated_ray_calls;
+    if (integrate == 1) ++ln->work.n_integrated_ray_calls;
     else ++ln->work.n_signature_ray_calls;
     ln->n_unresolved += out->unresolved;
-    if (!integrate && out->unresolved) ++ln->n_unresolved_signature_rays;
+    if (integrate != 1 && out->unresolved) ++ln->n_unresolved_signature_rays;
     ln->n_unresolved_nodes += out->a.n_unresolved_nodes;
     ln->n_unresolved_probe_evaluations += out->unresolved;
     for (int32_t q = 0; q < AIM_RAY_CAUSE_COUNT; ++q)
@@ -29789,6 +31481,34 @@ static void aim_line_integrate(const aim_cub *c, aim_line *ln, double *scratch, 
             if (ni && brk[0] - p.a > 4.0 * AIM_BREAK_TOL && p.b - brk[0] > 4.0 * AIM_BREAK_TOL) {
                 m = brk[0];
                 at_change = 1;
+            } else if (c->n_channels > 0) {
+                double a_fine = p.ch_t[0], b_fine = p.ch_t[1];
+                uint64_t sa_fine = p.ch_sig;
+                aim_ray_out o_fine;
+                aim_line_ray(c, ln, b_fine, 2, scratch, channel_workspace, &o_fine);
+                uint64_t sb_fine = o_fine.sig;
+                if (sb_fine == sa_fine) {
+                    aim_line_ray(c, ln, a_fine, 2, scratch, channel_workspace, &o_fine);
+                    sa_fine = o_fine.sig;
+                }
+                if (sb_fine != sa_fine) {
+                    for (int it = 0; it < 32 && b_fine - a_fine > AIM_BREAK_TOL; ++it) {
+                        const double mid_fine = 0.5 * (a_fine + b_fine);
+                        aim_ray_out om;
+                        aim_line_ray(c, ln, mid_fine, 2, scratch, channel_workspace, &om);
+                        if (om.sig == sa_fine) a_fine = mid_fine;
+                        else b_fine = mid_fine;
+                    }
+                    double cand = b_fine;
+                    if (p.b - p.a > 8.0 * AIM_BREAK_TOL) {
+                        if (cand < p.a + 4.0 * AIM_BREAK_TOL) cand = p.a + 4.0 * AIM_BREAK_TOL;
+                        if (cand > p.b - 4.0 * AIM_BREAK_TOL) cand = p.b - 4.0 * AIM_BREAK_TOL;
+                    }
+                    if (cand - p.a > 4.0 * AIM_BREAK_TOL && p.b - cand > 4.0 * AIM_BREAK_TOL) {
+                        m = cand;
+                        at_change = 1;
+                    }
+                }
             }
         }
         aim_tpanel *left = &pan[w], *right = &pan[np++];
@@ -29836,10 +31556,14 @@ static void aim_line_integrate(const aim_cub *c, aim_line *ln, double *scratch, 
 typedef struct aim_line_job {
     const aim_cub *c;
     aim_line      *lines;
-#ifdef _OPENMP
-    aim_int       n_lines;
-    aim_int       next_line;
-    int             use_work_queue;
+#if !defined(__wasm__) && !defined(AIM_DISABLE_PTHREADS)
+    aim_int        n_lines;
+#  if defined(_MSC_VER) && !defined(__clang__)
+    volatile long  next_line;
+#  else
+    atomic_int     next_line;
+#  endif
+    int            use_work_queue;
 #endif
 } aim_line_job;
 
@@ -29852,6 +31576,8 @@ static void aim_cub_set_frame(aim_cub *c)
     const aim_basin_channel_field *channels = c->fd->channels;
     if (channels && channels->symmetry_certified && (channels->sample_owner || c->phi_fold > 1))
         memcpy(c->frame, channels->ray_frame, sizeof(c->frame));
+    else if (!channels && c->phi_fold > 1 && c->fd->symmetry_certified)
+        memcpy(c->frame, c->fd->ray_frame, sizeof(c->frame));
     else aim_basin_frame(c->fd, c->frame);
 }
 
@@ -29879,16 +31605,18 @@ static void aim_line_worker(aim_int begin, aim_int end, int32_t tid, void *arg)
         lj->c->fd->channels->workspace_worker_id)
         lj->c->fd->channels->workspace_worker_id(lj->c->fd->channels->shared, channel_workspace, tid);
     {
-#ifdef _OPENMP
+#if !defined(__wasm__) && !defined(AIM_DISABLE_PTHREADS)
         if (lj->use_work_queue) end = lj->n_lines;
 #endif
         for (aim_int i = begin; ; ++i) {
-#ifdef _OPENMP
+#if !defined(__wasm__) && !defined(AIM_DISABLE_PTHREADS)
             /* Meridians refine independently and can have very different costs. */
             if (lj->use_work_queue) {
-/* a named critical section, not atomic capture: the OpenMP 2.0 of MSVC has no atomic capture */
-#pragma omp critical(aim_line_queue)
-                { i = lj->next_line; ++lj->next_line; }
+#  if defined(_MSC_VER) && !defined(__clang__)
+                i = (aim_int)(_InterlockedIncrement(&lj->next_line) - 1);
+#  else
+                i = (aim_int)atomic_fetch_add_explicit(&lj->next_line, 1, memory_order_relaxed);
+#  endif
             }
 #endif
             if (i >= end) break;
@@ -29923,6 +31651,7 @@ int32_t aim_basin_cubature_profile_meridian(const aim_basin_field *fd, const aim
     if (owner_channels && fd->channels->symmetry_certified && !aim_basin_channel_frame_ok(fd->channels))
         return AIM_ERR_ARG;
     if (fd->channels && !owner_channels && !aim_basin_channel_symmetry_ok(fd->channels)) return AIM_ERR_ARG;
+    if (!fd->channels && !aim_basin_scalar_symmetry_ok(fd)) return AIM_ERR_ARG;
     if (fd->channels) {
         if (!(t->N > 0.0) || !isfinite(t->N)) return AIM_ERR_ARG;
         for (int32_t ch = 0; ch < t->n_channels; ++ch)
@@ -29934,7 +31663,9 @@ int32_t aim_basin_cubature_profile_meridian(const aim_basin_field *fd, const aim
     c.fd = fd;
     c.ray_tol = *t;
     c.n_channels = fd->channels ? fd->channels->n_channels : 0;
-    c.phi_fold = fd->channels && fd->channels->phi_fold > 1 ? fd->channels->phi_fold : 1;
+    c.phi_fold = fd->channels
+        ? (fd->channels->phi_fold > 1 ? fd->channels->phi_fold : 1)
+        : (fd->symmetry_certified && fd->phi_fold > 1 ? fd->phi_fold : 1);
     const double fold = (double)c.phi_fold;
     const double line_fold = owner_channels ? fold : 1.0;
     c.tol_N = owner_channels ? t->N : t->N / fold;
@@ -29992,6 +31723,7 @@ static int aim_rank_cmp(const void *a, const void *b)
 
 typedef struct aim_pcell {
     double          a, b; /* phi */
+    int32_t         ba, bb;
     aim_ray_accum val;
     double          out_N, out_L, out_E; /* of the rule in phi */
     double          in_N, in_L, in_E;    /* of the meridians */
@@ -30295,15 +32027,26 @@ static int32_t aim_pcells_evaluate(aim_ctx *ctx, const aim_cub *c, aim_pcell *ce
         for (int i = 0; i < 15; ++i) {
             double x, wk, wg;
             aim_quad_g7k15_node(i, &x, &wk, &wg);
-            lines[15 * k + i].phi = 0.5 * (q->a + q->b) + 0.5 * (q->b - q->a) * x;
+            if (q->ba || q->bb) {
+                double dh;
+                const double h = aim_end_map(0.5 + 0.5 * x, q->ba, q->bb, &dh);
+                lines[15 * k + i].phi = q->a + (q->b - q->a) * h;
+            } else {
+                lines[15 * k + i].phi = 0.5 * (q->a + q->b) + 0.5 * (q->b - q->a) * x;
+            }
             lines[15 * k + i].status = AIM_ERR_NOMEM;
         }
     }
     aim_line_job lj = {.c = c, .lines = lines};
     aim_int ranges = nl;
-#ifdef _OPENMP
+#if !defined(__wasm__) && !defined(AIM_DISABLE_PTHREADS)
     lj.n_lines = nl;
-    lj.use_work_queue = aim_ctx_backend(ctx) == AIM_EXEC_OPENMP;
+#  if defined(_MSC_VER) && !defined(__clang__)
+    lj.next_line = 0;
+#  else
+    atomic_init(&lj.next_line, 0);
+#  endif
+    lj.use_work_queue = (aim_ctx_num_threads(ctx) > 1 && nl > 1 && nl <= (aim_int)INT_MAX);
     if (lj.use_work_queue && ranges > aim_ctx_num_threads(ctx)) {
         ranges = aim_ctx_num_threads(ctx);
     }
@@ -30335,19 +32078,21 @@ static int32_t aim_pcells_evaluate(aim_ctx *ctx, const aim_cub *c, aim_pcell *ce
         memset(q->fine_difference_channel, 0, sizeof(q->fine_difference_channel));
         for (int i = 0; i < 15; ++i) {
             const aim_line *ln = &lines[15 * k + i];
-            double x, wk, wg;
+            double x, wk, wg, dh = 1.0;
             aim_quad_g7k15_node(i, &x, &wk, &wg);
+            if (q->ba || q->bb) (void)aim_end_map(0.5 + 0.5 * x, q->ba, q->bb, &dh);
+            const double jac = (q->ba || q->bb) ? (half * dh) : half;
             aim_ray_accum v = ln->val;
             *n_points += v.n_points;
             v.n_points = 0;
-            aim_ray_accum_add(&q->val, &v, wk * half);
-            gN += wg * half * ln->val.N;
-            gL += wg * half * (ln->val.K - ln->val.G);
-            gE += wg * half * (ln->val.G + ln->val.V_BIE);
-            for (int32_t ch = 0; ch < c->n_channels; ++ch) g_channel[ch] += wg * half * ln->val.channel[ch];
-            q->in_N += wk * half * ln->err_N;
-            q->in_L += wk * half * ln->err_L;
-            q->in_E += wk * half * ln->err_E;
+            aim_ray_accum_add(&q->val, &v, wk * jac);
+            gN += wg * jac * ln->val.N;
+            gL += wg * jac * (ln->val.K - ln->val.G);
+            gE += wg * jac * (ln->val.G + ln->val.V_BIE);
+            for (int32_t ch = 0; ch < c->n_channels; ++ch) g_channel[ch] += wg * jac * ln->val.channel[ch];
+            q->in_N += wk * jac * ln->err_N;
+            q->in_L += wk * jac * ln->err_L;
+            q->in_E += wk * jac * ln->err_E;
             *n_rays += ln->n_rays;
             *n_unresolved += ln->n_unresolved;
         }
@@ -30399,8 +32144,12 @@ static int32_t aim_pcell_compare_children(
         const double mid = 0.5 * (parent->a + parent->b);
         children[2 * k].a = parent->a;
         children[2 * k].b = mid;
+        children[2 * k].ba = parent->ba;
+        children[2 * k].bb = 0;
         children[2 * k + 1].a = mid;
         children[2 * k + 1].b = parent->b;
+        children[2 * k + 1].ba = 0;
+        children[2 * k + 1].bb = parent->bb;
         child_idx[2 * k] = 2 * k;
         child_idx[2 * k + 1] = 2 * k + 1;
     }
@@ -30495,7 +32244,8 @@ int32_t aim_basin_cubature(aim_ctx *ctx, const aim_basin_field *fd, const aim_ra
          t->n_channels != fd->channels->n_channels ||
          (owner_channels && fd->channels->phi_fold > AIM_FLOW_WEDGE_MAX_OPS) ||
          (owner_channels && fd->channels->symmetry_certified && !aim_basin_channel_frame_ok(fd->channels)) ||
-         (!owner_channels && !aim_basin_channel_symmetry_ok(fd->channels))))) return AIM_ERR_ARG;
+         (!owner_channels && !aim_basin_channel_symmetry_ok(fd->channels)))) ||
+        (fd && !fd->channels && !aim_basin_scalar_symmetry_ok(fd))) return AIM_ERR_ARG;
     if (fd->channels) {
         if (!(t->N > 0.0) || !isfinite(t->N)) return AIM_ERR_ARG;
         for (int32_t ch = 0; ch < t->n_channels; ++ch) {
@@ -30505,7 +32255,9 @@ int32_t aim_basin_cubature(aim_ctx *ctx, const aim_basin_field *fd, const aim_ra
     c.fd = fd;
     c.ray_tol = *t;
     c.n_channels = fd->channels ? fd->channels->n_channels : 0;
-    c.phi_fold = fd->channels && fd->channels->phi_fold > 1 ? fd->channels->phi_fold : 1;
+    c.phi_fold = fd->channels
+        ? (fd->channels->phi_fold > 1 ? fd->channels->phi_fold : 1)
+        : (fd->symmetry_certified && fd->phi_fold > 1 ? fd->phi_fold : 1);
     const double fold = (double)c.phi_fold;
     const double line_fold = owner_channels ? fold : 1.0;
     c.tol_N = owner_channels ? t->N : t->N / fold;
@@ -30538,6 +32290,10 @@ int32_t aim_basin_cubature(aim_ctx *ctx, const aim_basin_field *fd, const aim_ra
         for (int32_t k = 0; k < n; ++k) {
             cells[k].a = AIM_TWO_PI * k / ((double)n * fold);
             cells[k].b = AIM_TWO_PI * (k + 1) / ((double)n * fold);
+            if (c.n_channels > 0 && c.phi_fold > 1) {
+                cells[k].ba = (k == 0);
+                cells[k].bb = (k == n - 1);
+            }
             idx[k] = k;
         }
         status = aim_pcells_evaluate(ctx, &c, cells, idx, n, &n_rays, &n_points, &n_unresolved,
@@ -30715,6 +32471,10 @@ int32_t aim_basin_cubature(aim_ctx *ctx, const aim_basin_field *fd, const aim_ra
             aim_basin_channel_unfold(total, fd->channels);
             ang_N *= fold;
             ang_E *= fold;
+        } else if (c.n_channels == 0 && c.phi_fold > 1) {
+            aim_basin_scalar_unfold(total, fd);
+            ang_N *= fold;
+            ang_E *= fold;
         }
         if (c.n_channels > 0) {
             total->n_unlisted_max_nodes = n_unlisted_max_nodes;
@@ -30743,7 +32503,7 @@ int32_t aim_basin_cubature(aim_ctx *ctx, const aim_basin_field *fd, const aim_ra
         } else if (rep) {
             const int population_errors_ok = total->err_N <= t->N;
             result_converged = converged && n_unresolved == 0 && total->n_unresolved_nodes == 0 &&
-                               population_errors_ok && total->err_L <= c.tol_L &&
+                               population_errors_ok && total->err_L <= c.tol_L * fold &&
                                (!fd->compute_bie || total->err_V <= t->E);
         }
         if (rep) {
@@ -51230,6 +52990,39 @@ static void aim_wfx_4c_destroy_members(aim_wfx_4c_density *density)
     free(density->chunk_c_im);
     free(density->chunk_row_re_max);
     free(density->chunk_row_im_max);
+    free(density->shell_active);
+    free(density->chunk_sp_mask);
+    free(density->j0_slot_mu);
+    free(density->j0_sh_lmax);
+    free(density->j0_sh_eg);
+    free(density->j0_sh_comp);
+    free(density->j0_l_runs);
+    free(density->j0_s_runs);
+    free(density->j0_l_lxyz);
+    free(density->j0_s_lxyz);
+    free(density->j0_sh_slot_range);
+    free(density->j0_eg_meta);
+    free(density->j0_vec_l);
+    free(density->j0_vec_s);
+    free(density->j0_vec_l_T);
+    free(density->j0_vec_s_T);
+    free(density->j0_ctr_xyz);
+    free(density->j0_eg_cid);
+    free(density->j0_eg_alpha);
+    free(density->j0_ctr_lmax);
+    free(density->j0_rad_off);
+    free(density->j0_rad_eg);
+    free(density->j0_rad_w0);
+    free(density->j0_rad_w1);
+    free(density->j0_gl_cid);
+    free(density->j0_gs_cid);
+    free(density->j0_gl_rad);
+    free(density->j0_gs_rad);
+    free(density->j0_gl_lxyz);
+    free(density->j0_gs_lxyz);
+    free(density->j0_gvec_l_T);
+    free(density->j0_gvec_s_T);
+    density->j0_grp_ready = 0;
     free(density->prim_log_cmax);
     free(density->em_pulse_modes);
     free(density->nuclear_vel);
@@ -52280,6 +54073,8 @@ static int32_t aim_wfx_4c_classify_pair(const char *buf, int32_t wfx_state, int3
     return AIM_OK;
 }
 
+static void aim_wfx_4c_build_j0_table(aim_wfx_4c_density *density);
+
 static aim_wfx_4c_density *aim_wfx_4c_parse_file(const char *buf, size_t len, int32_t wfx_state,
                                                   int32_t pair_wfx_state,
                                                   const char *density_kind, int catalog_bound, int32_t *status_out)
@@ -52854,6 +54649,57 @@ static aim_wfx_4c_density *aim_wfx_4c_parse_file(const char *buf, size_t len, in
         }
         free(seen_ai);
         free(ai_to_row);
+        density->shell_active = (uint8_t *)calloc(n_shells > 0 ? (size_t)n_shells : 1u, sizeof(uint8_t));
+        density->chunk_sp_mask = (uint8_t *)calloc(n_chunks > 0 ? (size_t)n_chunks * 2u : 1u, sizeof(uint8_t));
+        if (!density->shell_active || !density->chunk_sp_mask) {
+            free(spinor_to_act);
+            status = AIM_ERR_NOMEM; goto cleanup;
+        }
+        double max_abs_c = 0.0;
+        for (int32_t sh = 0; sh < n_shells; ++sh) {
+            const size_t sb = density->shell_off[sh];
+            const size_t se = density->shell_off[sh + 1u];
+            const aim_prim_term *rep = &density->terms[sb];
+            int alpha_ok = (rep->alpha > 0.0 && isfinite(rep->alpha));
+            int has_nonzero = 0;
+            for (size_t mu = sb; mu < se; ++mu) {
+                const double cmax = density->prim_cmax[mu];
+                if (!isfinite(cmax)) {
+                    max_abs_c = INFINITY;
+                    alpha_ok = 0;
+                    break;
+                }
+                if (cmax > 0.0) has_nonzero = 1;
+            }
+            density->shell_active[sh] = (uint8_t)(alpha_ok && has_nonzero);
+        }
+        for (int32_t c = 0; c < n_chunks; ++c) {
+            const size_t pb = density->chunk_prim_off[c], pe = density->chunk_prim_off[c + 1u];
+            const size_t k = pe - pb;
+            for (int32_t sp = 0; sp < 2; ++sp) {
+                const size_t cs = (size_t)c * 2u + (size_t)sp;
+                const size_t n_rows = density->chunk_act_off[cs + 1u] - density->chunk_act_off[cs];
+                if (n_rows == 0) continue;
+                const size_t data_beg = density->chunk_data_off[cs];
+                const size_t count = n_rows * k;
+                const double *rr = &density->chunk_c_re[data_beg];
+                const double *ri = &density->chunk_c_im[data_beg];
+                uint8_t mask = 0u;
+                for (size_t q = 0; q < count; ++q) {
+                    const double ar = fabs(rr[q]), ai = fabs(ri[q]);
+                    if (!isfinite(ar) || !isfinite(ai)) {
+                        max_abs_c = INFINITY;
+                    } else {
+                        if (ar > max_abs_c) max_abs_c = ar;
+                        if (ai > max_abs_c) max_abs_c = ai;
+                    }
+                    if (ar != 0.0) mask |= 1u;
+                    if (ai != 0.0) mask |= 2u;
+                }
+                density->chunk_sp_mask[cs] = mask;
+            }
+        }
+        density->max_abs_chunk_c = max_abs_c;
     }
     size_t nk = 0;
     for (int32_t p = 0; p < n_spinors; ++p) {
@@ -52876,6 +54722,7 @@ static aim_wfx_4c_density *aim_wfx_4c_parse_file(const char *buf, size_t len, in
         }
     }
     free(spinor_to_act);
+    aim_wfx_4c_build_j0_table(density);
     {
         aim_em_target em = aim_wfx_bind_4c_em(density);
         int32_t em_rc = aim_wfx_parse_em_extensions(buf, len, &em);
@@ -53452,13 +55299,13 @@ static void aim_wfx_4c_monom_poly1d(int k, double alpha, double x, int32_t deriv
     }
 }
 
-static void aim_wfx_4c_fill_poly1d(double x, double alpha, int32_t deriv_order,
-                                      double tab[AIM_MAX_PRIM_L + 1][3])
+static void aim_wfx_4c_fill_poly1d_upto(double x, double alpha, int32_t deriv_order,
+                                        int32_t lmax, double tab[AIM_MAX_PRIM_L + 1][3])
 {
     const double a2 = 2.0 * alpha;
     const double a4x2 = 4.0 * alpha * alpha * x * x;
     double xm2 = 0.0, xm1 = 0.0, xp = 1.0;
-    for (int k = 0; k <= AIM_MAX_PRIM_L; ++k) {
+    for (int k = 0; k <= lmax; ++k) {
         tab[k][0] = xp;
         if (deriv_order >= 1) {
             tab[k][1] = (k > 0 ? (double)k * xm1 : 0.0) - a2 * x * xp;
@@ -53472,6 +55319,12 @@ static void aim_wfx_4c_fill_poly1d(double x, double alpha, int32_t deriv_order,
         xm1 = xp;
         xp *= x;
     }
+}
+
+static void aim_wfx_4c_fill_poly1d(double x, double alpha, int32_t deriv_order,
+                                      double tab[AIM_MAX_PRIM_L + 1][3])
+{
+    aim_wfx_4c_fill_poly1d_upto(x, alpha, deriv_order, AIM_MAX_PRIM_L, tab);
 }
 
 static inline size_t aim_wfx_4c_act_jet_index(int32_t act_idx, int32_t component, int32_t jet, int32_t n_jets)
@@ -53498,7 +55351,7 @@ static int aim_wfx_4c_scratch_doubles(const aim_wfx_4c_density *density, size_t 
     return 1;
 }
 
-static void aim_wfx_4c_accum_jets(
+static int aim_wfx_4c_accum_jets(
     const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order,
     double *psi_re, double *psi_im)
 {
@@ -53511,18 +55364,44 @@ static void aim_wfx_4c_accum_jets(
 
     double tx[AIM_MAX_PRIM_L + 1][3], ty[AIM_MAX_PRIM_L + 1][3], tz[AIM_MAX_PRIM_L + 1][3];
     double b_mat[32][10];
+    int have_prev = 0, any_act = 0;
+    double prev_cx = 0.0, prev_cy = 0.0, prev_cz = 0.0, prev_a = 0.0;
+    double prev_dx = 0.0, prev_dy = 0.0, prev_dz = 0.0, prev_r2 = 0.0, prev_env = 0.0;
     for (int32_t sh = 0; sh < n_shells; ++sh) {
         const size_t sb = density->shell_off[sh];
         const aim_prim_term *rep = &density->terms[sb];
         const double last_a = rep->alpha;
-        const double dx = xyz[0] - rep->center[0];
-        const double dy = xyz[1] - rep->center[1];
-        const double dz = xyz[2] - rep->center[2];
-        const double r2 = dx * dx + dy * dy + dz * dz;
-        if (isfinite(r2) && last_a * r2 > 80.0) continue;
-        const double e_env = exp(-last_a * r2);
+        double dx, dy, dz, r2, e_env;
+        if (have_prev && rep->center[0] == prev_cx && rep->center[1] == prev_cy &&
+            rep->center[2] == prev_cz) {
+            dx = prev_dx; dy = prev_dy; dz = prev_dz; r2 = prev_r2;
+            if (last_a == prev_a) {
+                e_env = prev_env;
+            } else {
+                if (isfinite(r2) && last_a * r2 > 80.0) continue;
+                e_env = exp(-last_a * r2);
+                prev_a = last_a;
+                prev_env = e_env;
+            }
+        } else {
+            dx = xyz[0] - rep->center[0];
+            dy = xyz[1] - rep->center[1];
+            dz = xyz[2] - rep->center[2];
+            r2 = dx * dx + dy * dy + dz * dz;
+            prev_cx = rep->center[0]; prev_cy = rep->center[1]; prev_cz = rep->center[2];
+            prev_dx = dx; prev_dy = dy; prev_dz = dz; prev_r2 = r2;
+            prev_a = last_a;
+            have_prev = 1;
+            if (isfinite(r2) && last_a * r2 > 80.0) {
+                prev_env = 0.0;
+                continue;
+            }
+            e_env = exp(-last_a * r2);
+            prev_env = e_env;
+        }
         if (e_env == 0.0) continue;
         int poly_ready = 0;
+        const int32_t sh_lmax = density->j0_sh_lmax ? (int32_t)density->j0_sh_lmax[sh] : AIM_MAX_PRIM_L;
 
         const size_t ch_beg = density->sh_chunk_off[sh];
         const size_t ch_end = density->sh_chunk_off[sh + 1];
@@ -53540,9 +55419,9 @@ static void aim_wfx_4c_accum_jets(
                 int32_t lx = term->exp_xyz[0], ly = term->exp_xyz[1], lz = term->exp_xyz[2];
                 if (lx <= AIM_MAX_PRIM_L && ly <= AIM_MAX_PRIM_L && lz <= AIM_MAX_PRIM_L) {
                     if (!poly_ready) {
-                        aim_wfx_4c_fill_poly1d(dx, last_a, deriv_order, tx);
-                        aim_wfx_4c_fill_poly1d(dy, last_a, deriv_order, ty);
-                        aim_wfx_4c_fill_poly1d(dz, last_a, deriv_order, tz);
+                        aim_wfx_4c_fill_poly1d_upto(dx, last_a, deriv_order, sh_lmax, tx);
+                        aim_wfx_4c_fill_poly1d_upto(dy, last_a, deriv_order, sh_lmax, ty);
+                        aim_wfx_4c_fill_poly1d_upto(dz, last_a, deriv_order, sh_lmax, tz);
                         poly_ready = 1;
                     }
                     px = tx[lx]; py = ty[ly]; pz = tz[lz];
@@ -53576,6 +55455,7 @@ static void aim_wfx_4c_accum_jets(
                 if (w > bmax_c) bmax_c = w;
             }
             if (bmax_c <= 1e-18) continue;
+            any_act = 1;
 
             const int32_t comp_base = (int32_t)density->chunk_comp_base[c];
             if (deriv_order == 2) {
@@ -53726,6 +55606,7 @@ static void aim_wfx_4c_accum_jets(
             }
         }
     }
+    return any_act;
 }
 
 AIM_INTERNAL int32_t aim_wfx_4c_eval_amplitudes(
@@ -54148,30 +56029,449 @@ static int32_t aim_wfx_4c_accum_log_scaled_jets(
     return AIM_OK;
 }
 
-AIM_INTERNAL int32_t aim_wfx_4c_log_density_jet(
-    const aim_wfx_4c_density *density, const double xyz_bohr[3], int32_t deriv_order, double *scratch,
-    double *ln_rho_out, double grad_ln_rho_out[3], double hess_ln_rho_out[9])
+static int32_t aim_wfx_4c_accum_shifted_jets(
+    const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order,
+    double *shift_out, double *psi_re, double *psi_im)
 {
-    if (!density || !xyz_bohr || !scratch || !ln_rho_out || deriv_order < 0 || deriv_order > 2 ||
-        (deriv_order >= 1 && !grad_ln_rho_out) || (deriv_order >= 2 && !hess_ln_rho_out)) return AIM_ERR_ARG;
-    if (!aim_coords_ok(xyz_bohr, 3) || density->n_active_spinors <= 0 || density->n_nz == 0) return AIM_ERR_RANGE;
-
-    double log_scale = 0.0;
-    int32_t status = aim_wfx_4c_log_jet_scale(density, xyz_bohr, deriv_order, &log_scale);
-    if (status != AIM_OK) return status;
+    if (!density || !density->terms || !density->prim_cmax || !density->shell_off ||
+        !density->sh_chunk_off || !density->shell_active || density->n_shells <= 0 ||
+        density->n_shells > 256 || !isfinite(density->max_abs_chunk_c) ||
+        !(density->max_abs_chunk_c < 1e40) || !xyz || !shift_out || !psi_re || !psi_im)
+        return 1;
+    const int32_t n_shells = density->n_shells;
     const int32_t n_act = density->n_active_spinors;
     const int32_t n_jets = deriv_order == 0 ? 1 : (deriv_order == 1 ? 4 : 10);
     const size_t spinor_stride = (size_t)n_act * 4u * (size_t)n_jets;
-    double *psi_re = scratch;
-    double *psi_im = scratch + spinor_stride;
-    status = aim_wfx_4c_accum_log_scaled_jets(
-        density, xyz_bohr, deriv_order, log_scale, psi_re, psi_im);
-    if (status != AIM_OK) return status;
 
+    double sh_dx[256], sh_dy[256], sh_dz[256], sh_e[256];
+    int have_prev = 0;
+    double prev_cx = 0.0, prev_cy = 0.0, prev_cz = 0.0;
+    double prev_dx = 0.0, prev_dy = 0.0, prev_dz = 0.0, prev_r2 = 0.0;
+    double shift = INFINITY;
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        if (!density->shell_active[sh]) continue;
+        const size_t sb = density->shell_off[sh];
+        const aim_prim_term *rep = &density->terms[sb];
+        if (!(rep->alpha > 0.0) || !isfinite(rep->alpha)) return AIM_ERR_RANGE;
+        double dx, dy, dz, r2;
+        if (have_prev && rep->center[0] == prev_cx && rep->center[1] == prev_cy &&
+            rep->center[2] == prev_cz) {
+            dx = prev_dx; dy = prev_dy; dz = prev_dz; r2 = prev_r2;
+        } else {
+            dx = xyz[0] - rep->center[0];
+            dy = xyz[1] - rep->center[1];
+            dz = xyz[2] - rep->center[2];
+            r2 = dx * dx + dy * dy + dz * dz;
+            prev_cx = rep->center[0]; prev_cy = rep->center[1]; prev_cz = rep->center[2];
+            prev_dx = dx; prev_dy = dy; prev_dz = dz; prev_r2 = r2;
+            have_prev = 1;
+        }
+        const double e = rep->alpha * r2;
+        if (!(r2 < 1e10 && rep->alpha < 1e10) || !isfinite(e)) return 1;
+        sh_dx[sh] = dx; sh_dy[sh] = dy; sh_dz[sh] = dz; sh_e[sh] = e;
+        if (e < shift) shift = e;
+    }
+    if (!isfinite(shift)) return AIM_ERR_RANGE;
+
+    memset(psi_re, 0, spinor_stride * sizeof(double));
+    memset(psi_im, 0, spinor_stride * sizeof(double));
+
+    double tx[AIM_MAX_PRIM_L + 1][3], ty[AIM_MAX_PRIM_L + 1][3], tz[AIM_MAX_PRIM_L + 1][3];
+    double b_mat[32][10];
+    _Alignas(32) double b_mat4[32][4];
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        if (!density->shell_active[sh]) continue;
+        const double ex = sh_e[sh] - shift;
+        if (!isfinite(ex)) return 1;
+        /* In IEEE-754 binary64, exp(-ex) is identically +0.0 for ex >= 746.0. */
+        if (ex >= 746.0) continue;
+        const double e_env = exp(-ex);
+        if (e_env == 0.0) continue;
+
+        const size_t sb = density->shell_off[sh];
+        const size_t se = density->shell_off[sh + 1u];
+        int32_t sh_lmax = 0;
+        for (size_t mu = sb; mu < se; ++mu) {
+            const int32_t lx = density->terms[mu].exp_xyz[0];
+            const int32_t ly = density->terms[mu].exp_xyz[1];
+            const int32_t lz = density->terms[mu].exp_xyz[2];
+            if (lx < 0 || ly < 0 || lz < 0) return AIM_ERR_RANGE;
+            if (lx > AIM_MAX_PRIM_L || ly > AIM_MAX_PRIM_L || lz > AIM_MAX_PRIM_L) return 1;
+            if (lx > sh_lmax) sh_lmax = lx;
+            if (ly > sh_lmax) sh_lmax = ly;
+            if (lz > sh_lmax) sh_lmax = lz;
+        }
+        const double last_a = density->terms[sb].alpha;
+        aim_wfx_4c_fill_poly1d_upto(sh_dx[sh], last_a, deriv_order, sh_lmax, tx);
+        aim_wfx_4c_fill_poly1d_upto(sh_dy[sh], last_a, deriv_order, sh_lmax, ty);
+        aim_wfx_4c_fill_poly1d_upto(sh_dz[sh], last_a, deriv_order, sh_lmax, tz);
+
+        const size_t ch_beg = density->sh_chunk_off[sh];
+        const size_t ch_end = density->sh_chunk_off[sh + 1u];
+        for (size_t c = ch_beg; c < ch_end; ++c) {
+            const size_t pb = density->chunk_prim_off[c];
+            const size_t pe = density->chunk_prim_off[c + 1u];
+            const size_t k = pe - pb;
+            if (k == 0 || k > 32u) return AIM_ERR_RANGE;
+            const int32_t comp_base = (int32_t)density->chunk_comp_base[c];
+            if (deriv_order == 1) {
+                for (size_t j = 0; j < k; ++j) {
+                    const aim_prim_term *term = &density->terms[pb + j];
+                    const double *px = tx[term->exp_xyz[0]];
+                    const double *py = ty[term->exp_xyz[1]];
+                    const double *pz = tz[term->exp_xyz[2]];
+                    const double pyz0 = py[0] * pz[0] * e_env;
+                    b_mat4[j][0] = px[0] * pyz0;
+                    b_mat4[j][1] = px[1] * pyz0;
+                    b_mat4[j][2] = (px[0] * py[1] * pz[0]) * e_env;
+                    b_mat4[j][3] = (px[0] * py[0] * pz[1]) * e_env;
+                }
+                for (int32_t sp = 0; sp < 2; ++sp) {
+                    const size_t cs = c * 2u + (size_t)sp;
+                    const size_t rb = density->chunk_act_off[cs];
+                    const size_t re_idx = density->chunk_act_off[cs + 1u];
+                    if (rb == re_idx) continue;
+                    const uint8_t mask = density->chunk_sp_mask ? density->chunk_sp_mask[cs] : 3u;
+                    if (!mask) continue;
+                    const size_t db = density->chunk_data_off[cs];
+                    const size_t comp_off = (size_t)(comp_base + sp) * 4u;
+                    const double * restrict cr_base = density->chunk_c_re + db;
+                    const double * restrict ci_base = density->chunk_c_im + db;
+                    if (k == 1u) {
+                        const double b0 = b_mat4[0][0], b1 = b_mat4[0][1];
+                        const double b2 = b_mat4[0][2], b3 = b_mat4[0][3];
+                        if (mask == 1u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double cr0 = cr_base[r - rb];
+                                double * restrict dst_re = psi_re + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_re[0] += cr0 * b0; dst_re[1] += cr0 * b1;
+                                dst_re[2] += cr0 * b2; dst_re[3] += cr0 * b3;
+                            }
+                        } else if (mask == 2u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double ci0 = ci_base[r - rb];
+                                double * restrict dst_im = psi_im + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_im[0] += ci0 * b0; dst_im[1] += ci0 * b1;
+                                dst_im[2] += ci0 * b2; dst_im[3] += ci0 * b3;
+                            }
+                        } else {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const size_t row = r - rb;
+                                const double cr0 = cr_base[row], ci0 = ci_base[row];
+                                const size_t base = (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                double * restrict dst_re = psi_re + base;
+                                double * restrict dst_im = psi_im + base;
+                                dst_re[0] += cr0 * b0; dst_re[1] += cr0 * b1;
+                                dst_re[2] += cr0 * b2; dst_re[3] += cr0 * b3;
+                                dst_im[0] += ci0 * b0; dst_im[1] += ci0 * b1;
+                                dst_im[2] += ci0 * b2; dst_im[3] += ci0 * b3;
+                            }
+                        }
+                    } else if (k == 3u) {
+                        const double * restrict bm0 = b_mat4[0];
+                        const double * restrict bm1 = b_mat4[1];
+                        const double * restrict bm2 = b_mat4[2];
+                        if (mask == 1u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double * restrict cr = cr_base + (r - rb) * 3u;
+                                double * restrict dst_re = psi_re + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_re[0] += cr[0] * bm0[0] + cr[1] * bm1[0] + cr[2] * bm2[0];
+                                dst_re[1] += cr[0] * bm0[1] + cr[1] * bm1[1] + cr[2] * bm2[1];
+                                dst_re[2] += cr[0] * bm0[2] + cr[1] * bm1[2] + cr[2] * bm2[2];
+                                dst_re[3] += cr[0] * bm0[3] + cr[1] * bm1[3] + cr[2] * bm2[3];
+                            }
+                        } else if (mask == 2u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double * restrict ci = ci_base + (r - rb) * 3u;
+                                double * restrict dst_im = psi_im + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_im[0] += ci[0] * bm0[0] + ci[1] * bm1[0] + ci[2] * bm2[0];
+                                dst_im[1] += ci[0] * bm0[1] + ci[1] * bm1[1] + ci[2] * bm2[1];
+                                dst_im[2] += ci[0] * bm0[2] + ci[1] * bm1[2] + ci[2] * bm2[2];
+                                dst_im[3] += ci[0] * bm0[3] + ci[1] * bm1[3] + ci[2] * bm2[3];
+                            }
+                        } else {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const size_t row = (r - rb) * 3u;
+                                const double * restrict cr = cr_base + row;
+                                const double * restrict ci = ci_base + row;
+                                const size_t base = (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                double * restrict dst_re = psi_re + base;
+                                double * restrict dst_im = psi_im + base;
+                                dst_re[0] += cr[0] * bm0[0] + cr[1] * bm1[0] + cr[2] * bm2[0];
+                                dst_re[1] += cr[0] * bm0[1] + cr[1] * bm1[1] + cr[2] * bm2[1];
+                                dst_re[2] += cr[0] * bm0[2] + cr[1] * bm1[2] + cr[2] * bm2[2];
+                                dst_re[3] += cr[0] * bm0[3] + cr[1] * bm1[3] + cr[2] * bm2[3];
+                                dst_im[0] += ci[0] * bm0[0] + ci[1] * bm1[0] + ci[2] * bm2[0];
+                                dst_im[1] += ci[0] * bm0[1] + ci[1] * bm1[1] + ci[2] * bm2[1];
+                                dst_im[2] += ci[0] * bm0[2] + ci[1] * bm1[2] + ci[2] * bm2[2];
+                                dst_im[3] += ci[0] * bm0[3] + ci[1] * bm1[3] + ci[2] * bm2[3];
+                            }
+                        }
+                    } else if (k == 4u) {
+                        const double * restrict bm0 = b_mat4[0];
+                        const double * restrict bm1 = b_mat4[1];
+                        const double * restrict bm2 = b_mat4[2];
+                        const double * restrict bm3 = b_mat4[3];
+                        if (mask == 1u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double * restrict cr = cr_base + (r - rb) * 4u;
+                                double * restrict dst_re = psi_re + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_re[0] += cr[0] * bm0[0] + cr[1] * bm1[0] + cr[2] * bm2[0] + cr[3] * bm3[0];
+                                dst_re[1] += cr[0] * bm0[1] + cr[1] * bm1[1] + cr[2] * bm2[1] + cr[3] * bm3[1];
+                                dst_re[2] += cr[0] * bm0[2] + cr[1] * bm1[2] + cr[2] * bm2[2] + cr[3] * bm3[2];
+                                dst_re[3] += cr[0] * bm0[3] + cr[1] * bm1[3] + cr[2] * bm2[3] + cr[3] * bm3[3];
+                            }
+                        } else if (mask == 2u) {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const double * restrict ci = ci_base + (r - rb) * 4u;
+                                double * restrict dst_im = psi_im + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                dst_im[0] += ci[0] * bm0[0] + ci[1] * bm1[0] + ci[2] * bm2[0] + ci[3] * bm3[0];
+                                dst_im[1] += ci[0] * bm0[1] + ci[1] * bm1[1] + ci[2] * bm2[1] + ci[3] * bm3[1];
+                                dst_im[2] += ci[0] * bm0[2] + ci[1] * bm1[2] + ci[2] * bm2[2] + ci[3] * bm3[2];
+                                dst_im[3] += ci[0] * bm0[3] + ci[1] * bm1[3] + ci[2] * bm2[3] + ci[3] * bm3[3];
+                            }
+                        } else {
+                            for (size_t r = rb; r < re_idx; ++r) {
+                                const size_t row = (r - rb) * 4u;
+                                const double * restrict cr = cr_base + row;
+                                const double * restrict ci = ci_base + row;
+                                const size_t base = (size_t)density->chunk_ai[r] * 16u + comp_off;
+                                double * restrict dst_re = psi_re + base;
+                                double * restrict dst_im = psi_im + base;
+                                dst_re[0] += cr[0] * bm0[0] + cr[1] * bm1[0] + cr[2] * bm2[0] + cr[3] * bm3[0];
+                                dst_re[1] += cr[0] * bm0[1] + cr[1] * bm1[1] + cr[2] * bm2[1] + cr[3] * bm3[1];
+                                dst_re[2] += cr[0] * bm0[2] + cr[1] * bm1[2] + cr[2] * bm2[2] + cr[3] * bm3[2];
+                                dst_re[3] += cr[0] * bm0[3] + cr[1] * bm1[3] + cr[2] * bm2[3] + cr[3] * bm3[3];
+                                dst_im[0] += ci[0] * bm0[0] + ci[1] * bm1[0] + ci[2] * bm2[0] + ci[3] * bm3[0];
+                                dst_im[1] += ci[0] * bm0[1] + ci[1] * bm1[1] + ci[2] * bm2[1] + ci[3] * bm3[1];
+                                dst_im[2] += ci[0] * bm0[2] + ci[1] * bm1[2] + ci[2] * bm2[2] + ci[3] * bm3[2];
+                                dst_im[3] += ci[0] * bm0[3] + ci[1] * bm1[3] + ci[2] * bm2[3] + ci[3] * bm3[3];
+                            }
+                        }
+                    } else if (mask == 1u) {
+                        for (size_t r = rb; r < re_idx; ++r) {
+                            const double * restrict cr = cr_base + (r - rb) * k;
+                            double ar0 = 0.0, ar1 = 0.0, ar2 = 0.0, ar3 = 0.0;
+                            for (size_t j = 0; j < k; ++j) {
+                                const double crj = cr[j];
+                                const double * restrict bv = b_mat4[j];
+                                ar0 += crj * bv[0]; ar1 += crj * bv[1];
+                                ar2 += crj * bv[2]; ar3 += crj * bv[3];
+                            }
+                            double * restrict dst_re = psi_re + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                            dst_re[0] += ar0; dst_re[1] += ar1;
+                            dst_re[2] += ar2; dst_re[3] += ar3;
+                        }
+                    } else if (mask == 2u) {
+                        for (size_t r = rb; r < re_idx; ++r) {
+                            const double * restrict ci = ci_base + (r - rb) * k;
+                            double ai0 = 0.0, ai1 = 0.0, ai2 = 0.0, ai3 = 0.0;
+                            for (size_t j = 0; j < k; ++j) {
+                                const double cij = ci[j];
+                                const double * restrict bv = b_mat4[j];
+                                ai0 += cij * bv[0]; ai1 += cij * bv[1];
+                                ai2 += cij * bv[2]; ai3 += cij * bv[3];
+                            }
+                            double * restrict dst_im = psi_im + (size_t)density->chunk_ai[r] * 16u + comp_off;
+                            dst_im[0] += ai0; dst_im[1] += ai1;
+                            dst_im[2] += ai2; dst_im[3] += ai3;
+                        }
+                    } else {
+                        for (size_t r = rb; r < re_idx; ++r) {
+                            const size_t row = (r - rb) * k;
+                            const double * restrict cr = cr_base + row;
+                            const double * restrict ci = ci_base + row;
+                            double ar0 = 0.0, ar1 = 0.0, ar2 = 0.0, ar3 = 0.0;
+                            double ai0 = 0.0, ai1 = 0.0, ai2 = 0.0, ai3 = 0.0;
+                            for (size_t j = 0; j < k; ++j) {
+                                const double crj = cr[j];
+                                const double cij = ci[j];
+                                const double * restrict bv = b_mat4[j];
+                                ar0 += crj * bv[0]; ar1 += crj * bv[1];
+                                ar2 += crj * bv[2]; ar3 += crj * bv[3];
+                                ai0 += cij * bv[0]; ai1 += cij * bv[1];
+                                ai2 += cij * bv[2]; ai3 += cij * bv[3];
+                            }
+                            const size_t base = (size_t)density->chunk_ai[r] * 16u + comp_off;
+                            double * restrict dst_re = psi_re + base;
+                            double * restrict dst_im = psi_im + base;
+                            dst_re[0] += ar0; dst_re[1] += ar1;
+                            dst_re[2] += ar2; dst_re[3] += ar3;
+                            dst_im[0] += ai0; dst_im[1] += ai1;
+                            dst_im[2] += ai2; dst_im[3] += ai3;
+                        }
+                    }
+                }
+            } else if (deriv_order == 2) {
+                for (size_t j = 0; j < k; ++j) {
+                    const aim_prim_term *term = &density->terms[pb + j];
+                    const double *px = tx[term->exp_xyz[0]];
+                    const double *py = ty[term->exp_xyz[1]];
+                    const double *pz = tz[term->exp_xyz[2]];
+                    double * restrict bv = b_mat[j];
+                    bv[0] = (px[0] * py[0] * pz[0]) * e_env;
+                    bv[1] = (px[1] * py[0] * pz[0]) * e_env;
+                    bv[2] = (px[0] * py[1] * pz[0]) * e_env;
+                    bv[3] = (px[0] * py[0] * pz[1]) * e_env;
+                    bv[4] = (px[2] * py[0] * pz[0]) * e_env;
+                    bv[5] = (px[1] * py[1] * pz[0]) * e_env;
+                    bv[6] = (px[1] * py[0] * pz[1]) * e_env;
+                    bv[7] = (px[0] * py[2] * pz[0]) * e_env;
+                    bv[8] = (px[0] * py[1] * pz[1]) * e_env;
+                    bv[9] = (px[0] * py[0] * pz[2]) * e_env;
+                }
+                for (int32_t sp = 0; sp < 2; ++sp) {
+                    const size_t cs = c * 2u + (size_t)sp;
+                    const size_t rb = density->chunk_act_off[cs];
+                    const size_t re_idx = density->chunk_act_off[cs + 1u];
+                    if (rb == re_idx) continue;
+                    const uint8_t mask = density->chunk_sp_mask ? density->chunk_sp_mask[cs] : 3u;
+                    if (!mask) continue;
+                    const size_t db = density->chunk_data_off[cs];
+                    const size_t comp_off = (size_t)(comp_base + sp) * 10u;
+                    const double * restrict cr_base = density->chunk_c_re + db;
+                    const double * restrict ci_base = density->chunk_c_im + db;
+                    for (size_t r = rb; r < re_idx; ++r) {
+                        const size_t base = (size_t)density->chunk_ai[r] * 40u + comp_off;
+                        const double * restrict cr = cr_base + (r - rb) * k;
+                        const double * restrict ci = ci_base + (r - rb) * k;
+                        double ar0 = 0.0, ar1 = 0.0, ar2 = 0.0, ar3 = 0.0, ar4 = 0.0;
+                        double ar5 = 0.0, ar6 = 0.0, ar7 = 0.0, ar8 = 0.0, ar9 = 0.0;
+                        double ai0 = 0.0, ai1 = 0.0, ai2 = 0.0, ai3 = 0.0, ai4 = 0.0;
+                        double ai5 = 0.0, ai6 = 0.0, ai7 = 0.0, ai8 = 0.0, ai9 = 0.0;
+                        for (size_t j = 0; j < k; ++j) {
+                            const double crj = cr[j];
+                            const double cij = ci[j];
+                            const double * restrict bv = b_mat[j];
+                            ar0 += crj * bv[0]; ar1 += crj * bv[1]; ar2 += crj * bv[2];
+                            ar3 += crj * bv[3]; ar4 += crj * bv[4]; ar5 += crj * bv[5];
+                            ar6 += crj * bv[6]; ar7 += crj * bv[7]; ar8 += crj * bv[8];
+                            ar9 += crj * bv[9];
+                            ai0 += cij * bv[0]; ai1 += cij * bv[1]; ai2 += cij * bv[2];
+                            ai3 += cij * bv[3]; ai4 += cij * bv[4]; ai5 += cij * bv[5];
+                            ai6 += cij * bv[6]; ai7 += cij * bv[7]; ai8 += cij * bv[8];
+                            ai9 += cij * bv[9];
+                        }
+                        double * restrict dst_re = psi_re + base;
+                        double * restrict dst_im = psi_im + base;
+                        dst_re[0] += ar0; dst_re[1] += ar1; dst_re[2] += ar2; dst_re[3] += ar3; dst_re[4] += ar4;
+                        dst_re[5] += ar5; dst_re[6] += ar6; dst_re[7] += ar7; dst_re[8] += ar8; dst_re[9] += ar9;
+                        dst_im[0] += ai0; dst_im[1] += ai1; dst_im[2] += ai2; dst_im[3] += ai3; dst_im[4] += ai4;
+                        dst_im[5] += ai5; dst_im[6] += ai6; dst_im[7] += ai7; dst_im[8] += ai8; dst_im[9] += ai9;
+                    }
+                }
+            } else {
+                for (size_t j = 0; j < k; ++j) {
+                    const aim_prim_term *term = &density->terms[pb + j];
+                    const double *px = tx[term->exp_xyz[0]];
+                    const double *py = ty[term->exp_xyz[1]];
+                    const double *pz = tz[term->exp_xyz[2]];
+                    b_mat4[j][0] = (px[0] * py[0] * pz[0]) * e_env;
+                }
+                for (int32_t sp = 0; sp < 2; ++sp) {
+                    const size_t cs = c * 2u + (size_t)sp;
+                    const size_t rb = density->chunk_act_off[cs];
+                    const size_t re_idx = density->chunk_act_off[cs + 1u];
+                    if (rb == re_idx) continue;
+                    const uint8_t mask = density->chunk_sp_mask ? density->chunk_sp_mask[cs] : 3u;
+                    if (!mask) continue;
+                    const size_t db = density->chunk_data_off[cs];
+                    const size_t comp_off = (size_t)(comp_base + sp);
+                    const double * restrict cr_base = density->chunk_c_re + db;
+                    const double * restrict ci_base = density->chunk_c_im + db;
+                    for (size_t r = rb; r < re_idx; ++r) {
+                        const size_t base = (size_t)density->chunk_ai[r] * 4u + comp_off;
+                        const double * restrict cr = cr_base + (r - rb) * k;
+                        const double * restrict ci = ci_base + (r - rb) * k;
+                        double ar0 = 0.0, ai0 = 0.0;
+                        for (size_t j = 0; j < k; ++j) {
+                            const double b0 = b_mat4[j][0];
+                            ar0 += cr[j] * b0;
+                            ai0 += ci[j] * b0;
+                        }
+                        psi_re[base] += ar0;
+                        psi_im[base] += ai0;
+                    }
+                }
+            }
+        }
+    }
+    *shift_out = shift;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_contract_log_jets(
+    const aim_wfx_4c_density *density, int32_t deriv_order, int32_t n_jets,
+    const double *psi_re, const double *psi_im,
+    double *rho_out, double grad_out[3], double hess_out[9])
+{
     static const int32_t second_comp[3][3] = {{4, 5, 6}, {5, 7, 8}, {6, 8, 9}};
+    const int32_t n_act = density->n_active_spinors;
     double rho_scaled = 0.0;
     double grad_scaled[3] = {0.0, 0.0, 0.0};
     double hess_scaled[9] = {0.0};
+    if (deriv_order == 1) {
+        double g0 = 0.0, g1 = 0.0, g2 = 0.0;
+        for (size_t k = 0; k < density->n_nz; ++k) {
+            const int32_t p = density->nz_ai_p[k];
+            const int32_t q = density->nz_ai_q[k];
+            const double d_re = density->nz_re[k];
+            const double d_im = density->nz_im[k];
+            if (p < 0 || p >= n_act || q < 0 || q >= n_act || !isfinite(d_re) || !isfinite(d_im))
+                return AIM_ERR_RANGE;
+            if (p == q && d_im == 0.0) {
+                const size_t base = (size_t)p * 16u;
+                const double *pr = psi_re + base;
+                const double *pi = psi_im + base;
+                const double two_d = 2.0 * d_re;
+                const double r_sum =
+                    (pr[0] * pr[0] + pi[0] * pi[0]) +
+                    (pr[4] * pr[4] + pi[4] * pi[4]) +
+                    (pr[8] * pr[8] + pi[8] * pi[8]) +
+                    (pr[12] * pr[12] + pi[12] * pi[12]);
+                rho_scaled += d_re * r_sum;
+                g0 += two_d * (
+                    (pr[1] * pr[0] + pi[1] * pi[0]) +
+                    (pr[5] * pr[4] + pi[5] * pi[4]) +
+                    (pr[9] * pr[8] + pi[9] * pi[8]) +
+                    (pr[13] * pr[12] + pi[13] * pi[12]));
+                g1 += two_d * (
+                    (pr[2] * pr[0] + pi[2] * pi[0]) +
+                    (pr[6] * pr[4] + pi[6] * pi[4]) +
+                    (pr[10] * pr[8] + pi[10] * pi[8]) +
+                    (pr[14] * pr[12] + pi[14] * pi[12]));
+                g2 += two_d * (
+                    (pr[3] * pr[0] + pi[3] * pi[0]) +
+                    (pr[7] * pr[4] + pi[7] * pi[4]) +
+                    (pr[11] * pr[8] + pi[11] * pi[8]) +
+                    (pr[15] * pr[12] + pi[15] * pi[12]));
+                continue;
+            }
+            for (int32_t component = 0; component < 4; ++component) {
+                const size_t p0 = aim_wfx_4c_act_jet_index(p, component, 0, 4);
+                const size_t q0 = aim_wfx_4c_act_jet_index(q, component, 0, 4);
+                rho_scaled += aim_wfx_4c_density_product(
+                    d_re, d_im, psi_re[p0], psi_im[p0], psi_re[q0], psi_im[q0]);
+                g0 += aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0 + 1u], psi_im[p0 + 1u], psi_re[q0], psi_im[q0]) +
+                      aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0], psi_im[p0], psi_re[q0 + 1u], psi_im[q0 + 1u]);
+                g1 += aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0 + 2u], psi_im[p0 + 2u], psi_re[q0], psi_im[q0]) +
+                      aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0], psi_im[p0], psi_re[q0 + 2u], psi_im[q0 + 2u]);
+                g2 += aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0 + 3u], psi_im[p0 + 3u], psi_re[q0], psi_im[q0]) +
+                      aim_wfx_4c_density_product(d_re, d_im,
+                          psi_re[p0], psi_im[p0], psi_re[q0 + 3u], psi_im[q0 + 3u]);
+            }
+        }
+        *rho_out = rho_scaled;
+        grad_out[0] = g0;
+        grad_out[1] = g1;
+        grad_out[2] = g2;
+        return AIM_OK;
+    }
     for (size_t k = 0; k < density->n_nz; ++k) {
         const int32_t p = density->nz_ai_p[k];
         const int32_t q = density->nz_ai_q[k];
@@ -54179,6 +56479,33 @@ AIM_INTERNAL int32_t aim_wfx_4c_log_density_jet(
         const double d_im = density->nz_im[k];
         if (p < 0 || p >= n_act || q < 0 || q >= n_act || !isfinite(d_re) || !isfinite(d_im))
             return AIM_ERR_RANGE;
+        if (p == q && d_im == 0.0) {
+            for (int32_t component = 0; component < 4; ++component) {
+                const size_t p_base = ((size_t)p * 4u + (size_t)component) * (size_t)n_jets;
+                const double *pr = psi_re + p_base;
+                const double *pi = psi_im + p_base;
+                rho_scaled += d_re * (pr[0] * pr[0] + pi[0] * pi[0]);
+                if (deriv_order >= 1) {
+                    const double two_d = 2.0 * d_re;
+                    for (int32_t axis = 0; axis < 3; ++axis) {
+                        grad_scaled[axis] += two_d * (pr[axis + 1] * pr[0] + pi[axis + 1] * pi[0]);
+                    }
+                    if (deriv_order >= 2) {
+                        for (int32_t i = 0; i < 3; ++i) {
+                            for (int32_t j = i; j < 3; ++j) {
+                                const int32_t s = second_comp[i][j];
+                                const double contribution = two_d * (
+                                    pr[s] * pr[0] + pi[s] * pi[0] +
+                                    pr[i + 1] * pr[j + 1] + pi[i + 1] * pi[j + 1]);
+                                hess_scaled[3 * i + j] += contribution;
+                                if (i != j) hess_scaled[3 * j + i] += contribution;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for (int32_t component = 0; component < 4; ++component) {
             const size_t p0 = aim_wfx_4c_act_jet_index(p, component, 0, n_jets);
             const size_t q0 = aim_wfx_4c_act_jet_index(q, component, 0, n_jets);
@@ -54220,6 +56547,1762 @@ AIM_INTERNAL int32_t aim_wfx_4c_log_density_jet(
             }
         }
     }
+    *rho_out = rho_scaled;
+    if (deriv_order >= 1) memcpy(grad_out, grad_scaled, sizeof(grad_scaled));
+    if (deriv_order >= 2) memcpy(hess_out, hess_scaled, sizeof(hess_scaled));
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_build_j0_block(
+    int32_t nb, double *p_mat, int32_t *stride_out, int32_t *rank_out,
+    double **vec_out)
+{
+    *stride_out = 0;
+    *rank_out = 0;
+    *vec_out = NULL;
+    if (nb <= 0) return AIM_OK;
+    const size_t n = (size_t)nb;
+    const size_t nn = n * n;
+    double *evals = (double *)calloc(n, sizeof(double));
+    double *evecs = (double *)calloc(nn, sizeof(double));
+    if (!evals || !evecs) {
+        free(evals);
+        free(evecs);
+        return AIM_ERR_NOMEM;
+    }
+    for (size_t a = 0u; a < n; ++a) {
+        if (!isfinite(p_mat[a * n + a])) {
+            free(evals);
+            free(evecs);
+            return AIM_ERR_RANGE;
+        }
+        for (size_t b = a + 1u; b < n; ++b) {
+            const double sym = 0.5 * (p_mat[a * n + b] + p_mat[b * n + a]);
+            if (!isfinite(sym)) {
+                free(evals);
+                free(evecs);
+                return AIM_ERR_RANGE;
+            }
+            p_mat[a * n + b] = sym;
+            p_mat[b * n + a] = sym;
+        }
+    }
+    aim_jacobi_sym(nb, p_mat, evals, evecs);
+    for (int32_t col = 0; col < nb; ++col) {
+        if (!isfinite(evals[col])) {
+            free(evals);
+            free(evecs);
+            return AIM_ERR_RANGE;
+        }
+    }
+    const double max_eval = evals[nb - 1];
+    if (evals[0] < -64.0 * DBL_EPSILON * fmax(1.0, max_eval)) {
+        free(evals);
+        free(evecs);
+        return AIM_ERR_RANGE;
+    }
+    if (!(max_eval > 0.0)) {
+        free(evals);
+        free(evecs);
+        return AIM_OK;
+    }
+    const double keep_tol = 16.0 * DBL_EPSILON * max_eval;
+    int32_t rank = 0;
+    for (int32_t col = nb - 1; col >= 0; --col) {
+        if (evals[col] > keep_tol) ++rank;
+        else break;
+    }
+    const int32_t stride = (nb + 3) & ~3;
+    double *vec = (double *)calloc((rank > 0 ? (size_t)rank * (size_t)stride : 1u), sizeof(double));
+    if (!vec) {
+        free(evals);
+        free(evecs);
+        return AIM_ERR_NOMEM;
+    }
+    int32_t r = 0;
+    for (int32_t col = nb - 1; col >= 0 && r < rank; --col) {
+        if (!(evals[col] > keep_tol)) break;
+        const double w_sqrt = sqrt(evals[col]);
+        double *dst = vec + (size_t)r * (size_t)stride;
+        for (int32_t row = 0; row < nb; ++row) {
+            dst[row] = w_sqrt * evecs[(size_t)row * n + (size_t)col];
+        }
+        ++r;
+    }
+    const double rec_tol = 256.0 * DBL_EPSILON * (1.0 + (double)nb * fmax(0.0, max_eval));
+    for (size_t a = 0u; a < n; ++a) {
+        for (size_t b = a; b < n; ++b) {
+            double rec = 0.0;
+            for (int32_t k = 0; k < rank; ++k) {
+                const double *vr = vec + (size_t)k * (size_t)stride;
+                rec += vr[a] * vr[b];
+            }
+            if (!isfinite(rec) || fabs(p_mat[a * n + b] - rec) > rec_tol) {
+                free(vec);
+                free(evals);
+                free(evecs);
+                return AIM_ERR_RANGE;
+            }
+        }
+    }
+    free(evals);
+    free(evecs);
+    *stride_out = stride;
+    *rank_out = rank;
+    *vec_out = vec;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_build_j0_ao_groups(
+    int32_t n_slot, int32_t n_act, const double *c_re, const double *c_im,
+    const int32_t *slot_eg, const uint8_t *eg_cid, const uint8_t *lxyz,
+    int32_t *n_grp_out, int32_t **prim_grp_out, double **prim_w_out,
+    int32_t **grp_rep_out, uint8_t **grp_cid_out, uint8_t **grp_lxyz_out)
+{
+    *n_grp_out = 0;
+    *prim_grp_out = NULL;
+    *prim_w_out = NULL;
+    *grp_rep_out = NULL;
+    *grp_cid_out = NULL;
+    *grp_lxyz_out = NULL;
+    if (n_slot <= 0) return AIM_OK;
+    const size_t ns = (size_t)n_slot;
+    const size_t nch = (size_t)n_act * 2u;
+    int32_t *prim_grp = (int32_t *)malloc(ns * sizeof(*prim_grp));
+    double *prim_w = (double *)calloc(ns, sizeof(*prim_w));
+    int32_t *grp_rep = (int32_t *)malloc(ns * sizeof(*grp_rep));
+    uint8_t *grp_cid = (uint8_t *)malloc(ns * sizeof(*grp_cid));
+    int32_t *order = (int32_t *)malloc(ns * sizeof(*order));
+    int32_t *inv_order = (int32_t *)malloc(ns * sizeof(*inv_order));
+    double *rmax = (double *)calloc(ns, sizeof(*rmax));
+    size_t *best_ch = (size_t *)calloc(ns, sizeof(*best_ch));
+    uint8_t *best_im = (uint8_t *)calloc(ns, sizeof(*best_im));
+    if (!prim_grp || !prim_w || !grp_rep || !grp_cid || !order || !inv_order ||
+        !rmax || !best_ch || !best_im) {
+        free(prim_grp); free(prim_w); free(grp_rep); free(grp_cid);
+        free(order); free(inv_order); free(rmax); free(best_ch); free(best_im);
+        return AIM_ERR_NOMEM;
+    }
+    for (size_t s = 0u; s < ns; ++s) {
+        prim_grp[s] = -1;
+        if (slot_eg[s] < 0) continue;
+        double bv = 0.0;
+        size_t bc = 0u;
+        uint8_t bi = 0u;
+        for (size_t ch = 0u; ch < nch; ++ch) {
+            const double vr = fabs(c_re[ch * ns + s]);
+            if (vr > bv) { bv = vr; bc = ch; bi = 0u; }
+            const double vi = fabs(c_im[ch * ns + s]);
+            if (vi > bv) { bv = vi; bc = ch; bi = 1u; }
+        }
+        rmax[s] = bv;
+        best_ch[s] = bc;
+        best_im[s] = bi;
+    }
+    int32_t n_grp = 0;
+    for (;;) {
+        int32_t rep = -1;
+        double best_rmax = 0.0;
+        uint8_t rep_cid_best = 255u;
+        for (size_t s = 0u; s < ns; ++s) {
+            if (prim_grp[s] >= 0 || !(rmax[s] > 0.0)) continue;
+            const uint8_t cid = eg_cid[slot_eg[s]];
+            if (rep < 0 || rmax[s] > best_rmax ||
+                (rmax[s] == best_rmax && cid < rep_cid_best)) {
+                best_rmax = rmax[s];
+                rep = (int32_t)s;
+                rep_cid_best = cid;
+            }
+        }
+        if (rep < 0) break;
+        const int32_t g = n_grp++;
+        const uint8_t rep_cid = eg_cid[slot_eg[rep]];
+        const uint8_t rx = lxyz[3u * (size_t)rep];
+        const uint8_t ry = lxyz[3u * (size_t)rep + 1u];
+        const uint8_t rz = lxyz[3u * (size_t)rep + 2u];
+        const size_t cm = best_ch[rep];
+        const int im = (int)best_im[rep];
+        const double denom = im ? c_im[cm * ns + (size_t)rep] : c_re[cm * ns + (size_t)rep];
+        const double tol = 16.0 * DBL_EPSILON * rmax[rep];
+        grp_rep[g] = rep;
+        grp_cid[g] = rep_cid;
+        prim_grp[rep] = g;
+        prim_w[rep] = 1.0;
+        for (size_t s = 0u; s < ns; ++s) {
+            if (prim_grp[s] >= 0 || !(rmax[s] > 0.0)) continue;
+            if (eg_cid[slot_eg[s]] != rep_cid) continue;
+            if (lxyz[3u * s] != rx || lxyz[3u * s + 1u] != ry || lxyz[3u * s + 2u] != rz) continue;
+            const double num = im ? c_im[cm * ns + s] : c_re[cm * ns + s];
+            const double ratio = num / denom;
+            if (!isfinite(ratio) || ratio == 0.0) continue;
+            int match = 1;
+            for (size_t ch = 0u; ch < nch; ++ch) {
+                const double rr = c_re[ch * ns + (size_t)rep];
+                const double rs = c_re[ch * ns + s];
+                if (rr == 0.0) {
+                    if (rs != 0.0) { match = 0; break; }
+                } else if (fabs(rs - ratio * rr) > tol) {
+                    match = 0;
+                    break;
+                }
+                const double ir = c_im[ch * ns + (size_t)rep];
+                const double is = c_im[ch * ns + s];
+                if (ir == 0.0) {
+                    if (is != 0.0) { match = 0; break; }
+                } else if (fabs(is - ratio * ir) > tol) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) {
+                prim_grp[s] = g;
+                prim_w[s] = ratio;
+            }
+        }
+    }
+    int32_t *grp_rep_s = n_grp > 0 ? (int32_t *)malloc((size_t)n_grp * sizeof(*grp_rep_s)) : NULL;
+    uint8_t *grp_cid_s = n_grp > 0 ? (uint8_t *)malloc((size_t)n_grp * sizeof(*grp_cid_s)) : NULL;
+    uint8_t *grp_lxyz_s = n_grp > 0 ? (uint8_t *)malloc(3u * (size_t)n_grp * sizeof(*grp_lxyz_s)) : NULL;
+    if (n_grp > 0 && (!grp_rep_s || !grp_cid_s || !grp_lxyz_s)) {
+        free(grp_rep_s); free(grp_cid_s); free(grp_lxyz_s);
+        free(prim_grp); free(prim_w); free(grp_rep); free(grp_cid);
+        free(order); free(inv_order); free(rmax); free(best_ch); free(best_im);
+        return AIM_ERR_NOMEM;
+    }
+    for (int32_t g = 0; g < n_grp; ++g) order[g] = g;
+    for (int32_t i = 1; i < n_grp; ++i) {
+        const int32_t key = order[i];
+        const uint8_t kc = grp_cid[key];
+        int32_t j = i - 1;
+        while (j >= 0 && grp_cid[order[j]] > kc) {
+            order[j + 1] = order[j];
+            --j;
+        }
+        order[j + 1] = key;
+    }
+    for (int32_t ng = 0; ng < n_grp; ++ng) {
+        const int32_t og = order[ng];
+        inv_order[og] = ng;
+        const int32_t rep = grp_rep[og];
+        grp_rep_s[ng] = rep;
+        grp_cid_s[ng] = grp_cid[og];
+        grp_lxyz_s[3u * (size_t)ng] = lxyz[3u * (size_t)rep];
+        grp_lxyz_s[3u * (size_t)ng + 1u] = lxyz[3u * (size_t)rep + 1u];
+        grp_lxyz_s[3u * (size_t)ng + 2u] = lxyz[3u * (size_t)rep + 2u];
+    }
+    for (size_t s = 0u; s < ns; ++s) {
+        if (prim_grp[s] >= 0) prim_grp[s] = inv_order[prim_grp[s]];
+    }
+    free(grp_rep);
+    free(grp_cid);
+    free(order);
+    free(inv_order);
+    free(rmax);
+    free(best_ch);
+    free(best_im);
+    *n_grp_out = n_grp;
+    *prim_grp_out = prim_grp;
+    *prim_w_out = prim_w;
+    *grp_rep_out = grp_rep_s;
+    *grp_cid_out = grp_cid_s;
+    *grp_lxyz_out = grp_lxyz_s;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_intern_j0_rad_profile(
+    int32_t n_slot, int32_t g, const int32_t *prim_grp, const double *prim_w,
+    const int32_t *slot_eg, const double *eg_meta,
+    int32_t *n_rprof_io, int32_t rad_cap, int32_t *rad_off,
+    int32_t *n_terms_io, int32_t term_cap,
+    uint16_t *rad_eg, double *rad_w0, double *rad_w1,
+    uint16_t *rad_id_out)
+{
+    uint16_t tmp_eg[256];
+    double tmp_w0[256];
+    int32_t m = 0;
+    for (int32_t s = 0; s < n_slot; ++s) {
+        if (prim_grp[s] != g) continue;
+        if (m >= 256 || slot_eg[s] < 0) return AIM_ERR_RANGE;
+        tmp_eg[m] = (uint16_t)slot_eg[s];
+        tmp_w0[m] = prim_w[s];
+        ++m;
+    }
+    if (m <= 0) return AIM_ERR_RANGE;
+    for (int32_t i = 1; i < m; ++i) {
+        const uint16_t ke = tmp_eg[i];
+        const double kw = tmp_w0[i];
+        int32_t j = i - 1;
+        while (j >= 0 && tmp_eg[j] > ke) {
+            tmp_eg[j + 1] = tmp_eg[j];
+            tmp_w0[j + 1] = tmp_w0[j];
+            --j;
+        }
+        tmp_eg[j + 1] = ke;
+        tmp_w0[j + 1] = kw;
+    }
+    int32_t u = 0;
+    for (int32_t i = 0; i < m; ++i) {
+        if (u > 0 && tmp_eg[i] == tmp_eg[u - 1]) {
+            tmp_w0[u - 1] += tmp_w0[i];
+        } else {
+            tmp_eg[u] = tmp_eg[i];
+            tmp_w0[u] = tmp_w0[i];
+            ++u;
+        }
+    }
+    for (int32_t r = 0; r < *n_rprof_io; ++r) {
+        const int32_t rb = rad_off[r];
+        const int32_t re = rad_off[r + 1];
+        if (re - rb != u) continue;
+        int match = 1;
+        for (int32_t i = 0; i < u; ++i) {
+            if (rad_eg[rb + i] != tmp_eg[i]) { match = 0; break; }
+            const double w_ref = rad_w0[rb + i];
+            const double w_tol = 16.0 * DBL_EPSILON * fmax(1.0, fabs(w_ref));
+            if (fabs(tmp_w0[i] - w_ref) > w_tol) { match = 0; break; }
+        }
+        if (match) {
+            *rad_id_out = (uint16_t)r;
+            return AIM_OK;
+        }
+    }
+    if (*n_rprof_io >= rad_cap || *n_terms_io + u > term_cap) return AIM_ERR_RANGE;
+    const int32_t rid = (*n_rprof_io)++;
+    const int32_t base = *n_terms_io;
+    rad_off[rid] = base;
+    for (int32_t i = 0; i < u; ++i) {
+        const uint16_t eg = tmp_eg[i];
+        const double w0 = tmp_w0[i];
+        const double alpha = eg_meta[4u * (size_t)eg + 3u];
+        rad_eg[base + i] = eg;
+        rad_w0[base + i] = w0;
+        rad_w1[base + i] = -2.0 * alpha * w0;
+    }
+    *n_terms_io = base + u;
+    rad_off[rid + 1] = *n_terms_io;
+    *rad_id_out = (uint16_t)rid;
+    return AIM_OK;
+}
+
+static void aim_wfx_4c_build_j0_table(aim_wfx_4c_density *density)
+{
+    if (!density || density->j0_ready || !density->terms || !density->shell_off ||
+        !density->shell_active || !density->nz_c_off || !density->prim_comp_base ||
+        density->n_active_spinors <= 0 || density->n_prims <= 0 || density->n_prims > 512 ||
+        density->n_shells <= 0 || density->n_shells > 256 ||
+        !isfinite(density->max_abs_chunk_c) || !(density->max_abs_chunk_c < 1e40) ||
+        density->n_nz == 0) return;
+
+    const int32_t n_act = density->n_active_spinors;
+    const int32_t n_prims = density->n_prims;
+    const int32_t n_shells = density->n_shells;
+    int32_t *slot_mu = (int32_t *)malloc((size_t)n_prims * sizeof(int32_t));
+    uint8_t *sh_lmax = (uint8_t *)malloc((size_t)n_shells * sizeof(uint8_t));
+    uint16_t *sh_eg = (uint16_t *)calloc((size_t)n_shells, sizeof(uint16_t));
+    uint8_t *sh_comp = (uint8_t *)malloc((size_t)n_shells * sizeof(uint8_t));
+    int32_t *sh_slot_range = (int32_t *)calloc(2u * (size_t)n_shells, sizeof(int32_t));
+    double *eg_meta = (double *)malloc(4u * (size_t)n_shells * sizeof(double));
+    if (!slot_mu || !sh_lmax || !sh_eg || !sh_comp || !sh_slot_range || !eg_meta) {
+        free(slot_mu);
+        free(sh_lmax);
+        free(sh_eg);
+        free(sh_comp);
+        free(sh_slot_range);
+        free(eg_meta);
+        return;
+    }
+    int32_t n_eg = 0;
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        const size_t sb = density->shell_off[sh];
+        const size_t se = density->shell_off[sh + 1u];
+        int32_t mx = 0;
+        for (size_t mu = sb; mu < se; ++mu) {
+            const int32_t lx = density->terms[mu].exp_xyz[0];
+            const int32_t ly = density->terms[mu].exp_xyz[1];
+            const int32_t lz = density->terms[mu].exp_xyz[2];
+            if (lx < 0 || ly < 0 || lz < 0 ||
+                lx > AIM_MAX_PRIM_L || ly > AIM_MAX_PRIM_L || lz > AIM_MAX_PRIM_L) {
+                free(slot_mu); free(sh_lmax); free(sh_eg); free(sh_comp);
+                free(sh_slot_range); free(eg_meta);
+                return;
+            }
+            if (lx > mx) mx = lx;
+            if (ly > mx) mx = ly;
+            if (lz > mx) mx = lz;
+        }
+        sh_lmax[sh] = (uint8_t)mx;
+        if (!density->shell_active[sh] || sb >= se) {
+            sh_eg[sh] = 0u;
+            continue;
+        }
+        const aim_prim_term *rep = &density->terms[sb];
+        for (size_t mu = sb + 1u; mu < se; ++mu) {
+            const aim_prim_term *t = &density->terms[mu];
+            if (memcmp(&t->alpha, &rep->alpha, sizeof(rep->alpha)) != 0 ||
+                memcmp(t->center, rep->center, sizeof(rep->center)) != 0) {
+                free(slot_mu); free(sh_lmax); free(sh_eg); free(sh_comp);
+                free(sh_slot_range); free(eg_meta);
+                return;
+            }
+        }
+        int32_t found = n_eg;
+        for (int32_t g = 0; g < n_eg; ++g) {
+            const double *gm = eg_meta + 4u * (size_t)g;
+            if (memcmp(gm, rep->center, 3u * sizeof(double)) == 0 &&
+                memcmp(&gm[3], &rep->alpha, sizeof(double)) == 0) {
+                found = g;
+                break;
+            }
+        }
+        if (found == n_eg) {
+            double *gm = eg_meta + 4u * (size_t)n_eg;
+            gm[0] = rep->center[0];
+            gm[1] = rep->center[1];
+            gm[2] = rep->center[2];
+            gm[3] = rep->alpha;
+            ++n_eg;
+        }
+        sh_eg[sh] = (uint16_t)found;
+    }
+    int32_t nl = 0, ns = 0;
+    for (int32_t mu = 0; mu < n_prims; ++mu) {
+        const uint8_t base = density->prim_comp_base[mu];
+        if (base == 0u) slot_mu[mu] = nl++;
+        else if (base == 2u) slot_mu[mu] = ns++;
+        else {
+            free(slot_mu); free(sh_lmax); free(sh_eg); free(sh_comp);
+            free(sh_slot_range); free(eg_meta);
+            return;
+        }
+    }
+    if (nl > 256 || ns > 384 || (nl + ns) != n_prims || n_eg <= 0 || n_eg > 256) {
+        free(slot_mu); free(sh_lmax); free(sh_eg); free(sh_comp);
+        free(sh_slot_range); free(eg_meta);
+        return;
+    }
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        const size_t sb = density->shell_off[sh];
+        const size_t se = density->shell_off[sh + 1u];
+        if (!density->shell_active[sh] || sb >= se) {
+            sh_comp[sh] = 2u;
+            continue;
+        }
+        const uint8_t b0 = density->prim_comp_base[sb];
+        const int32_t s0 = slot_mu[sb];
+        int pure = 1;
+        for (size_t mu = sb + 1u; mu < se; ++mu) {
+            if (density->prim_comp_base[mu] != b0 || slot_mu[mu] != s0 + (int32_t)(mu - sb)) {
+                pure = 0;
+                break;
+            }
+        }
+        if (pure) {
+            sh_comp[sh] = (b0 == 0u) ? 0u : 1u;
+            sh_slot_range[2 * sh] = s0;
+            sh_slot_range[2 * sh + 1] = s0 + (int32_t)(se - sb);
+        } else {
+            sh_comp[sh] = 2u;
+        }
+    }
+
+    const size_t n_act_sz = (size_t)n_act;
+    const size_t nl_sz = (size_t)nl;
+    const size_t ns_sz = (size_t)ns;
+    double *cl_re = nl > 0 ? (double *)calloc(n_act_sz * 2u * nl_sz, sizeof(double)) : NULL;
+    double *cl_im = nl > 0 ? (double *)calloc(n_act_sz * 2u * nl_sz, sizeof(double)) : NULL;
+    double *cs_re = ns > 0 ? (double *)calloc(n_act_sz * 2u * ns_sz, sizeof(double)) : NULL;
+    double *cs_im = ns > 0 ? (double *)calloc(n_act_sz * 2u * ns_sz, sizeof(double)) : NULL;
+    double *tl_re = nl > 0 ? (double *)calloc(n_act_sz * 2u * nl_sz, sizeof(double)) : NULL;
+    double *tl_im = nl > 0 ? (double *)calloc(n_act_sz * 2u * nl_sz, sizeof(double)) : NULL;
+    double *ts_re = ns > 0 ? (double *)calloc(n_act_sz * 2u * ns_sz, sizeof(double)) : NULL;
+    double *ts_im = ns > 0 ? (double *)calloc(n_act_sz * 2u * ns_sz, sizeof(double)) : NULL;
+    double *p_ll = nl > 0 ? (double *)calloc(nl_sz * nl_sz, sizeof(double)) : NULL;
+    double *p_ss = ns > 0 ? (double *)calloc(ns_sz * ns_sz, sizeof(double)) : NULL;
+    double *vec_l = NULL, *vec_s = NULL, *vec_l_T = NULL, *vec_s_T = NULL;
+    double *ctr_xyz = NULL, *rad_w0 = NULL, *rad_w1 = NULL;
+    double *gvec_l_T = NULL, *gvec_s_T = NULL;
+    uint8_t *eg_cid = NULL, *ctr_lmax = NULL, *gl_cid = NULL, *gs_cid = NULL, *gl_lxyz = NULL, *gs_lxyz = NULL;
+    double *eg_alpha = NULL;
+    int32_t *rad_off = NULL;
+    uint16_t *rad_eg = NULL, *gl_rad = NULL, *gs_rad = NULL;
+    int32_t *l_runs = nl > 0 ? (int32_t *)malloc(4u * (size_t)nl * sizeof(int32_t)) : NULL;
+    int32_t *s_runs = ns > 0 ? (int32_t *)malloc(4u * (size_t)ns * sizeof(int32_t)) : NULL;
+    uint8_t *l_lxyz = nl > 0 ? (uint8_t *)malloc(3u * (size_t)nl * sizeof(uint8_t)) : NULL;
+    uint8_t *s_lxyz = ns > 0 ? (uint8_t *)malloc(3u * (size_t)ns * sizeof(uint8_t)) : NULL;
+    int32_t *l_slot_eg = nl > 0 ? (int32_t *)malloc((size_t)nl * sizeof(int32_t)) : NULL;
+    int32_t *s_slot_eg = ns > 0 ? (int32_t *)malloc((size_t)ns * sizeof(int32_t)) : NULL;
+    if ((nl > 0 && (!cl_re || !cl_im || !tl_re || !tl_im || !p_ll || !l_runs || !l_lxyz || !l_slot_eg)) ||
+        (ns > 0 && (!cs_re || !cs_im || !ts_re || !ts_im || !p_ss || !s_runs || !s_lxyz || !s_slot_eg))) goto fail;
+    for (int32_t j = 0; j < nl; ++j) l_slot_eg[j] = -1;
+    for (int32_t j = 0; j < ns; ++j) s_slot_eg[j] = -1;
+
+    int32_t n_l_runs = 0, n_s_runs = 0;
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        if (!density->shell_active[sh]) continue;
+        const size_t sb = density->shell_off[sh];
+        const size_t se = density->shell_off[sh + 1u];
+        if (sb >= se) continue;
+        const int32_t eg = (int32_t)sh_eg[sh];
+        size_t mu = sb;
+        while (mu < se) {
+            const uint8_t base = density->prim_comp_base[mu];
+            const int32_t slot_beg = slot_mu[mu];
+            int32_t run_lmax = 0;
+            size_t end_mu = mu;
+            while (end_mu < se && density->prim_comp_base[end_mu] == base) {
+                const int32_t slot = slot_mu[end_mu];
+                if (slot != slot_beg + (int32_t)(end_mu - mu)) break;
+                const int32_t lx = density->terms[end_mu].exp_xyz[0];
+                const int32_t ly = density->terms[end_mu].exp_xyz[1];
+                const int32_t lz = density->terms[end_mu].exp_xyz[2];
+                if (lx > run_lmax) run_lmax = lx;
+                if (ly > run_lmax) run_lmax = ly;
+                if (lz > run_lmax) run_lmax = lz;
+                if (base == 0u) {
+                    l_lxyz[3u * (size_t)slot] = (uint8_t)lx;
+                    l_lxyz[3u * (size_t)slot + 1u] = (uint8_t)ly;
+                    l_lxyz[3u * (size_t)slot + 2u] = (uint8_t)lz;
+                    l_slot_eg[slot] = eg;
+                } else {
+                    s_lxyz[3u * (size_t)slot] = (uint8_t)lx;
+                    s_lxyz[3u * (size_t)slot + 1u] = (uint8_t)ly;
+                    s_lxyz[3u * (size_t)slot + 2u] = (uint8_t)lz;
+                    s_slot_eg[slot] = eg;
+                }
+                ++end_mu;
+            }
+            const int32_t slot_end = slot_beg + (int32_t)(end_mu - mu);
+            if (base == 0u) {
+                if (n_l_runs > 0 && l_runs[4 * (n_l_runs - 1)] == eg &&
+                    l_runs[4 * (n_l_runs - 1) + 3] == slot_beg &&
+                    l_runs[4 * (n_l_runs - 1) + 1] == run_lmax) {
+                    l_runs[4 * (n_l_runs - 1) + 3] = slot_end;
+                } else {
+                    l_runs[4 * n_l_runs] = eg;
+                    l_runs[4 * n_l_runs + 1] = run_lmax;
+                    l_runs[4 * n_l_runs + 2] = slot_beg;
+                    l_runs[4 * n_l_runs + 3] = slot_end;
+                    ++n_l_runs;
+                }
+            } else {
+                if (n_s_runs > 0 && s_runs[4 * (n_s_runs - 1)] == eg &&
+                    s_runs[4 * (n_s_runs - 1) + 3] == slot_beg &&
+                    s_runs[4 * (n_s_runs - 1) + 1] == run_lmax) {
+                    s_runs[4 * (n_s_runs - 1) + 3] = slot_end;
+                } else {
+                    s_runs[4 * n_s_runs] = eg;
+                    s_runs[4 * n_s_runs + 1] = run_lmax;
+                    s_runs[4 * n_s_runs + 2] = slot_beg;
+                    s_runs[4 * n_s_runs + 3] = slot_end;
+                    ++n_s_runs;
+                }
+            }
+            mu = end_mu;
+        }
+    }
+
+    for (int32_t mu = 0; mu < n_prims; ++mu) {
+        const uint8_t base = density->prim_comp_base[mu];
+        const int32_t slot = slot_mu[mu];
+        for (int32_t sp = 0; sp < 2; ++sp) {
+            const size_t ch = (size_t)mu * 2u + (size_t)sp;
+            for (size_t m = density->nz_c_off[ch]; m < density->nz_c_off[ch + 1u]; ++m) {
+                const int32_t ai = density->nz_c_ai[m];
+                if (ai < 0 || ai >= n_act || !isfinite(density->nz_c_re[m]) ||
+                    !isfinite(density->nz_c_im[m])) goto fail;
+                if (base == 0u) {
+                    const size_t off = ((size_t)ai * 2u + (size_t)sp) * nl_sz + (size_t)slot;
+                    cl_re[off] = density->nz_c_re[m];
+                    cl_im[off] = density->nz_c_im[m];
+                } else {
+                    const size_t off = ((size_t)ai * 2u + (size_t)sp) * ns_sz + (size_t)slot;
+                    cs_re[off] = density->nz_c_re[m];
+                    cs_im[off] = density->nz_c_im[m];
+                }
+            }
+        }
+    }
+
+    for (size_t k = 0u; k < density->n_nz; ++k) {
+        const int32_t p = density->nz_ai_p[k];
+        const int32_t q = density->nz_ai_q[k];
+        const double dr = density->nz_re[k];
+        const double di = density->nz_im[k];
+        if (p < 0 || p >= n_act || q < 0 || q >= n_act || !isfinite(dr) || !isfinite(di)) goto fail;
+        for (int32_t sp = 0; sp < 2; ++sp) {
+            if (nl > 0) {
+                const size_t prow = ((size_t)p * 2u + (size_t)sp) * nl_sz;
+                const size_t qrow = ((size_t)q * 2u + (size_t)sp) * nl_sz;
+                for (size_t b = 0u; b < nl_sz; ++b) {
+                    const double cr = cl_re[qrow + b];
+                    const double ci = cl_im[qrow + b];
+                    tl_re[prow + b] += dr * cr - di * ci;
+                    tl_im[prow + b] += dr * ci + di * cr;
+                }
+            }
+            if (ns > 0) {
+                const size_t prow = ((size_t)p * 2u + (size_t)sp) * ns_sz;
+                const size_t qrow = ((size_t)q * 2u + (size_t)sp) * ns_sz;
+                for (size_t b = 0u; b < ns_sz; ++b) {
+                    const double cr = cs_re[qrow + b];
+                    const double ci = cs_im[qrow + b];
+                    ts_re[prow + b] += dr * cr - di * ci;
+                    ts_im[prow + b] += dr * ci + di * cr;
+                }
+            }
+        }
+    }
+
+    for (int32_t p = 0; p < n_act; ++p) {
+        for (int32_t sp = 0; sp < 2; ++sp) {
+            if (nl > 0) {
+                const size_t prow = ((size_t)p * 2u + (size_t)sp) * nl_sz;
+                for (size_t a = 0u; a < nl_sz; ++a) {
+                    const double ar = cl_re[prow + a];
+                    const double ai = cl_im[prow + a];
+                    if (ar == 0.0 && ai == 0.0) continue;
+                    double *dst = p_ll + a * nl_sz;
+                    for (size_t b = 0u; b < nl_sz; ++b) {
+                        dst[b] += ar * tl_re[prow + b] + ai * tl_im[prow + b];
+                    }
+                }
+            }
+            if (ns > 0) {
+                const size_t prow = ((size_t)p * 2u + (size_t)sp) * ns_sz;
+                for (size_t a = 0u; a < ns_sz; ++a) {
+                    const double ar = cs_re[prow + a];
+                    const double ai = cs_im[prow + a];
+                    if (ar == 0.0 && ai == 0.0) continue;
+                    double *dst = p_ss + a * ns_sz;
+                    for (size_t b = 0u; b < ns_sz; ++b) {
+                        dst[b] += ar * ts_re[prow + b] + ai * ts_im[prow + b];
+                    }
+                }
+            }
+        }
+    }
+
+    int32_t grp_ready = 0;
+    int32_t n_ctr = 0, n_rprof = 0, ngl = 0, ngs = 0;
+    int32_t grank_l = 0, grank_s = 0, grstride_l = 0, grstride_s = 0;
+    ctr_xyz = (double *)malloc(3u * (size_t)n_eg * sizeof(double));
+    eg_cid = (uint8_t *)malloc((size_t)n_eg * sizeof(uint8_t));
+    eg_alpha = (double *)malloc((size_t)n_eg * sizeof(double));
+    ctr_lmax = (uint8_t *)calloc((size_t)n_eg, sizeof(uint8_t));
+    if (ctr_xyz && eg_cid && eg_alpha && ctr_lmax) {
+        int ctr_ok = 1;
+        for (int32_t g = 0; g < n_eg; ++g) {
+            const double *gm = eg_meta + 4u * (size_t)g;
+            if (!(gm[3] > 0.0) || !isfinite(gm[3]) || !(gm[3] < 1e10)) { ctr_ok = 0; break; }
+            eg_alpha[g] = gm[3];
+            int32_t cid = n_ctr;
+            for (int32_t c = 0; c < n_ctr; ++c) {
+                if (memcmp(ctr_xyz + 3u * (size_t)c, gm, 3u * sizeof(double)) == 0) {
+                    cid = c;
+                    break;
+                }
+            }
+            if (cid == n_ctr) {
+                if (n_ctr >= 255) { ctr_ok = 0; break; }
+                memcpy(ctr_xyz + 3u * (size_t)n_ctr, gm, 3u * sizeof(double));
+                ++n_ctr;
+            }
+            eg_cid[g] = (uint8_t)cid;
+        }
+        int32_t *prim_grp_l = NULL, *prim_grp_s = NULL;
+        double *prim_w_l = NULL, *prim_w_s = NULL;
+        int32_t *grp_rep_l = NULL, *grp_rep_s = NULL;
+        double *p_ll_grp = NULL, *p_ss_grp = NULL, *gvec_l = NULL, *gvec_s = NULL;
+        if (ctr_ok && n_ctr > 0 &&
+            aim_wfx_4c_build_j0_ao_groups(nl, n_act, cl_re, cl_im, l_slot_eg, eg_cid, l_lxyz,
+                                          &ngl, &prim_grp_l, &prim_w_l, &grp_rep_l,
+                                          &gl_cid, &gl_lxyz) == AIM_OK &&
+            aim_wfx_4c_build_j0_ao_groups(ns, n_act, cs_re, cs_im, s_slot_eg, eg_cid, s_lxyz,
+                                          &ngs, &prim_grp_s, &prim_w_s, &grp_rep_s,
+                                          &gs_cid, &gs_lxyz) == AIM_OK &&
+            (ngl + ngs) > 0) {
+            const int32_t rad_cap = 256;
+            const int32_t term_cap = (nl + ns > 0) ? (nl + ns) : 1;
+            rad_off = (int32_t *)calloc((size_t)(rad_cap + 1), sizeof(*rad_off));
+            rad_eg = (uint16_t *)malloc((size_t)term_cap * sizeof(*rad_eg));
+            rad_w0 = (double *)malloc((size_t)term_cap * sizeof(*rad_w0));
+            rad_w1 = (double *)malloc((size_t)term_cap * sizeof(*rad_w1));
+            gl_rad = (uint16_t *)malloc((ngl > 0 ? (size_t)ngl : 1u) * sizeof(*gl_rad));
+            gs_rad = (uint16_t *)malloc((ngs > 0 ? (size_t)ngs : 1u) * sizeof(*gs_rad));
+            p_ll_grp = ngl > 0 ? (double *)malloc((size_t)ngl * (size_t)ngl * sizeof(double)) : NULL;
+            p_ss_grp = ngs > 0 ? (double *)malloc((size_t)ngs * (size_t)ngs * sizeof(double)) : NULL;
+            int grp_ok = rad_off && rad_eg && rad_w0 && rad_w1 && gl_rad && gs_rad &&
+                         (ngl == 0 || p_ll_grp) && (ngs == 0 || p_ss_grp);
+            int32_t n_terms = 0;
+            if (grp_ok) {
+                for (int32_t g = 0; g < ngl && grp_ok; ++g) {
+                    if (aim_wfx_4c_intern_j0_rad_profile(nl, g, prim_grp_l, prim_w_l, l_slot_eg,
+                                                         eg_meta, &n_rprof, rad_cap, rad_off,
+                                                         &n_terms, term_cap, rad_eg, rad_w0, rad_w1,
+                                                         &gl_rad[g]) != AIM_OK) grp_ok = 0;
+                }
+                for (int32_t g = 0; g < ngs && grp_ok; ++g) {
+                    if (aim_wfx_4c_intern_j0_rad_profile(ns, g, prim_grp_s, prim_w_s, s_slot_eg,
+                                                         eg_meta, &n_rprof, rad_cap, rad_off,
+                                                         &n_terms, term_cap, rad_eg, rad_w0, rad_w1,
+                                                         &gs_rad[g]) != AIM_OK) grp_ok = 0;
+                }
+            }
+            if (grp_ok && n_rprof > 0) {
+                for (int32_t a = 0; a < ngl; ++a) {
+                    const size_t ra = (size_t)grp_rep_l[a];
+                    for (int32_t b = 0; b < ngl; ++b)
+                        p_ll_grp[(size_t)a * (size_t)ngl + (size_t)b] =
+                            p_ll[ra * nl_sz + (size_t)grp_rep_l[b]];
+                }
+                for (int32_t a = 0; a < ngs; ++a) {
+                    const size_t ra = (size_t)grp_rep_s[a];
+                    for (int32_t b = 0; b < ngs; ++b)
+                        p_ss_grp[(size_t)a * (size_t)ngs + (size_t)b] =
+                            p_ss[ra * ns_sz + (size_t)grp_rep_s[b]];
+                }
+                int32_t gstride_l = 0, gstride_s = 0;
+                if (ngl > 0 && aim_wfx_4c_build_j0_block(ngl, p_ll_grp, &gstride_l, &grank_l, &gvec_l) != AIM_OK)
+                    grp_ok = 0;
+                if (grp_ok && ngs > 0 && aim_wfx_4c_build_j0_block(ngs, p_ss_grp, &gstride_s, &grank_s, &gvec_s) != AIM_OK)
+                    grp_ok = 0;
+                if (grp_ok) {
+                    grstride_l = grank_l > 0 ? ((grank_l + 3) & ~3) : 0;
+                    grstride_s = grank_s > 0 ? ((grank_s + 3) & ~3) : 0;
+                    if (grstride_l > 256 || grstride_s > 384) grp_ok = 0;
+                }
+                if (grp_ok) {
+                    gvec_l_T = (double *)calloc(grstride_l > 0 ? (size_t)ngl * (size_t)grstride_l : 1u, sizeof(double));
+                    gvec_s_T = (double *)calloc(grstride_s > 0 ? (size_t)ngs * (size_t)grstride_s : 1u, sizeof(double));
+                    if (!gvec_l_T || !gvec_s_T) grp_ok = 0;
+                }
+                if (grp_ok) {
+                    for (int32_t j = 0; j < ngl; ++j) {
+                        const uint8_t cid = gl_cid[j];
+                        const uint8_t *lxyz = gl_lxyz + 3u * (size_t)j;
+                        for (int q = 0; q < 3; ++q) {
+                            if (lxyz[q] > ctr_lmax[cid]) ctr_lmax[cid] = lxyz[q];
+                        }
+                    }
+                    for (int32_t j = 0; j < ngs; ++j) {
+                        const uint8_t cid = gs_cid[j];
+                        const uint8_t *lxyz = gs_lxyz + 3u * (size_t)j;
+                        for (int q = 0; q < 3; ++q) {
+                            if (lxyz[q] > ctr_lmax[cid]) ctr_lmax[cid] = lxyz[q];
+                        }
+                    }
+                    for (int32_t rb = 0; rb < grstride_l; rb += 4) {
+                        const int32_t tb = rb >> 2;
+                        const double *s0 = (rb + 0 < grank_l) ? (gvec_l + (size_t)(rb + 0) * (size_t)gstride_l) : NULL;
+                        const double *s1 = (rb + 1 < grank_l) ? (gvec_l + (size_t)(rb + 1) * (size_t)gstride_l) : NULL;
+                        const double *s2 = (rb + 2 < grank_l) ? (gvec_l + (size_t)(rb + 2) * (size_t)gstride_l) : NULL;
+                        const double *s3 = (rb + 3 < grank_l) ? (gvec_l + (size_t)(rb + 3) * (size_t)gstride_l) : NULL;
+                        double *dst = gvec_l_T + (size_t)tb * (size_t)ngl * 4u;
+                        for (int32_t j = 0; j < ngl; ++j) {
+                            dst[4u * (size_t)j + 0u] = s0 ? s0[j] : 0.0;
+                            dst[4u * (size_t)j + 1u] = s1 ? s1[j] : 0.0;
+                            dst[4u * (size_t)j + 2u] = s2 ? s2[j] : 0.0;
+                            dst[4u * (size_t)j + 3u] = s3 ? s3[j] : 0.0;
+                        }
+                    }
+                    for (int32_t rb = 0; rb < grstride_s; rb += 4) {
+                        const int32_t tb = rb >> 2;
+                        const double *s0 = (rb + 0 < grank_s) ? (gvec_s + (size_t)(rb + 0) * (size_t)gstride_s) : NULL;
+                        const double *s1 = (rb + 1 < grank_s) ? (gvec_s + (size_t)(rb + 1) * (size_t)gstride_s) : NULL;
+                        const double *s2 = (rb + 2 < grank_s) ? (gvec_s + (size_t)(rb + 2) * (size_t)gstride_s) : NULL;
+                        const double *s3 = (rb + 3 < grank_s) ? (gvec_s + (size_t)(rb + 3) * (size_t)gstride_s) : NULL;
+                        double *dst = gvec_s_T + (size_t)tb * (size_t)ngs * 4u;
+                        for (int32_t j = 0; j < ngs; ++j) {
+                            dst[4u * (size_t)j + 0u] = s0 ? s0[j] : 0.0;
+                            dst[4u * (size_t)j + 1u] = s1 ? s1[j] : 0.0;
+                            dst[4u * (size_t)j + 2u] = s2 ? s2[j] : 0.0;
+                            dst[4u * (size_t)j + 3u] = s3 ? s3[j] : 0.0;
+                        }
+                    }
+                    grp_ready = 1;
+                }
+            }
+        }
+        free(prim_grp_l); free(prim_grp_s);
+        free(prim_w_l); free(prim_w_s);
+        free(grp_rep_l); free(grp_rep_s);
+        free(p_ll_grp); free(p_ss_grp);
+        free(gvec_l); free(gvec_s);
+    }
+    if (!grp_ready) {
+        free(ctr_xyz); free(eg_cid); free(eg_alpha); free(ctr_lmax); free(rad_off); free(rad_eg); free(rad_w0); free(rad_w1);
+        free(gl_cid); free(gs_cid); free(gl_rad); free(gs_rad); free(gl_lxyz); free(gs_lxyz);
+        free(gvec_l_T); free(gvec_s_T);
+        ctr_xyz = NULL; eg_cid = NULL; eg_alpha = NULL; ctr_lmax = NULL; rad_off = NULL; rad_eg = NULL; rad_w0 = rad_w1 = NULL;
+        gl_cid = gs_cid = gl_lxyz = gs_lxyz = NULL; gl_rad = gs_rad = NULL;
+        gvec_l_T = gvec_s_T = NULL;
+        n_ctr = n_rprof = ngl = ngs = grank_l = grank_s = grstride_l = grstride_s = 0;
+    }
+
+    int32_t stride_l = 0, rank_l = 0, stride_s = 0, rank_s = 0;
+    if (nl > 0 && aim_wfx_4c_build_j0_block(nl, p_ll, &stride_l, &rank_l, &vec_l) != AIM_OK)
+        goto fail;
+    if (ns > 0 && aim_wfx_4c_build_j0_block(ns, p_ss, &stride_s, &rank_s, &vec_s) != AIM_OK)
+        goto fail;
+
+    const int32_t rstride_l = rank_l > 0 ? ((rank_l + 3) & ~3) : 0;
+    const int32_t rstride_s = rank_s > 0 ? ((rank_s + 3) & ~3) : 0;
+    if (rstride_l > 256 || rstride_s > 384) goto fail;
+    vec_l_T = (double *)calloc(rstride_l > 0 ? (size_t)nl * (size_t)rstride_l : 1u, sizeof(double));
+    vec_s_T = (double *)calloc(rstride_s > 0 ? (size_t)ns * (size_t)rstride_s : 1u, sizeof(double));
+    if (!vec_l_T || !vec_s_T) goto fail;
+    for (int32_t r = 0; r < rank_l; ++r) {
+        const double *src = vec_l + (size_t)r * (size_t)stride_l;
+        for (int32_t j = 0; j < nl; ++j)
+            vec_l_T[(size_t)j * (size_t)rstride_l + (size_t)r] = src[j];
+    }
+    for (int32_t r = 0; r < rank_s; ++r) {
+        const double *src = vec_s + (size_t)r * (size_t)stride_s;
+        for (int32_t j = 0; j < ns; ++j)
+            vec_s_T[(size_t)j * (size_t)rstride_s + (size_t)r] = src[j];
+    }
+
+    density->j0_nl = nl;
+    density->j0_ns = ns;
+    density->j0_stride_l = stride_l;
+    density->j0_stride_s = stride_s;
+    density->j0_rank_l = rank_l;
+    density->j0_rank_s = rank_s;
+    density->j0_rstride_l = rstride_l;
+    density->j0_rstride_s = rstride_s;
+    density->j0_n_eg = n_eg;
+    density->j0_slot_mu = slot_mu;
+    density->j0_sh_lmax = sh_lmax;
+    density->j0_sh_eg = sh_eg;
+    density->j0_sh_comp = sh_comp;
+    density->j0_n_l_runs = n_l_runs;
+    density->j0_n_s_runs = n_s_runs;
+    density->j0_l_runs = l_runs;
+    density->j0_s_runs = s_runs;
+    density->j0_l_lxyz = l_lxyz;
+    density->j0_s_lxyz = s_lxyz;
+    density->j0_sh_slot_range = sh_slot_range;
+    density->j0_eg_meta = eg_meta;
+    density->j0_vec_l = vec_l;
+    density->j0_vec_s = vec_s;
+    density->j0_vec_l_T = vec_l_T;
+    density->j0_vec_s_T = vec_s_T;
+    density->j0_grp_ready = grp_ready;
+    density->j0_n_ctr = n_ctr;
+    density->j0_ctr_xyz = ctr_xyz;
+    density->j0_eg_cid = eg_cid;
+    density->j0_eg_alpha = eg_alpha;
+    density->j0_ctr_lmax = ctr_lmax;
+    density->j0_n_rprof = n_rprof;
+    density->j0_rad_off = rad_off;
+    density->j0_rad_eg = rad_eg;
+    density->j0_rad_w0 = rad_w0;
+    density->j0_rad_w1 = rad_w1;
+    density->j0_ngl = ngl;
+    density->j0_ngs = ngs;
+    density->j0_grank_l = grank_l;
+    density->j0_grank_s = grank_s;
+    density->j0_grstride_l = grstride_l;
+    density->j0_grstride_s = grstride_s;
+    density->j0_gl_cid = gl_cid;
+    density->j0_gs_cid = gs_cid;
+    density->j0_gl_rad = gl_rad;
+    density->j0_gs_rad = gs_rad;
+    density->j0_gl_lxyz = gl_lxyz;
+    density->j0_gs_lxyz = gs_lxyz;
+    density->j0_gvec_l_T = gvec_l_T;
+    density->j0_gvec_s_T = gvec_s_T;
+    density->j0_ready = 1;
+    slot_mu = NULL;
+    sh_lmax = NULL;
+    sh_eg = NULL;
+    sh_comp = NULL;
+    l_runs = s_runs = NULL;
+    l_lxyz = s_lxyz = NULL;
+    sh_slot_range = NULL;
+    eg_meta = NULL;
+    vec_l = vec_s = vec_l_T = vec_s_T = NULL;
+    ctr_xyz = rad_w0 = rad_w1 = gvec_l_T = gvec_s_T = eg_alpha = NULL;
+    eg_cid = ctr_lmax = gl_cid = gs_cid = gl_lxyz = gs_lxyz = NULL;
+    rad_off = NULL;
+    rad_eg = gl_rad = gs_rad = NULL;
+
+fail:
+    free(ctr_xyz);
+    free(eg_cid);
+    free(eg_alpha);
+    free(ctr_lmax);
+    free(rad_off);
+    free(rad_eg);
+    free(rad_w0);
+    free(rad_w1);
+    free(gl_cid);
+    free(gs_cid);
+    free(gl_rad);
+    free(gs_rad);
+    free(gl_lxyz);
+    free(gs_lxyz);
+    free(gvec_l_T);
+    free(gvec_s_T);
+    free(l_slot_eg);
+    free(s_slot_eg);
+    free(vec_l_T);
+    free(vec_s_T);
+    free(vec_l);
+    free(vec_s);
+    free(p_ll);
+    free(p_ss);
+    free(tl_re);
+    free(tl_im);
+    free(ts_re);
+    free(ts_im);
+    free(cl_re);
+    free(cl_im);
+    free(cs_re);
+    free(cs_im);
+    free(slot_mu);
+    free(sh_lmax);
+    free(sh_eg);
+    free(sh_comp);
+    free(l_runs);
+    free(s_runs);
+    free(l_lxyz);
+    free(s_lxyz);
+    free(sh_slot_range);
+    free(eg_meta);
+}
+
+static int32_t aim_wfx_4c_eval_shifted_j0_grp_jet1(
+    const aim_wfx_4c_density *density, const double xyz[3],
+    double *shift_out, double *rho_out, double grad_out[3])
+{
+    const int32_t n_ctr = density->j0_n_ctr;
+    const int32_t n_eg = density->j0_n_eg;
+    const int32_t n_rprof = density->j0_n_rprof;
+    const double * restrict ctr_xyz = density->j0_ctr_xyz;
+    const uint8_t * restrict eg_cid = density->j0_eg_cid;
+    const double * restrict eg_alpha = density->j0_eg_alpha;
+    const uint8_t * restrict ctr_lmax = density->j0_ctr_lmax;
+    double ctr_r2[256];
+    for (int32_t c = 0; c < n_ctr; ++c) {
+        const double dx = xyz[0] - ctr_xyz[3u * (size_t)c];
+        const double dy = xyz[1] - ctr_xyz[3u * (size_t)c + 1u];
+        const double dz = xyz[2] - ctr_xyz[3u * (size_t)c + 2u];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        if (!(r2 < 1e10) || !isfinite(r2)) return 1;
+        ctr_r2[c] = r2;
+    }
+    double eg_e[256], eg_env[256];
+    double shift = INFINITY;
+    int32_t min_g = 0;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double e = eg_alpha[g] * ctr_r2[eg_cid[g]];
+        if (!isfinite(e)) return 1;
+        eg_e[g] = e;
+        if (e < shift) { shift = e; min_g = g; }
+    }
+    if (!isfinite(shift)) return AIM_ERR_RANGE;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double ex = eg_e[g] - shift;
+        if (!isfinite(ex)) return 1;
+        eg_env[g] = (g == min_g) ? 1.0 : ((ex >= 746.0) ? 0.0 : exp(-ex));
+    }
+    const int32_t * restrict rad_off = density->j0_rad_off;
+    const uint16_t * restrict rad_eg = density->j0_rad_eg;
+    const double * restrict rad_w0 = density->j0_rad_w0;
+    const double * restrict rad_w1 = density->j0_rad_w1;
+    double rad_f0[256], rad_f1[256];
+    for (int32_t rad = 0; rad < n_rprof; ++rad) {
+        double f0 = 0.0, f1 = 0.0;
+        for (int32_t m = rad_off[rad]; m < rad_off[rad + 1]; ++m) {
+            const double ev = eg_env[rad_eg[m]];
+            f0 += rad_w0[m] * ev;
+            f1 += rad_w1[m] * ev;
+        }
+        rad_f0[rad] = f0;
+        rad_f1[rad] = f1;
+    }
+
+    _Alignas(32) double xv[384][4];
+    int32_t v_off[384];
+    double rho_scaled = 0.0, g0 = 0.0, g1 = 0.0, g2 = 0.0;
+    double px[AIM_MAX_PRIM_L + 2], py[AIM_MAX_PRIM_L + 2], pz[AIM_MAX_PRIM_L + 2];
+    for (int comp = 0; comp < 2; ++comp) {
+        const int32_t n_grp = comp == 0 ? density->j0_ngl : density->j0_ngs;
+        const int32_t grstride = comp == 0 ? density->j0_grstride_l : density->j0_grstride_s;
+        if (grstride <= 0 || n_grp <= 0) continue;
+        const uint8_t * restrict g_cid = comp == 0 ? density->j0_gl_cid : density->j0_gs_cid;
+        const uint16_t * restrict g_rad = comp == 0 ? density->j0_gl_rad : density->j0_gs_rad;
+        const uint8_t * restrict g_lxyz = comp == 0 ? density->j0_gl_lxyz : density->j0_gs_lxyz;
+        const double * restrict vec_T = comp == 0 ? density->j0_gvec_l_T : density->j0_gvec_s_T;
+        int32_t last_cid = -1;
+        double dx = 0.0, dy = 0.0, dz = 0.0;
+        px[0] = py[0] = pz[0] = 1.0;
+        int32_t n_act = 0;
+        for (int32_t s = 0; s < n_grp; ++s) {
+            const uint16_t rad = g_rad[s];
+            const double f0 = rad_f0[rad];
+            const double f1 = rad_f1[rad];
+            if (f0 == 0.0 && f1 == 0.0) continue;
+            const int32_t cid = (int32_t)g_cid[s];
+            if (cid != last_cid) {
+                dx = xyz[0] - ctr_xyz[3u * (size_t)cid];
+                dy = xyz[1] - ctr_xyz[3u * (size_t)cid + 1u];
+                dz = xyz[2] - ctr_xyz[3u * (size_t)cid + 2u];
+                const int32_t lmax1 = (int32_t)ctr_lmax[cid] + 1;
+                for (int32_t m = 0; m < lmax1; ++m) {
+                    px[m + 1] = px[m] * dx;
+                    py[m + 1] = py[m] * dy;
+                    pz[m + 1] = pz[m] * dz;
+                }
+                last_cid = cid;
+            }
+            const uint8_t *lxyz = g_lxyz + 3u * (size_t)s;
+            const int32_t lx = (int32_t)lxyz[0];
+            const int32_t ly = (int32_t)lxyz[1];
+            const int32_t lz = (int32_t)lxyz[2];
+            const double px0 = px[lx], py0 = py[ly], pz0 = pz[lz];
+            const double dx_term = (lx > 0 ? (double)lx * px[lx - 1] * f0 : 0.0) + px[lx + 1] * f1;
+            const double dy_term = (ly > 0 ? (double)ly * py[ly - 1] * f0 : 0.0) + py[ly + 1] * f1;
+            const double dz_term = (lz > 0 ? (double)lz * pz[lz - 1] * f0 : 0.0) + pz[lz + 1] * f1;
+            const double pyz = py0 * pz0;
+            xv[n_act][0] = (px0 * pyz) * f0;
+            xv[n_act][1] = dx_term * pyz;
+            xv[n_act][2] = (px0 * pz0) * dy_term;
+            xv[n_act][3] = (px0 * py0) * dz_term;
+            v_off[n_act] = s;
+            ++n_act;
+        }
+        if (n_act <= 0) continue;
+        if (n_act == n_grp) {
+            for (int32_t rb = 0; rb < grstride; rb += 4) {
+                const double * restrict vp = vec_T + (size_t)rb * (size_t)n_grp;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d r0_lo = _mm_setzero_pd(), r0_hi = _mm_setzero_pd();
+                __m128d r1_lo = _mm_setzero_pd(), r1_hi = _mm_setzero_pd();
+                __m128d r2_lo = _mm_setzero_pd(), r2_hi = _mm_setzero_pd();
+                __m128d r3_lo = _mm_setzero_pd(), r3_hi = _mm_setzero_pd();
+                for (int32_t k = 0; k < n_grp; ++k, vp += 4) {
+                    const __m128d x_lo = _mm_load_pd(&xv[k][0]);
+                    const __m128d x_hi = _mm_load_pd(&xv[k][2]);
+                    const __m128d c0 = _mm_set1_pd(vp[0]);
+                    const __m128d c1 = _mm_set1_pd(vp[1]);
+                    const __m128d c2 = _mm_set1_pd(vp[2]);
+                    const __m128d c3 = _mm_set1_pd(vp[3]);
+                    r0_lo = _mm_add_pd(r0_lo, _mm_mul_pd(c0, x_lo));
+                    r0_hi = _mm_add_pd(r0_hi, _mm_mul_pd(c0, x_hi));
+                    r1_lo = _mm_add_pd(r1_lo, _mm_mul_pd(c1, x_lo));
+                    r1_hi = _mm_add_pd(r1_hi, _mm_mul_pd(c1, x_hi));
+                    r2_lo = _mm_add_pd(r2_lo, _mm_mul_pd(c2, x_lo));
+                    r2_hi = _mm_add_pd(r2_hi, _mm_mul_pd(c2, x_hi));
+                    r3_lo = _mm_add_pd(r3_lo, _mm_mul_pd(c3, x_lo));
+                    r3_hi = _mm_add_pd(r3_hi, _mm_mul_pd(c3, x_hi));
+                }
+                double a0[4], a1[4], a2[4], a3[4];
+                _mm_storeu_pd(&a0[0], r0_lo); _mm_storeu_pd(&a0[2], r0_hi);
+                _mm_storeu_pd(&a1[0], r1_lo); _mm_storeu_pd(&a1[2], r1_hi);
+                _mm_storeu_pd(&a2[0], r2_lo); _mm_storeu_pd(&a2[2], r2_hi);
+                _mm_storeu_pd(&a3[0], r3_lo); _mm_storeu_pd(&a3[2], r3_hi);
+                rho_scaled += (a0[0] * a0[0] + a1[0] * a1[0]) + (a2[0] * a2[0] + a3[0] * a3[0]);
+                g0 += 2.0 * ((a0[0] * a0[1] + a1[0] * a1[1]) + (a2[0] * a2[1] + a3[0] * a3[1]));
+                g1 += 2.0 * ((a0[0] * a0[2] + a1[0] * a1[2]) + (a2[0] * a2[2] + a3[0] * a3[2]));
+                g2 += 2.0 * ((a0[0] * a0[3] + a1[0] * a1[3]) + (a2[0] * a2[3] + a3[0] * a3[3]));
+#else
+                double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+                double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+                double a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+                double a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+                for (int32_t k = 0; k < n_grp; ++k, vp += 4) {
+                    const double x0 = xv[k][0], x1 = xv[k][1], x2 = xv[k][2], x3 = xv[k][3];
+                    const double c0 = vp[0], c1 = vp[1], c2 = vp[2], c3 = vp[3];
+                    a00 += c0 * x0; a01 += c0 * x1; a02 += c0 * x2; a03 += c0 * x3;
+                    a10 += c1 * x0; a11 += c1 * x1; a12 += c1 * x2; a13 += c1 * x3;
+                    a20 += c2 * x0; a21 += c2 * x1; a22 += c2 * x2; a23 += c2 * x3;
+                    a30 += c3 * x0; a31 += c3 * x1; a32 += c3 * x2; a33 += c3 * x3;
+                }
+                rho_scaled += (a00 * a00 + a10 * a10) + (a20 * a20 + a30 * a30);
+                g0 += 2.0 * ((a00 * a01 + a10 * a11) + (a20 * a21 + a30 * a31));
+                g1 += 2.0 * ((a00 * a02 + a10 * a12) + (a20 * a22 + a30 * a32));
+                g2 += 2.0 * ((a00 * a03 + a10 * a13) + (a20 * a23 + a30 * a33));
+#endif
+            }
+        } else {
+            for (int32_t rb = 0; rb < grstride; rb += 4) {
+                const double * restrict tile = vec_T + (size_t)rb * (size_t)n_grp;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d r0_lo = _mm_setzero_pd(), r0_hi = _mm_setzero_pd();
+                __m128d r1_lo = _mm_setzero_pd(), r1_hi = _mm_setzero_pd();
+                __m128d r2_lo = _mm_setzero_pd(), r2_hi = _mm_setzero_pd();
+                __m128d r3_lo = _mm_setzero_pd(), r3_hi = _mm_setzero_pd();
+                for (int32_t k = 0; k < n_act; ++k) {
+                    const __m128d x_lo = _mm_load_pd(&xv[k][0]);
+                    const __m128d x_hi = _mm_load_pd(&xv[k][2]);
+                    const double * restrict vp = tile + 4u * (size_t)v_off[k];
+                    const __m128d c0 = _mm_set1_pd(vp[0]);
+                    const __m128d c1 = _mm_set1_pd(vp[1]);
+                    const __m128d c2 = _mm_set1_pd(vp[2]);
+                    const __m128d c3 = _mm_set1_pd(vp[3]);
+                    r0_lo = _mm_add_pd(r0_lo, _mm_mul_pd(c0, x_lo));
+                    r0_hi = _mm_add_pd(r0_hi, _mm_mul_pd(c0, x_hi));
+                    r1_lo = _mm_add_pd(r1_lo, _mm_mul_pd(c1, x_lo));
+                    r1_hi = _mm_add_pd(r1_hi, _mm_mul_pd(c1, x_hi));
+                    r2_lo = _mm_add_pd(r2_lo, _mm_mul_pd(c2, x_lo));
+                    r2_hi = _mm_add_pd(r2_hi, _mm_mul_pd(c2, x_hi));
+                    r3_lo = _mm_add_pd(r3_lo, _mm_mul_pd(c3, x_lo));
+                    r3_hi = _mm_add_pd(r3_hi, _mm_mul_pd(c3, x_hi));
+                }
+                double a0[4], a1[4], a2[4], a3[4];
+                _mm_storeu_pd(&a0[0], r0_lo); _mm_storeu_pd(&a0[2], r0_hi);
+                _mm_storeu_pd(&a1[0], r1_lo); _mm_storeu_pd(&a1[2], r1_hi);
+                _mm_storeu_pd(&a2[0], r2_lo); _mm_storeu_pd(&a2[2], r2_hi);
+                _mm_storeu_pd(&a3[0], r3_lo); _mm_storeu_pd(&a3[2], r3_hi);
+                rho_scaled += (a0[0] * a0[0] + a1[0] * a1[0]) + (a2[0] * a2[0] + a3[0] * a3[0]);
+                g0 += 2.0 * ((a0[0] * a0[1] + a1[0] * a1[1]) + (a2[0] * a2[1] + a3[0] * a3[1]));
+                g1 += 2.0 * ((a0[0] * a0[2] + a1[0] * a1[2]) + (a2[0] * a2[2] + a3[0] * a3[2]));
+                g2 += 2.0 * ((a0[0] * a0[3] + a1[0] * a1[3]) + (a2[0] * a2[3] + a3[0] * a3[3]));
+#else
+                double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+                double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+                double a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+                double a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+                for (int32_t k = 0; k < n_act; ++k) {
+                    const double x0 = xv[k][0], x1 = xv[k][1], x2 = xv[k][2], x3 = xv[k][3];
+                    const double * restrict vp = tile + 4u * (size_t)v_off[k];
+                    const double c0 = vp[0], c1 = vp[1], c2 = vp[2], c3 = vp[3];
+                    a00 += c0 * x0; a01 += c0 * x1; a02 += c0 * x2; a03 += c0 * x3;
+                    a10 += c1 * x0; a11 += c1 * x1; a12 += c1 * x2; a13 += c1 * x3;
+                    a20 += c2 * x0; a21 += c2 * x1; a22 += c2 * x2; a23 += c2 * x3;
+                    a30 += c3 * x0; a31 += c3 * x1; a32 += c3 * x2; a33 += c3 * x3;
+                }
+                rho_scaled += (a00 * a00 + a10 * a10) + (a20 * a20 + a30 * a30);
+                g0 += 2.0 * ((a00 * a01 + a10 * a11) + (a20 * a21 + a30 * a31));
+                g1 += 2.0 * ((a00 * a02 + a10 * a12) + (a20 * a22 + a30 * a32));
+                g2 += 2.0 * ((a00 * a03 + a10 * a13) + (a20 * a23 + a30 * a33));
+#endif
+            }
+        }
+    }
+    *shift_out = shift;
+    *rho_out = rho_scaled;
+    grad_out[0] = g0;
+    grad_out[1] = g1;
+    grad_out[2] = g2;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_eval_shifted_j0_grp_jet0(
+    const aim_wfx_4c_density *density, const double xyz[3],
+    double *shift_out, double *rho_out)
+{
+    const int32_t n_ctr = density->j0_n_ctr;
+    const int32_t n_eg = density->j0_n_eg;
+    const int32_t n_rprof = density->j0_n_rprof;
+    const double * restrict ctr_xyz = density->j0_ctr_xyz;
+    const uint8_t * restrict eg_cid = density->j0_eg_cid;
+    const double * restrict eg_alpha = density->j0_eg_alpha;
+    const uint8_t * restrict ctr_lmax = density->j0_ctr_lmax;
+    double ctr_r2[256];
+    for (int32_t c = 0; c < n_ctr; ++c) {
+        const double dx = xyz[0] - ctr_xyz[3u * (size_t)c];
+        const double dy = xyz[1] - ctr_xyz[3u * (size_t)c + 1u];
+        const double dz = xyz[2] - ctr_xyz[3u * (size_t)c + 2u];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        if (!(r2 < 1e10) || !isfinite(r2)) return 1;
+        ctr_r2[c] = r2;
+    }
+    double eg_e[256], eg_env[256];
+    double shift = INFINITY;
+    int32_t min_g = 0;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double e = eg_alpha[g] * ctr_r2[eg_cid[g]];
+        if (!isfinite(e)) return 1;
+        eg_e[g] = e;
+        if (e < shift) { shift = e; min_g = g; }
+    }
+    if (!isfinite(shift)) return AIM_ERR_RANGE;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double ex = eg_e[g] - shift;
+        if (!isfinite(ex)) return 1;
+        eg_env[g] = (g == min_g) ? 1.0 : ((ex >= 746.0) ? 0.0 : exp(-ex));
+    }
+    const int32_t * restrict rad_off = density->j0_rad_off;
+    const uint16_t * restrict rad_eg = density->j0_rad_eg;
+    const double * restrict rad_w0 = density->j0_rad_w0;
+    double rad_f0[256];
+    for (int32_t rad = 0; rad < n_rprof; ++rad) {
+        double f0 = 0.0;
+        for (int32_t m = rad_off[rad]; m < rad_off[rad + 1]; ++m)
+            f0 += rad_w0[m] * eg_env[rad_eg[m]];
+        rad_f0[rad] = f0;
+    }
+    double xv0[384];
+    int32_t v_off[384];
+    double rho_scaled = 0.0;
+    double px[AIM_MAX_PRIM_L + 1], py[AIM_MAX_PRIM_L + 1], pz[AIM_MAX_PRIM_L + 1];
+    for (int comp = 0; comp < 2; ++comp) {
+        const int32_t n_grp = comp == 0 ? density->j0_ngl : density->j0_ngs;
+        const int32_t grstride = comp == 0 ? density->j0_grstride_l : density->j0_grstride_s;
+        if (grstride <= 0 || n_grp <= 0) continue;
+        const uint8_t * restrict g_cid = comp == 0 ? density->j0_gl_cid : density->j0_gs_cid;
+        const uint16_t * restrict g_rad = comp == 0 ? density->j0_gl_rad : density->j0_gs_rad;
+        const uint8_t * restrict g_lxyz = comp == 0 ? density->j0_gl_lxyz : density->j0_gs_lxyz;
+        const double * restrict vec_T = comp == 0 ? density->j0_gvec_l_T : density->j0_gvec_s_T;
+        int32_t last_cid = -1;
+        double dx = 0.0, dy = 0.0, dz = 0.0;
+        px[0] = py[0] = pz[0] = 1.0;
+        int32_t n_act = 0;
+        for (int32_t s = 0; s < n_grp; ++s) {
+            const double f0 = rad_f0[g_rad[s]];
+            if (f0 == 0.0) continue;
+            const int32_t cid = (int32_t)g_cid[s];
+            if (cid != last_cid) {
+                dx = xyz[0] - ctr_xyz[3u * (size_t)cid];
+                dy = xyz[1] - ctr_xyz[3u * (size_t)cid + 1u];
+                dz = xyz[2] - ctr_xyz[3u * (size_t)cid + 2u];
+                const int32_t lmax = (int32_t)ctr_lmax[cid];
+                for (int32_t m = 0; m < lmax; ++m) {
+                    px[m + 1] = px[m] * dx;
+                    py[m + 1] = py[m] * dy;
+                    pz[m + 1] = pz[m] * dz;
+                }
+                last_cid = cid;
+            }
+            const uint8_t *lxyz = g_lxyz + 3u * (size_t)s;
+            const int32_t lx = (int32_t)lxyz[0];
+            const int32_t ly = (int32_t)lxyz[1];
+            const int32_t lz = (int32_t)lxyz[2];
+            xv0[n_act] = (px[lx] * py[ly] * pz[lz]) * f0;
+            v_off[n_act] = s;
+            ++n_act;
+        }
+        if (n_act <= 0) continue;
+        if (n_act == n_grp) {
+            for (int32_t rb = 0; rb < grstride; rb += 4) {
+                const double * restrict vp = vec_T + (size_t)rb * (size_t)n_grp;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d r01 = _mm_setzero_pd(), r23 = _mm_setzero_pd();
+                for (int32_t k = 0; k < n_grp; ++k, vp += 4) {
+                    const __m128d x0 = _mm_set1_pd(xv0[k]);
+                    r01 = _mm_add_pd(r01, _mm_mul_pd(x0, _mm_loadu_pd(vp)));
+                    r23 = _mm_add_pd(r23, _mm_mul_pd(x0, _mm_loadu_pd(vp + 2)));
+                }
+                double a[4];
+                _mm_storeu_pd(&a[0], r01);
+                _mm_storeu_pd(&a[2], r23);
+                rho_scaled += (a[0] * a[0] + a[1] * a[1]) + (a[2] * a[2] + a[3] * a[3]);
+#else
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (int32_t k = 0; k < n_grp; ++k, vp += 4) {
+                    const double x0 = xv0[k];
+                    a0 += vp[0] * x0; a1 += vp[1] * x0; a2 += vp[2] * x0; a3 += vp[3] * x0;
+                }
+                rho_scaled += (a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3);
+#endif
+            }
+        } else {
+            for (int32_t rb = 0; rb < grstride; rb += 4) {
+                const double * restrict tile = vec_T + (size_t)rb * (size_t)n_grp;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d r01 = _mm_setzero_pd(), r23 = _mm_setzero_pd();
+                for (int32_t k = 0; k < n_act; ++k) {
+                    const __m128d x0 = _mm_set1_pd(xv0[k]);
+                    const double * restrict vp = tile + 4u * (size_t)v_off[k];
+                    r01 = _mm_add_pd(r01, _mm_mul_pd(x0, _mm_loadu_pd(vp)));
+                    r23 = _mm_add_pd(r23, _mm_mul_pd(x0, _mm_loadu_pd(vp + 2)));
+                }
+                double a[4];
+                _mm_storeu_pd(&a[0], r01);
+                _mm_storeu_pd(&a[2], r23);
+                rho_scaled += (a[0] * a[0] + a[1] * a[1]) + (a[2] * a[2] + a[3] * a[3]);
+#else
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (int32_t k = 0; k < n_act; ++k) {
+                    const double x0 = xv0[k];
+                    const double * restrict vp = tile + 4u * (size_t)v_off[k];
+                    a0 += vp[0] * x0; a1 += vp[1] * x0; a2 += vp[2] * x0; a3 += vp[3] * x0;
+                }
+                rho_scaled += (a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3);
+#endif
+            }
+        }
+    }
+    *shift_out = shift;
+    *rho_out = rho_scaled;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_eval_shifted_j0_jet1(
+    const aim_wfx_4c_density *density, const double xyz[3],
+    double *shift_out, double *rho_out, double grad_out[3])
+{
+    if (!density || !density->j0_ready) return 1;
+    if (density->j0_grp_ready)
+        return aim_wfx_4c_eval_shifted_j0_grp_jet1(density, xyz, shift_out, rho_out, grad_out);
+    const int32_t nl = density->j0_nl;
+    const int32_t ns = density->j0_ns;
+    const int32_t n_eg = density->j0_n_eg;
+    const double * restrict eg_meta = density->j0_eg_meta;
+
+    double eg_dx[256], eg_dy[256], eg_dz[256], eg_e[256], eg_env[256];
+    double shift = INFINITY;
+    int32_t min_g = 0;
+    int have_prev = 0;
+    double prev_cx = 0.0, prev_cy = 0.0, prev_cz = 0.0;
+    double prev_dx = 0.0, prev_dy = 0.0, prev_dz = 0.0, prev_r2 = 0.0;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double *gm = eg_meta + 4u * (size_t)g;
+        const double alpha = gm[3];
+        if (!(alpha > 0.0) || !isfinite(alpha)) return AIM_ERR_RANGE;
+        double dx, dy, dz, r2;
+        if (have_prev && gm[0] == prev_cx && gm[1] == prev_cy && gm[2] == prev_cz) {
+            dx = prev_dx; dy = prev_dy; dz = prev_dz; r2 = prev_r2;
+        } else {
+            dx = xyz[0] - gm[0];
+            dy = xyz[1] - gm[1];
+            dz = xyz[2] - gm[2];
+            r2 = dx * dx + dy * dy + dz * dz;
+            prev_cx = gm[0]; prev_cy = gm[1]; prev_cz = gm[2];
+            prev_dx = dx; prev_dy = dy; prev_dz = dz; prev_r2 = r2;
+            have_prev = 1;
+        }
+        const double e = alpha * r2;
+        if (!(r2 < 1e10 && alpha < 1e10) || !isfinite(e)) return 1;
+        eg_dx[g] = dx; eg_dy[g] = dy; eg_dz[g] = dz; eg_e[g] = e;
+        if (e < shift) { shift = e; min_g = g; }
+    }
+    if (!isfinite(shift)) return AIM_ERR_RANGE;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double ex = eg_e[g] - shift;
+        if (!isfinite(ex)) return 1;
+        eg_env[g] = (g == min_g) ? 1.0 : ((ex >= 746.0) ? 0.0 : exp(-ex));
+    }
+
+    const int32_t rstride_l = density->j0_rstride_l;
+    const int32_t rstride_s = density->j0_rstride_s;
+    const double * restrict vec_l_T = density->j0_vec_l_T;
+    const double * restrict vec_s_T = density->j0_vec_s_T;
+    double tx[AIM_MAX_PRIM_L + 1][3], ty[AIM_MAX_PRIM_L + 1][3], tz[AIM_MAX_PRIM_L + 1][3];
+    _Alignas(32) double xv[384][4];
+    int32_t v_off[384];
+    double rho_scaled = 0.0, g0 = 0.0, g1 = 0.0, g2 = 0.0;
+
+    for (int comp = 0; comp < 2; ++comp) {
+        const int32_t n_prim = comp == 0 ? nl : ns;
+        const int32_t rstride = comp == 0 ? rstride_l : rstride_s;
+        if (rstride <= 0 || n_prim <= 0) continue;
+        const int32_t n_runs = comp == 0 ? density->j0_n_l_runs : density->j0_n_s_runs;
+        const int32_t * restrict runs = comp == 0 ? density->j0_l_runs : density->j0_s_runs;
+        const uint8_t * restrict lxyz_arr = comp == 0 ? density->j0_l_lxyz : density->j0_s_lxyz;
+        const double * restrict vec_T = comp == 0 ? vec_l_T : vec_s_T;
+        int32_t n_act = 0;
+        for (int32_t ri = 0; ri < n_runs; ++ri) {
+            const int32_t eg = runs[4 * ri];
+            const double e_env = eg_env[eg];
+            if (e_env == 0.0) continue;
+            const int32_t lmax = runs[4 * ri + 1];
+            const int32_t sb = runs[4 * ri + 2];
+            const int32_t se = runs[4 * ri + 3];
+            const double alpha = eg_meta[4u * (size_t)eg + 3u];
+            const double a2 = 2.0 * alpha;
+            const double dx = eg_dx[eg], dy = eg_dy[eg], dz = eg_dz[eg];
+            if (lmax == 0) {
+                const double v1 = (-a2 * dx) * e_env;
+                const double v2 = (-a2 * dy) * e_env;
+                const double v3 = (-a2 * dz) * e_env;
+                for (int32_t s = sb; s < se; ++s) {
+                    xv[n_act][0] = e_env;
+                    xv[n_act][1] = v1;
+                    xv[n_act][2] = v2;
+                    xv[n_act][3] = v3;
+                    v_off[n_act] = s;
+                    ++n_act;
+                }
+            } else if (lmax == 1) {
+                const double tx0[2] = {1.0, dx}, tx1[2] = {-a2 * dx, 1.0 - a2 * dx * dx};
+                const double ty0[2] = {1.0, dy}, ty1[2] = {-a2 * dy, 1.0 - a2 * dy * dy};
+                const double tz0[2] = {1.0, dz}, tz1[2] = {-a2 * dz, 1.0 - a2 * dz * dz};
+                for (int32_t s = sb; s < se; ++s) {
+                    const uint8_t *lxyz = lxyz_arr + 3u * (size_t)s;
+                    const double px0 = tx0[lxyz[0]], py0 = ty0[lxyz[1]], pz0 = tz0[lxyz[2]];
+                    const double pyz0 = (py0 * pz0) * e_env;
+                    xv[n_act][0] = px0 * pyz0;
+                    xv[n_act][1] = tx1[lxyz[0]] * pyz0;
+                    xv[n_act][2] = (px0 * ty1[lxyz[1]] * pz0) * e_env;
+                    xv[n_act][3] = (px0 * py0 * tz1[lxyz[2]]) * e_env;
+                    v_off[n_act] = s;
+                    ++n_act;
+                }
+            } else if (lmax == 2) {
+                const double dx2 = dx * dx, dy2 = dy * dy, dz2 = dz * dz;
+                const double tx0[3] = {1.0, dx, dx2};
+                const double tx1[3] = {-a2 * dx, 1.0 - a2 * dx2, 2.0 * dx - a2 * dx * dx2};
+                const double ty0[3] = {1.0, dy, dy2};
+                const double ty1[3] = {-a2 * dy, 1.0 - a2 * dy2, 2.0 * dy - a2 * dy * dy2};
+                const double tz0[3] = {1.0, dz, dz2};
+                const double tz1[3] = {-a2 * dz, 1.0 - a2 * dz2, 2.0 * dz - a2 * dz * dz2};
+                for (int32_t s = sb; s < se; ++s) {
+                    const uint8_t *lxyz = lxyz_arr + 3u * (size_t)s;
+                    const double px0 = tx0[lxyz[0]], py0 = ty0[lxyz[1]], pz0 = tz0[lxyz[2]];
+                    const double pyz0 = (py0 * pz0) * e_env;
+                    xv[n_act][0] = px0 * pyz0;
+                    xv[n_act][1] = tx1[lxyz[0]] * pyz0;
+                    xv[n_act][2] = (px0 * ty1[lxyz[1]] * pz0) * e_env;
+                    xv[n_act][3] = (px0 * py0 * tz1[lxyz[2]]) * e_env;
+                    v_off[n_act] = s;
+                    ++n_act;
+                }
+            } else {
+                aim_wfx_4c_fill_poly1d_upto(dx, alpha, 1, lmax, tx);
+                aim_wfx_4c_fill_poly1d_upto(dy, alpha, 1, lmax, ty);
+                aim_wfx_4c_fill_poly1d_upto(dz, alpha, 1, lmax, tz);
+                for (int32_t s = sb; s < se; ++s) {
+                    const uint8_t *lxyz = lxyz_arr + 3u * (size_t)s;
+                    const double *px = tx[lxyz[0]], *py = ty[lxyz[1]], *pz = tz[lxyz[2]];
+                    const double pyz0 = (py[0] * pz[0]) * e_env;
+                    xv[n_act][0] = px[0] * pyz0;
+                    xv[n_act][1] = px[1] * pyz0;
+                    xv[n_act][2] = (px[0] * py[1] * pz[0]) * e_env;
+                    xv[n_act][3] = (px[0] * py[0] * pz[1]) * e_env;
+                    v_off[n_act] = s;
+                    ++n_act;
+                }
+            }
+        }
+        if (n_act <= 0) continue;
+        if (n_act == n_prim && v_off[0] == 0) {
+            for (int32_t rb = 0; rb < rstride; rb += 2) {
+                double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+                double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+                const double * restrict vp = vec_T + (size_t)rb;
+                for (int32_t k = 0; k < n_prim; ++k, vp += rstride) {
+                    const double x0 = xv[k][0], x1 = xv[k][1], x2 = xv[k][2], x3 = xv[k][3];
+                    const double c0 = vp[0], c1 = vp[1];
+                    a00 += c0 * x0; a01 += c0 * x1; a02 += c0 * x2; a03 += c0 * x3;
+                    a10 += c1 * x0; a11 += c1 * x1; a12 += c1 * x2; a13 += c1 * x3;
+                }
+                rho_scaled += a00 * a00 + a10 * a10;
+                g0 += 2.0 * (a00 * a01 + a10 * a11);
+                g1 += 2.0 * (a00 * a02 + a10 * a12);
+                g2 += 2.0 * (a00 * a03 + a10 * a13);
+            }
+        } else {
+            for (int32_t rb = 0; rb < rstride; rb += 2) {
+                double a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+                double a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+                for (int32_t k = 0; k < n_act; ++k) {
+                    const double x0 = xv[k][0], x1 = xv[k][1], x2 = xv[k][2], x3 = xv[k][3];
+                    const double * restrict vp = vec_T + (size_t)v_off[k] * (size_t)rstride + (size_t)rb;
+                    const double c0 = vp[0], c1 = vp[1];
+                    a00 += c0 * x0; a01 += c0 * x1; a02 += c0 * x2; a03 += c0 * x3;
+                    a10 += c1 * x0; a11 += c1 * x1; a12 += c1 * x2; a13 += c1 * x3;
+                }
+                rho_scaled += a00 * a00 + a10 * a10;
+                g0 += 2.0 * (a00 * a01 + a10 * a11);
+                g1 += 2.0 * (a00 * a02 + a10 * a12);
+                g2 += 2.0 * (a00 * a03 + a10 * a13);
+            }
+        }
+    }
+    *shift_out = shift;
+    *rho_out = rho_scaled;
+    grad_out[0] = g0;
+    grad_out[1] = g1;
+    grad_out[2] = g2;
+    return AIM_OK;
+}
+
+static int32_t aim_wfx_4c_eval_shifted_j0_jet(
+    const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order,
+    double *shift_out, double *rho_out, double grad_out[3], double hess_out[9])
+{
+    if (!density || !density->j0_ready || !density->j0_slot_mu || !density->j0_sh_lmax ||
+        !density->j0_sh_eg || !density->j0_sh_comp || !density->j0_sh_slot_range ||
+        !density->j0_eg_meta || !density->j0_vec_l_T || !density->j0_vec_s_T ||
+        density->j0_n_eg <= 0 || density->j0_n_eg > 256 ||
+        !density->terms || !density->shell_off || !density->shell_active ||
+        !density->prim_comp_base || density->n_shells <= 0 || density->n_shells > 256 ||
+        density->n_prims <= 0 || density->n_prims > 512 ||
+        density->j0_nl < 0 || density->j0_nl > 256 ||
+        density->j0_ns < 0 || density->j0_ns > 384 ||
+        (density->j0_nl > 0 && (!density->j0_l_runs || !density->j0_l_lxyz)) ||
+        (density->j0_ns > 0 && (!density->j0_s_runs || !density->j0_s_lxyz)) ||
+        density->j0_n_l_runs < 0 || density->j0_n_l_runs > density->j0_nl ||
+        density->j0_n_s_runs < 0 || density->j0_n_s_runs > density->j0_ns ||
+        density->j0_rank_l < 0 || density->j0_rank_l > density->j0_rstride_l ||
+        density->j0_rank_s < 0 || density->j0_rank_s > density->j0_rstride_s ||
+        density->j0_rstride_l < 0 || density->j0_rstride_l > 256 ||
+        density->j0_rstride_s < 0 || density->j0_rstride_s > 384 ||
+        density->j0_stride_l < 0 || density->j0_stride_l > 256 ||
+        density->j0_stride_s < 0 || density->j0_stride_s > 384) return 1;
+    if (deriv_order == 1)
+        return aim_wfx_4c_eval_shifted_j0_jet1(density, xyz, shift_out, rho_out, grad_out);
+    if (deriv_order == 0 && density->j0_grp_ready)
+        return aim_wfx_4c_eval_shifted_j0_grp_jet0(density, xyz, shift_out, rho_out);
+    const int32_t n_shells = density->n_shells;
+    const int32_t nl = density->j0_nl;
+    const int32_t ns = density->j0_ns;
+    const int32_t stride_l = density->j0_stride_l;
+    const int32_t stride_s = density->j0_stride_s;
+    const int32_t n_eg = density->j0_n_eg;
+    const int32_t * restrict slot_mu = density->j0_slot_mu;
+    const uint8_t * restrict comp_base = density->prim_comp_base;
+    const uint16_t * restrict sh_eg = density->j0_sh_eg;
+    const double * restrict eg_meta = density->j0_eg_meta;
+
+    double eg_dx[256], eg_dy[256], eg_dz[256], eg_e[256], eg_env[256];
+    double shift = INFINITY;
+    int32_t min_g = 0;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double *gm = eg_meta + 4u * (size_t)g;
+        const double alpha = gm[3];
+        if (!(alpha > 0.0) || !isfinite(alpha)) return AIM_ERR_RANGE;
+        const double dx = xyz[0] - gm[0];
+        const double dy = xyz[1] - gm[1];
+        const double dz = xyz[2] - gm[2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double e = alpha * r2;
+        if (!(r2 < 1e10 && alpha < 1e10) || !isfinite(e)) return 1;
+        eg_dx[g] = dx; eg_dy[g] = dy; eg_dz[g] = dz; eg_e[g] = e;
+        if (e < shift) { shift = e; min_g = g; }
+    }
+    if (!isfinite(shift)) return AIM_ERR_RANGE;
+    for (int32_t g = 0; g < n_eg; ++g) {
+        const double ex = eg_e[g] - shift;
+        if (!isfinite(ex)) return 1;
+        eg_env[g] = (g == min_g) ? 1.0 : ((ex >= 746.0) ? 0.0 : exp(-ex));
+    }
+
+    double tx[AIM_MAX_PRIM_L + 1][3], ty[AIM_MAX_PRIM_L + 1][3], tz[AIM_MAX_PRIM_L + 1][3];
+
+    if (deriv_order == 2) {
+        static const int32_t second_comp[3][3] = {{4, 5, 6}, {5, 7, 8}, {6, 8, 9}};
+        _Alignas(32) double jet_l2[10][256];
+        _Alignas(32) double jet_s2[10][384];
+        for (int q = 0; q < 10; ++q) {
+            for (int32_t j = nl; j < stride_l; ++j) jet_l2[q][j] = 0.0;
+            for (int32_t j = ns; j < stride_s; ++j) jet_s2[q][j] = 0.0;
+        }
+        for (int32_t sh = 0; sh < n_shells; ++sh) {
+            const size_t sb = density->shell_off[sh];
+            const size_t se = density->shell_off[sh + 1u];
+            if (!density->shell_active[sh]) {
+                for (size_t mu = sb; mu < se; ++mu) {
+                    const int32_t slot = slot_mu[mu];
+                    if (comp_base[mu] == 0u) {
+                        for (int q = 0; q < 10; ++q) jet_l2[q][slot] = 0.0;
+                    } else {
+                        for (int q = 0; q < 10; ++q) jet_s2[q][slot] = 0.0;
+                    }
+                }
+                continue;
+            }
+            const uint16_t eg = sh_eg[sh];
+            const double e_env = eg_env[eg];
+            if (e_env == 0.0) {
+                for (size_t mu = sb; mu < se; ++mu) {
+                    const int32_t slot = slot_mu[mu];
+                    if (comp_base[mu] == 0u) {
+                        for (int q = 0; q < 10; ++q) jet_l2[q][slot] = 0.0;
+                    } else {
+                        for (int q = 0; q < 10; ++q) jet_s2[q][slot] = 0.0;
+                    }
+                }
+                continue;
+            }
+            const int32_t sh_lmax = (int32_t)density->j0_sh_lmax[sh];
+            const double last_a = eg_meta[4u * (size_t)eg + 3u];
+            aim_wfx_4c_fill_poly1d_upto(eg_dx[eg], last_a, 2, sh_lmax, tx);
+            aim_wfx_4c_fill_poly1d_upto(eg_dy[eg], last_a, 2, sh_lmax, ty);
+            aim_wfx_4c_fill_poly1d_upto(eg_dz[eg], last_a, 2, sh_lmax, tz);
+            for (size_t mu = sb; mu < se; ++mu) {
+                const aim_prim_term *term = &density->terms[mu];
+                const double *px = tx[term->exp_xyz[0]];
+                const double *py = ty[term->exp_xyz[1]];
+                const double *pz = tz[term->exp_xyz[2]];
+                const double v[10] = {
+                    (px[0] * py[0] * pz[0]) * e_env,
+                    (px[1] * py[0] * pz[0]) * e_env,
+                    (px[0] * py[1] * pz[0]) * e_env,
+                    (px[0] * py[0] * pz[1]) * e_env,
+                    (px[2] * py[0] * pz[0]) * e_env,
+                    (px[1] * py[1] * pz[0]) * e_env,
+                    (px[1] * py[0] * pz[1]) * e_env,
+                    (px[0] * py[2] * pz[0]) * e_env,
+                    (px[0] * py[1] * pz[1]) * e_env,
+                    (px[0] * py[0] * pz[2]) * e_env
+                };
+                const int32_t slot = slot_mu[mu];
+                if (comp_base[mu] == 0u) {
+                    for (int q = 0; q < 10; ++q) jet_l2[q][slot] = v[q];
+                } else {
+                    for (int q = 0; q < 10; ++q) jet_s2[q][slot] = v[q];
+                }
+            }
+        }
+        double rho_scaled = 0.0, grad_scaled[3] = {0.0, 0.0, 0.0}, hess_scaled[9] = {0.0};
+        for (int32_t r = 0; r < density->j0_rank_l; ++r) {
+            const double * restrict vr = density->j0_vec_l + (size_t)r * (size_t)stride_l;
+            double p[10] = {0.0};
+            for (int q = 0; q < 10; ++q) {
+                const double * restrict jq = jet_l2[q];
+                double acc = 0.0;
+                for (int32_t j = 0; j < stride_l; ++j) acc += vr[j] * jq[j];
+                p[q] = acc;
+            }
+            rho_scaled += p[0] * p[0];
+            for (int axis = 0; axis < 3; ++axis) grad_scaled[axis] += 2.0 * p[axis + 1] * p[0];
+            for (int i = 0; i < 3; ++i) {
+                for (int j = i; j < 3; ++j) {
+                    const double h = 2.0 * (p[second_comp[i][j]] * p[0] + p[i + 1] * p[j + 1]);
+                    hess_scaled[3 * i + j] += h;
+                    if (i != j) hess_scaled[3 * j + i] += h;
+                }
+            }
+        }
+        for (int32_t r = 0; r < density->j0_rank_s; ++r) {
+            const double * restrict vr = density->j0_vec_s + (size_t)r * (size_t)stride_s;
+            double p[10] = {0.0};
+            for (int q = 0; q < 10; ++q) {
+                const double * restrict jq = jet_s2[q];
+                double acc = 0.0;
+                for (int32_t j = 0; j < stride_s; ++j) acc += vr[j] * jq[j];
+                p[q] = acc;
+            }
+            rho_scaled += p[0] * p[0];
+            for (int axis = 0; axis < 3; ++axis) grad_scaled[axis] += 2.0 * p[axis + 1] * p[0];
+            for (int i = 0; i < 3; ++i) {
+                for (int j = i; j < 3; ++j) {
+                    const double h = 2.0 * (p[second_comp[i][j]] * p[0] + p[i + 1] * p[j + 1]);
+                    hess_scaled[3 * i + j] += h;
+                    if (i != j) hess_scaled[3 * j + i] += h;
+                }
+            }
+        }
+        *shift_out = shift;
+        *rho_out = rho_scaled;
+        memcpy(grad_out, grad_scaled, sizeof(grad_scaled));
+        memcpy(hess_out, hess_scaled, sizeof(hess_scaled));
+        return AIM_OK;
+    }
+
+    _Alignas(32) double jet_l0[256];
+    _Alignas(32) double jet_s0[384];
+    for (int32_t j = nl; j < stride_l; ++j) jet_l0[j] = 0.0;
+    for (int32_t j = ns; j < stride_s; ++j) jet_s0[j] = 0.0;
+    for (int32_t sh = 0; sh < n_shells; ++sh) {
+        const size_t sb = density->shell_off[sh];
+        const size_t se = density->shell_off[sh + 1u];
+        if (!density->shell_active[sh]) {
+            for (size_t mu = sb; mu < se; ++mu) {
+                if (comp_base[mu] == 0u) jet_l0[slot_mu[mu]] = 0.0;
+                else jet_s0[slot_mu[mu]] = 0.0;
+            }
+            continue;
+        }
+        const uint16_t eg = sh_eg[sh];
+        const double e_env = eg_env[eg];
+        if (e_env == 0.0) {
+            for (size_t mu = sb; mu < se; ++mu) {
+                if (comp_base[mu] == 0u) jet_l0[slot_mu[mu]] = 0.0;
+                else jet_s0[slot_mu[mu]] = 0.0;
+            }
+            continue;
+        }
+        const int32_t sh_lmax = (int32_t)density->j0_sh_lmax[sh];
+        const double last_a = eg_meta[4u * (size_t)eg + 3u];
+        aim_wfx_4c_fill_poly1d_upto(eg_dx[eg], last_a, 0, sh_lmax, tx);
+        aim_wfx_4c_fill_poly1d_upto(eg_dy[eg], last_a, 0, sh_lmax, ty);
+        aim_wfx_4c_fill_poly1d_upto(eg_dz[eg], last_a, 0, sh_lmax, tz);
+        for (size_t mu = sb; mu < se; ++mu) {
+            const aim_prim_term *term = &density->terms[mu];
+            const double val = (tx[term->exp_xyz[0]][0] * ty[term->exp_xyz[1]][0] *
+                                tz[term->exp_xyz[2]][0]) * e_env;
+            if (comp_base[mu] == 0u) jet_l0[slot_mu[mu]] = val;
+            else jet_s0[slot_mu[mu]] = val;
+        }
+    }
+    double rho_scaled = 0.0;
+    for (int32_t r = 0; r < density->j0_rank_l; ++r) {
+        const double * restrict vr = density->j0_vec_l + (size_t)r * (size_t)stride_l;
+        double p0 = 0.0;
+        for (int32_t j = 0; j < stride_l; ++j) p0 += vr[j] * jet_l0[j];
+        rho_scaled += p0 * p0;
+    }
+    for (int32_t r = 0; r < density->j0_rank_s; ++r) {
+        const double * restrict vr = density->j0_vec_s + (size_t)r * (size_t)stride_s;
+        double p0 = 0.0;
+        for (int32_t j = 0; j < stride_s; ++j) p0 += vr[j] * jet_s0[j];
+        rho_scaled += p0 * p0;
+    }
+    *shift_out = shift;
+    *rho_out = rho_scaled;
+    return AIM_OK;
+}
+
+AIM_INTERNAL int32_t aim_wfx_4c_log_density_jet(
+    const aim_wfx_4c_density *density, const double xyz_bohr[3], int32_t deriv_order, double *scratch,
+    double *ln_rho_out, double grad_ln_rho_out[3], double hess_ln_rho_out[9])
+{
+    if (!density || !xyz_bohr || !scratch || !ln_rho_out || deriv_order < 0 || deriv_order > 2 ||
+        (deriv_order >= 1 && !grad_ln_rho_out) || (deriv_order >= 2 && !hess_ln_rho_out)) return AIM_ERR_ARG;
+    if (!aim_coords_ok(xyz_bohr, 3) || density->n_active_spinors <= 0 || density->n_nz == 0) return AIM_ERR_RANGE;
+
+    const int32_t n_act = density->n_active_spinors;
+    const int32_t n_jets = deriv_order == 0 ? 1 : (deriv_order == 1 ? 4 : 10);
+    const size_t spinor_stride = (size_t)n_act * 4u * (size_t)n_jets;
+    double *psi_re = scratch;
+    double *psi_im = scratch + spinor_stride;
+
+    double rho_scaled = 0.0;
+    double grad_scaled[3] = {0.0, 0.0, 0.0};
+    double hess_scaled[9] = {0.0};
+    double log_scale = 0.0;
+
+    double shift = 0.0;
+    int32_t status = 1;
+    if (density->j0_ready) {
+        status = (deriv_order == 1)
+            ? aim_wfx_4c_eval_shifted_j0_jet1(density, xyz_bohr, &shift, &rho_scaled, grad_scaled)
+            : aim_wfx_4c_eval_shifted_j0_jet(density, xyz_bohr, deriv_order, &shift, &rho_scaled, grad_scaled, hess_scaled);
+        if (status < 0) return status;
+        if (status == AIM_OK) {
+            if (isfinite(rho_scaled) && rho_scaled > 1e-200 && rho_scaled < 1e200 &&
+                (deriv_order < 1 || aim_all_finite(grad_scaled, 3)) &&
+                (deriv_order < 2 || aim_all_finite(hess_scaled, 9))) {
+                log_scale = -shift;
+            } else {
+                status = 1;
+            }
+        }
+    }
+    if (status != AIM_OK) {
+        status = aim_wfx_4c_accum_shifted_jets(
+            density, xyz_bohr, deriv_order, &shift, psi_re, psi_im);
+        if (status < 0) return status;
+        if (status == AIM_OK) {
+            status = aim_wfx_4c_contract_log_jets(
+                density, deriv_order, n_jets, psi_re, psi_im, &rho_scaled, grad_scaled, hess_scaled);
+            if (status != AIM_OK) return status;
+            if (isfinite(rho_scaled) && rho_scaled > 1e-200 && rho_scaled < 1e200 &&
+                (deriv_order < 1 || aim_all_finite(grad_scaled, 3)) &&
+                (deriv_order < 2 || aim_all_finite(hess_scaled, 9))) {
+                log_scale = -shift;
+            } else {
+                status = 1;
+            }
+        }
+    }
+    if (status != AIM_OK) {
+        status = aim_wfx_4c_log_jet_scale(density, xyz_bohr, deriv_order, &log_scale);
+        if (status != AIM_OK) return status;
+        status = aim_wfx_4c_accum_log_scaled_jets(
+            density, xyz_bohr, deriv_order, log_scale, psi_re, psi_im);
+        if (status != AIM_OK) return status;
+        status = aim_wfx_4c_contract_log_jets(
+            density, deriv_order, n_jets, psi_re, psi_im, &rho_scaled, grad_scaled, hess_scaled);
+        if (status != AIM_OK) return status;
+    }
+
     if (!isfinite(rho_scaled) || !(rho_scaled > 0.0) ||
         (deriv_order >= 1 && !aim_all_finite(grad_scaled, 3)) ||
         (deriv_order >= 2 && !aim_all_finite(hess_scaled, 9))) return AIM_ERR_RANGE;
@@ -54389,6 +58472,104 @@ AIM_INTERNAL int aim_wfx_4c_try_eval_with_kinetic(
         return 0;
     }
     const aim_wfx_4c_density *density = (const aim_wfx_4c_density *)source->user;
+    if (deriv_order == 0 && !grad_out && !hess_out && density->n_prim_s > 0) {
+        if (!aim_coords_ok(xyz, 3)) {
+            if (G_out) *G_out = NAN;
+            if (K_out) *K_out = NAN;
+            if (rc_out) *rc_out = AIM_ERR_RANGE;
+            return 1;
+        }
+        const int32_t n_act = density->n_active_spinors;
+        if (n_act <= 0) {
+            *rho_out = 0.0;
+            if (G_out) *G_out = 0.0;
+            if (K_out) *K_out = 0.0;
+            if (rc_out) *rc_out = AIM_OK;
+            return 1;
+        }
+        const size_t spinor_stride = (size_t)n_act * 16u;
+        double *psi_re = scratch;
+        double *psi_im = scratch + spinor_stride;
+        if (!aim_wfx_4c_accum_jets(density, xyz, 1, psi_re, psi_im)) {
+            *rho_out = 0.0;
+            if (G_out) *G_out = 0.0;
+            if (K_out) *K_out = 0.0;
+            if (rc_out) *rc_out = AIM_OK;
+            return 1;
+        }
+        const double c = (density->c_light > 0.0) ? density->c_light : AIM_C_AU;
+        const double neg_2c2 = -2.0 * c * c;
+        double rho = 0.0, t_dirac = 0.0;
+        for (size_t k = 0u; k < density->n_nz; ++k) {
+            const int32_t p = density->nz_ai_p[k], q = density->nz_ai_q[k];
+            const double d_re = density->nz_re[k], d_im = density->nz_im[k];
+            if (p == q && d_im == 0.0) {
+                const double *pr = psi_re + (size_t)p * 16u;
+                const double *pi = psi_im + (size_t)p * 16u;
+                const double *pr0 = pr,        *pi0 = pi;
+                const double *pr1 = pr + 4u,   *pi1 = pi + 4u;
+                const double *pr2 = pr + 8u,   *pi2 = pi + 8u;
+                const double *pr3 = pr + 12u,  *pi3 = pi + 12u;
+                const double l_n2 = pr0[0] * pr0[0] + pi0[0] * pi0[0] +
+                                    pr1[0] * pr1[0] + pi1[0] * pi1[0];
+                const double s_n2 = pr2[0] * pr2[0] + pi2[0] * pi2[0] +
+                                    pr3[0] * pr3[0] + pi3[0] * pi3[0];
+                rho += d_re * (l_n2 + s_n2);
+                t_dirac += neg_2c2 * d_re * s_n2;
+                const double k0_re = pr3[1] + pi3[2] + pr2[3];
+                const double k0_im = pi3[1] - pr3[2] + pi2[3];
+                const double k1_re = pr2[1] - pi2[2] - pr3[3];
+                const double k1_im = pi2[1] + pr2[2] - pi3[3];
+                const double l0_re = pr1[1] + pi1[2] + pr0[3];
+                const double l0_im = pi1[1] - pr1[2] + pi0[3];
+                const double l1_re = pr0[1] - pi0[2] - pr1[3];
+                const double l1_im = pi0[1] + pr0[2] - pi1[3];
+                const double pk_im_sum = (pr0[0] * k0_im - pi0[0] * k0_re) +
+                                         (pr1[0] * k1_im - pi1[0] * k1_re) +
+                                         (pr2[0] * l0_im - pi2[0] * l0_re) +
+                                         (pr3[0] * l1_im - pi3[0] * l1_re);
+                t_dirac += c * d_re * pk_im_sum;
+                continue;
+            }
+            for (int32_t sc = 0; sc < 4; ++sc) {
+                const size_t p0 = aim_wfx_4c_act_jet_index(p, sc, 0, 4);
+                const size_t q0 = aim_wfx_4c_act_jet_index(q, sc, 0, 4);
+                const double prod = aim_wfx_4c_density_product(
+                    d_re, d_im, psi_re[p0], psi_im[p0], psi_re[q0], psi_im[q0]);
+                rho += prod;
+                if (sc >= 2) t_dirac += neg_2c2 * prod;
+            }
+            for (int32_t half = 0; half < 2; ++half) {
+                const int32_t bra_off = half * 2;
+                const int32_t ket_off = (1 - half) * 2;
+                for (int32_t a = 0; a < 2; ++a) {
+                    const size_t pa = aim_wfx_4c_act_jet_index(p, bra_off + a, 0, 4);
+                    const double p_re = psi_re[pa], p_im = psi_im[pa];
+                    const int32_t b_other = 1 - a;
+                    const size_t qx = aim_wfx_4c_act_jet_index(q, ket_off + b_other, 1, 4);
+                    const size_t qy = aim_wfx_4c_act_jet_index(q, ket_off + b_other, 2, 4);
+                    const size_t qz = aim_wfx_4c_act_jet_index(q, ket_off + a, 3, 4);
+                    const double sgn = (a == 0) ? 1.0 : -1.0;
+                    const double k_re = psi_re[qx] + sgn * psi_im[qy] + sgn * psi_re[qz];
+                    const double k_im = psi_im[qx] - sgn * psi_re[qy] + sgn * psi_im[qz];
+                    const double pk_re = p_re * k_re + p_im * k_im;
+                    const double pk_im = p_re * k_im - p_im * k_re;
+                    t_dirac += c * (d_re * pk_im + d_im * pk_re);
+                }
+            }
+        }
+        const int32_t rc_fast = (isfinite(rho) && isfinite(t_dirac)) ? AIM_OK : AIM_ERR_RANGE;
+        if (rc_fast == AIM_OK) {
+            *rho_out = rho;
+            if (G_out) *G_out = t_dirac;
+            if (K_out) *K_out = t_dirac;
+        } else {
+            if (G_out) *G_out = NAN;
+            if (K_out) *K_out = NAN;
+        }
+        if (rc_out) *rc_out = rc_fast;
+        return 1;
+    }
     int32_t need = (deriv_order < 1) ? 1 : deriv_order;
     int32_t n_jets = need == 1 ? 4 : 10;
     double g_tmp[3] = {0.0, 0.0, 0.0};
@@ -83625,8 +87806,6 @@ static int32_t aim_h5_run_project_4c(
             (source_op ? aim_wfx_4c_bie_basin_errors(use_ctx, d4, &iopt, max_basins,
                                                      a4c, delta_ab, &rep4c, errs)
                        : AIM_ERR_UNSUPPORTED);
-        use_ctx->has_guide = saved_has_guide4;
-        use_ctx->guide = saved_guide4;
         if (field_partition_requested) {
             int32_t field_rc = AIM_ERR_UNSUPPORTED;
             if (field_one_candidate)
@@ -83669,6 +87848,8 @@ static int32_t aim_h5_run_project_4c(
                     bie_status_result = "unavailable";
                     bie_status_reason = code;
                 } else {
+                    use_ctx->has_guide = saved_has_guide4;
+                    use_ctx->guide = saved_guide4;
                     const char *status = field_rc == AIM_ERR_CONVERGE
                         ? "convergence_unresolved" : "unsupported";
                     const int32_t status_rc = aim_h5_write_bie_status(
@@ -83687,6 +87868,8 @@ static int32_t aim_h5_run_project_4c(
                 rc_bas = AIM_OK;
             }
         }
+        use_ctx->has_guide = saved_has_guide4;
+        use_ctx->guide = saved_guide4;
         aim_now_ts(&tb1);
         if (field_partition_requested || rc_bas == AIM_OK ||
             (rc_bas == AIM_ERR_CONVERGE && rep4c.n_atoms == full_nat)) {
@@ -85365,8 +89548,13 @@ static int32_t aim_h5_run_project_selected_core_impl(
     } else {
         int32_t saved_has_guide = use_ctx->has_guide;
         aim_density_source saved_guide = use_ctx->guide;
+        aim_density_source ap_gsrc_ray;
         if (!saved_has_guide && eff_df_mode == AIM_DF_MODE_POLISH && gdf && nat > 1) {
             use_ctx->guide = df_src;
+            use_ctx->has_guide = 1;
+        } else if (!saved_has_guide && ap && nat > 1 && eval_wfn->nao >= 256 &&
+                   aim_multipole_approx_density_as_source(ap, &ap_gsrc_ray) == AIM_OK) {
+            use_ctx->guide = ap_gsrc_ray;
             use_ctx->has_guide = 1;
         }
         rc_bas = aim_integrate_basins_tol_estimates(
@@ -137045,6 +141233,33 @@ AIM_INTERNAL int32_t aim_4c_bie_engine_build(
         eng->d_dense_re[idx] = d->nz_re[k];
         eng->d_dense_im[idx] = d->nz_im[k];
     }
+    {
+        int d_ok = 1, d_id = 1;
+        const size_t na = (size_t)n_act;
+        for (size_t p = 0u; p < na && d_ok; ++p) {
+            for (size_t q = 0u; q < na; ++q) {
+                const size_t pq = p * na + q;
+                const size_t qp = q * na + p;
+                const double dr = eng->d_dense_re[pq];
+                const double di = eng->d_dense_im[pq];
+                const double tr = eng->d_dense_re[qp];
+                const double ti = eng->d_dense_im[qp];
+                if (!isfinite(dr) || !isfinite(di) || !isfinite(tr) || !isfinite(ti)) {
+                    d_ok = 0;
+                    break;
+                }
+                if (dr != (p == q ? 1.0 : 0.0) || di != 0.0) d_id = 0;
+                const double scale = fmax(1.0, fmax(fmax(fabs(dr), fabs(di)), fmax(fabs(tr), fabs(ti))));
+                if (fabs(dr - tr) > 128.0 * DBL_EPSILON * scale ||
+                    fabs(di + ti) > 128.0 * DBL_EPSILON * scale) {
+                    d_ok = 0;
+                    break;
+                }
+            }
+        }
+        eng->d_checked = (uint8_t)d_ok;
+        eng->d_is_identity = (uint8_t)(d_ok && d_id);
+    }
     for (int32_t ap = 0; ap < n_act_prims; ++ap) {
         int32_t mu = eng->sh_act_prims[ap];
         for (int32_t sp = 0; sp < 2; ++sp) {
@@ -139292,7 +143507,7 @@ AIM_INTERNAL void aim_4c_bie_worker(aim_int begin, aim_int end, int32_t tid, voi
 #define AIM_4C_PAIR_MODE_MAX_DENSE_BYTES (64u * 1024u * 1024u)
 #define AIM_4C_PAIR_PREPARE_MAX_BYTES (32u * 1024u * 1024u)
 /* Optional point-specific storage is private to each worker; larger bases use the direct path. */
-#define AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES (1u * 1024u * 1024u)
+#define AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES (1024u * 1024u)
 
 /* The direct path borrows the last three MD rows from generator scratch. A
  * prepared pair owns a compact copy of those same rows, with the same order. */
@@ -139307,15 +143522,46 @@ typedef struct aim_4c_pair_saved_product {
     double rows[AIM_MAX_LPAIR + 2]; /* sum(degree) + 3, lpair <= AIM_MAX_LPAIR - 1 */
 } aim_4c_pair_saved_product;
 
-typedef struct aim_4c_pair_weights {
-    aim_4c_pair_complex charge, current[3];
-} aim_4c_pair_weights;
+typedef struct aim_4c_pair_flat_term {
+    double e;
+    uint16_t i000, i100, i010;
+    uint16_t i200, i110, i020;
+    uint32_t pad;
+} aim_4c_pair_flat_term;
+
+typedef struct aim_4c_pair_chg_op {
+    uint32_t val_c_off;
+    uint32_t beg;
+    uint32_t end;
+    uint8_t grp_a;
+    uint8_t grp_b;
+    double w;
+} aim_4c_pair_chg_op;
+
+typedef struct aim_4c_pair_cur_op {
+    uint32_t val_c_off;
+    uint32_t val_r_off;
+    uint32_t beg;
+    uint32_t end;
+    uint16_t dst_off;
+    double w;
+} aim_4c_pair_cur_op;
 
 typedef struct aim_4c_pair_preparation {
     const aim_wfx_4c_density *density;
     const aim_prim_term *terms;
     aim_4c_pair_saved_product *products; /* [mu,nu] */
-    aim_4c_pair_weights *weights; /* [mu,nu,p,q] */
+    uint32_t *flat_off;                  /* [m * m + 1] */
+    aim_4c_pair_flat_term *flat_terms;
+    aim_4c_pair_chg_op *ll_ops;
+    aim_4c_pair_chg_op *ss_ops;
+    aim_4c_pair_cur_op *sl_ops;
+    size_t n_ll_ops;
+    size_t n_ss_ops;
+    size_t n_sl_ops;
+    size_t radial_pair_count;
+    size_t radial_value_count;
+    uint8_t radial_layout_ready;
 } aim_4c_pair_preparation;
 
 typedef struct aim_4c_pair_kernel {
@@ -139328,9 +143574,11 @@ typedef struct aim_4c_pair_kernel {
 struct aim_4c_pair_radial_entry {
     double p, center[3], T;
     int32_t degree[3], lpair, layout_lpair;
+    size_t rep_pair;
     size_t value_offset;
     size_t radial_c_count, radial_r_count;
     int32_t valid;
+    uint8_t need_rk;
 };
 
 static aim_4c_pair_complex aim_4c_pair_complex_mul(aim_4c_pair_complex a, aim_4c_pair_complex b)
@@ -139773,12 +144021,14 @@ static int32_t aim_4c_pair_radial_argument(
     return AIM_OK;
 }
 
-static int32_t aim_4c_pair_primitive_radial(
-    const aim_4c_pair_product *product, const double xyz[3], double *rc, double *rk, double *T_out)
+static int32_t aim_4c_pair_primitive_radial_ext(
+    const aim_4c_pair_product *product, const double xyz[3],
+    double *rc, double *rk, int need_rk, double *T_out)
 {
-    if (!product || !xyz || !rc || !rk) return AIM_ERR_ARG;
+    if (!product || !xyz || !rc || (need_rk && !rk)) return AIM_ERR_ARG;
     const double p = product->p;
     const int32_t lpair = product->lpair;
+    if (lpair < 0 || lpair >= AIM_MAX_LPAIR) return AIM_ERR_RANGE;
     double X[3], T;
     int32_t rc_status = aim_4c_pair_radial_argument(product, xyz, X, &T);
     if (rc_status != AIM_OK) return rc_status;
@@ -139786,11 +144036,8 @@ static int32_t aim_4c_pair_primitive_radial(
 
     const int32_t l_c = lpair + 1;
     const int32_t l_r = lpair + 2;
-    double boys[AIM_MAX_LPAIR + 3] = {0.0};
-    /* The validated pair product bounds lpair to 0..AIM_MAX_LPAIR-1.  Give
-     * the fixed-size seed vectors a defined tail across the helper boundary. */
-    double seed_c[AIM_MAX_LPAIR + 3] = {0.0};
-    double seed_r[AIM_MAX_LPAIR + 3] = {0.0};
+    double boys[AIM_MAX_LPAIR + 3];
+    double seed_c[AIM_MAX_LPAIR + 3];
     aim_boys_vec(l_r, T, boys);
     double m2p = 1.0;
     const double pref_c = AIM_TWO_PI / p;
@@ -139798,57 +144045,129 @@ static int32_t aim_4c_pair_primitive_radial(
         seed_c[n] = pref_c * m2p * boys[n];
         m2p *= -2.0 * p;
     }
-    const double pref_r = -AIM_PI / (p * p);
-    seed_r[0] = pref_r * (-((2.0 * T + 1.0) * boys[0] + exp(-T)));
-    double m2pk = -2.0 * p;
-    for (int32_t n = 1; n <= l_r; ++n) {
-        seed_r[n] = pref_r * m2pk * (boys[n - 1] - boys[n]);
-        m2pk *= -2.0 * p;
-    }
     aim_hermite_seeded_R(l_c, X[0], X[1], X[2], seed_c, rc);
-    aim_hermite_seeded_R(l_r, X[0], X[1], X[2], seed_r, rk);
+    if (need_rk) {
+        double seed_r[AIM_MAX_LPAIR + 3];
+        const double pref_r = -AIM_PI / (p * p);
+        seed_r[0] = pref_r * (-((2.0 * T + 1.0) * boys[0] + exp(-T)));
+        double m2pk = -2.0 * p;
+        for (int32_t n = 1; n <= l_r; ++n) {
+            seed_r[n] = pref_r * m2pk * (boys[n - 1] - boys[n]);
+            m2pk *= -2.0 * p;
+        }
+        aim_hermite_seeded_R(l_r, X[0], X[1], X[2], seed_r, rk);
+    }
 
     return AIM_OK;
 }
 
-static int32_t aim_4c_pair_primitive_kernel_apply(
-    const aim_prim_term *ta, const aim_prim_term *tb, const double xyz[3],
-    const aim_4c_pair_product *product, const double *rc, const double *rk, aim_4c_pair_kernel *out)
+static int32_t aim_4c_pair_primitive_radial(
+    const aim_4c_pair_product *product, const double xyz[3], double *rc, double *rk, double *T_out)
 {
-    if (!ta || !tb || !xyz || !product || !rc || !rk || !out) return AIM_ERR_ARG;
+    return aim_4c_pair_primitive_radial_ext(product, xyz, rc, rk, 1, T_out);
+}
+
+static int32_t aim_4c_pair_primitive_kernel_apply(
+    const aim_4c_pair_product *product, const double *rc, const double *rk,
+    double product_at_point, int need_charge, int need_current, aim_4c_pair_kernel *out)
+{
+    if (!product || !rc || !rk || !out) return AIM_ERR_ARG;
 
     memset(out, 0, sizeof(*out));
-    out->product_at_point = aim_4c_pair_primitive_value(ta, xyz) * aim_4c_pair_primitive_value(tb, xyz);
-    for (int32_t t = 0; t <= product->degree[0]; ++t) {
-        const double e_x = product->axis[0][t];
-        if (e_x == 0.0) continue;
-        for (int32_t u = 0; u <= product->degree[1]; ++u) {
-            const double exy = e_x * product->axis[1][u];
-            if (exy == 0.0) continue;
-            for (int32_t v = 0; v <= product->degree[2]; ++v) {
-                const double e = exy * product->axis[2][v];
-                if (e == 0.0) continue;
-                out->coulomb += e * rc[aim_tuv_idx(t, u, v)];
-                out->coulomb_source_derivative[0] -= e * rc[aim_tuv_idx(t + 1, u, v)];
-                out->coulomb_source_derivative[1] -= e * rc[aim_tuv_idx(t, u + 1, v)];
-                out->coulomb_source_derivative[2] -= e * rc[aim_tuv_idx(t, u, v + 1)];
-                out->distance_source_hessian[0][0] += e * rk[aim_tuv_idx(t + 2, u, v)];
-                out->distance_source_hessian[0][1] += e * rk[aim_tuv_idx(t + 1, u + 1, v)];
-                out->distance_source_hessian[0][2] += e * rk[aim_tuv_idx(t + 1, u, v + 1)];
-                out->distance_source_hessian[1][1] += e * rk[aim_tuv_idx(t, u + 2, v)];
-                out->distance_source_hessian[1][2] += e * rk[aim_tuv_idx(t, u + 1, v + 1)];
-                out->distance_source_hessian[2][2] += e * rk[aim_tuv_idx(t, u, v + 2)];
+    out->product_at_point = product_at_point;
+    if (product->lpair == 0) {
+        const double e = product->axis[0][0] * product->axis[1][0] * product->axis[2][0];
+        if (e != 0.0) {
+            if (need_charge || need_current) {
+                out->coulomb = e * rc[0];
+                out->coulomb_source_derivative[0] = -e * rc[aim_tuv_idx(1, 0, 0)];
+                out->coulomb_source_derivative[1] = -e * rc[aim_tuv_idx(0, 1, 0)];
+                out->coulomb_source_derivative[2] = -e * rc[aim_tuv_idx(0, 0, 1)];
+            }
+            if (need_current) {
+                out->distance_source_hessian[0][0] = e * rk[aim_tuv_idx(2, 0, 0)];
+                out->distance_source_hessian[0][1] = e * rk[aim_tuv_idx(1, 1, 0)];
+                out->distance_source_hessian[0][2] = e * rk[aim_tuv_idx(1, 0, 1)];
+                out->distance_source_hessian[1][1] = e * rk[aim_tuv_idx(0, 2, 0)];
+                out->distance_source_hessian[1][2] = e * rk[aim_tuv_idx(0, 1, 1)];
+                out->distance_source_hessian[2][2] = e * rk[aim_tuv_idx(0, 0, 2)];
+                out->distance_source_hessian[1][0] = out->distance_source_hessian[0][1];
+                out->distance_source_hessian[2][0] = out->distance_source_hessian[0][2];
+                out->distance_source_hessian[2][1] = out->distance_source_hessian[1][2];
+            }
+        }
+    } else if (need_current) {
+        for (int32_t t = 0; t <= product->degree[0]; ++t) {
+            const double e_x = product->axis[0][t];
+            if (e_x == 0.0) continue;
+            for (int32_t u = 0; u <= product->degree[1]; ++u) {
+                const double exy = e_x * product->axis[1][u];
+                if (exy == 0.0) continue;
+                for (int32_t v = 0; v <= product->degree[2]; ++v) {
+                    const double e = exy * product->axis[2][v];
+                    if (e == 0.0) continue;
+                    const int rem = u + v;
+                    const int s = t + rem;
+                    const int d1 = ((s + 1) * (s + 2)) >> 1;
+                    const int d2 = ((s + 2) * (s + 3)) >> 1;
+                    const int i000 = aim_tuv_idx(t, u, v);
+                    const int i100 = i000 + d1;
+                    const int i010 = i100 + rem + 1;
+                    const int i001 = i010 + 1;
+                    const int i200 = i100 + d2;
+                    const int i110 = i010 + d2;
+                    const int i101 = i001 + d2;
+                    const int i020 = i110 + rem + 2;
+                    const int i011 = i020 + 1;
+                    const int i002 = i020 + 2;
+                    out->coulomb += e * rc[i000];
+                    out->coulomb_source_derivative[0] -= e * rc[i100];
+                    out->coulomb_source_derivative[1] -= e * rc[i010];
+                    out->coulomb_source_derivative[2] -= e * rc[i001];
+                    out->distance_source_hessian[0][0] += e * rk[i200];
+                    out->distance_source_hessian[0][1] += e * rk[i110];
+                    out->distance_source_hessian[0][2] += e * rk[i101];
+                    out->distance_source_hessian[1][1] += e * rk[i020];
+                    out->distance_source_hessian[1][2] += e * rk[i011];
+                    out->distance_source_hessian[2][2] += e * rk[i002];
+                }
+            }
+        }
+        out->distance_source_hessian[1][0] = out->distance_source_hessian[0][1];
+        out->distance_source_hessian[2][0] = out->distance_source_hessian[0][2];
+        out->distance_source_hessian[2][1] = out->distance_source_hessian[1][2];
+    } else if (need_charge) {
+        for (int32_t t = 0; t <= product->degree[0]; ++t) {
+            const double e_x = product->axis[0][t];
+            if (e_x == 0.0) continue;
+            for (int32_t u = 0; u <= product->degree[1]; ++u) {
+                const double exy = e_x * product->axis[1][u];
+                if (exy == 0.0) continue;
+                for (int32_t v = 0; v <= product->degree[2]; ++v) {
+                    const double e = exy * product->axis[2][v];
+                    if (e == 0.0) continue;
+                    const int rem = u + v;
+                    const int s = t + rem;
+                    const int d1 = ((s + 1) * (s + 2)) >> 1;
+                    const int i000 = aim_tuv_idx(t, u, v);
+                    const int i100 = i000 + d1;
+                    const int i010 = i100 + rem + 1;
+                    const int i001 = i010 + 1;
+                    out->coulomb += e * rc[i000];
+                    out->coulomb_source_derivative[0] -= e * rc[i100];
+                    out->coulomb_source_derivative[1] -= e * rc[i010];
+                    out->coulomb_source_derivative[2] -= e * rc[i001];
+                }
             }
         }
     }
-    out->distance_source_hessian[1][0] = out->distance_source_hessian[0][1];
-    out->distance_source_hessian[2][0] = out->distance_source_hessian[0][2];
-    out->distance_source_hessian[2][1] = out->distance_source_hessian[1][2];
     if (!isfinite(out->product_at_point) || !isfinite(out->coulomb)) return AIM_ERR_RANGE;
     for (int k = 0; k < 3; ++k) {
         if (!isfinite(out->coulomb_source_derivative[k])) return AIM_ERR_RANGE;
-        for (int j = 0; j < 3; ++j) {
-            if (!isfinite(out->distance_source_hessian[k][j])) return AIM_ERR_RANGE;
+        if (need_current) {
+            for (int j = 0; j < 3; ++j) {
+                if (!isfinite(out->distance_source_hessian[k][j])) return AIM_ERR_RANGE;
+            }
         }
     }
     return AIM_OK;
@@ -139856,7 +144175,8 @@ static int32_t aim_4c_pair_primitive_kernel_apply(
 
 static int32_t aim_4c_pair_primitive_kernel(
     const aim_prim_term *ta, const aim_prim_term *tb, const double xyz[3],
-    double ex[3][AIM_4C_PAIR_E_CAP], const aim_4c_pair_product *product, aim_4c_pair_kernel *out)
+    double ex[3][AIM_4C_PAIR_E_CAP], const aim_4c_pair_product *product,
+    double product_at_point, int need_charge, int need_current, aim_4c_pair_kernel *out)
 {
     if (!ta || !tb || !xyz || !out) return AIM_ERR_ARG;
     aim_4c_pair_product direct;
@@ -139869,7 +144189,8 @@ static int32_t aim_4c_pair_primitive_kernel(
     double rk[AIM_NTUV_MAX];
     int32_t status = aim_4c_pair_primitive_radial(product, xyz, rc, rk, NULL);
     if (status != AIM_OK) return status;
-    return aim_4c_pair_primitive_kernel_apply(ta, tb, xyz, product, rc, rk, out);
+    return aim_4c_pair_primitive_kernel_apply(
+        product, rc, rk, product_at_point, need_charge, need_current, out);
 }
 
 static int32_t aim_4c_pair_coefficients_build(
@@ -139938,10 +144259,98 @@ static int32_t aim_4c_pair_transition_state_validate(const aim_wfx_4c_density *d
     return AIM_OK;
 }
 
+static int32_t aim_4c_pair_build_row_groups(
+    int32_t n_act_prim, size_t n_full_cols, const double *dense_full,
+    int32_t *n_grp_out, int32_t **prim_grp_out, double **prim_w_out, int32_t **grp_rep_out)
+{
+    *n_grp_out = 0;
+    *prim_grp_out = NULL;
+    *prim_w_out = NULL;
+    *grp_rep_out = NULL;
+    if (n_act_prim <= 0) return AIM_OK;
+    const size_t nr = (size_t)n_act_prim;
+    int32_t *prim_grp = (int32_t *)malloc(nr * sizeof(*prim_grp));
+    double *prim_w = (double *)malloc(nr * sizeof(*prim_w));
+    int32_t *grp_rep = (int32_t *)malloc(nr * sizeof(*grp_rep));
+    size_t *cmax = (size_t *)calloc(nr, sizeof(*cmax));
+    double *rmax = (double *)calloc(nr, sizeof(*rmax));
+    if (!prim_grp || !prim_w || !grp_rep || !cmax || !rmax) {
+        free(prim_grp); free(prim_w); free(grp_rep); free(cmax); free(rmax);
+        return AIM_ERR_NOMEM;
+    }
+    for (size_t r = 0u; r < nr; ++r) {
+        prim_grp[r] = -1;
+        prim_w[r] = 0.0;
+        const double *row = dense_full + r * n_full_cols;
+        size_t best_c = 0u;
+        double best_v = 0.0;
+        for (size_t c = 0u; c < n_full_cols; ++c) {
+            const double av = fabs(row[c]);
+            if (av > best_v) { best_v = av; best_c = c; }
+        }
+        cmax[r] = best_c;
+        rmax[r] = best_v;
+    }
+    int32_t n_grp = 0;
+    for (;;) {
+        int32_t rep = -1;
+        double best_rmax = -1.0;
+        for (size_t r = 0u; r < nr; ++r) {
+            if (prim_grp[r] >= 0) continue;
+            if (rmax[r] > best_rmax) { best_rmax = rmax[r]; rep = (int32_t)r; }
+        }
+        if (rep < 0) break;
+        const int32_t g = n_grp++;
+        grp_rep[g] = rep;
+        prim_grp[rep] = g;
+        prim_w[rep] = 1.0;
+        if (rmax[rep] > 0.0) {
+            const size_t cm = cmax[rep];
+            const double *row_rep = dense_full + (size_t)rep * n_full_cols;
+            const double denom = row_rep[cm];
+            const double tol = 16.0 * DBL_EPSILON * rmax[rep];
+            for (size_t r = 0u; r < nr; ++r) {
+                if (prim_grp[r] >= 0) continue;
+                const double *row_r = dense_full + r * n_full_cols;
+                const double ratio = row_r[cm] / denom;
+                if (!isfinite(ratio) || ratio == 0.0) continue;
+                int match = 1;
+                for (size_t c = 0u; c < n_full_cols; ++c) {
+                    if (row_rep[c] == 0.0) {
+                        if (row_r[c] != 0.0) { match = 0; break; }
+                    } else if (fabs(row_r[c] - ratio * row_rep[c]) > tol) {
+                        match = 0;
+                        break;
+                    }
+                }
+                if (match) {
+                    prim_grp[r] = g;
+                    prim_w[r] = ratio;
+                }
+            }
+        }
+    }
+    free(cmax);
+    free(rmax);
+    *n_grp_out = n_grp;
+    *prim_grp_out = prim_grp;
+    *prim_w_out = prim_w;
+    *grp_rep_out = grp_rep;
+    return AIM_OK;
+}
+
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_basis_build(
     const aim_wfx_4c_density *d, aim_4c_pair_transition_basis *basis_out)
 {
     if (!d || !basis_out || basis_out->density || basis_out->coef_re || basis_out->coef_im ||
+        basis_out->prim_comp_mask || basis_out->chan_nz_off || basis_out->chan_nz_q ||
+        basis_out->chan_nz_re || basis_out->chan_nz_im || basis_out->prim_l_idx ||
+        basis_out->prim_s_idx || basis_out->dense_cl || basis_out->dense_cs ||
+        basis_out->prim_l_grp || basis_out->prim_s_grp || basis_out->prim_l_w ||
+        basis_out->prim_s_w || basis_out->dense_cl_grp || basis_out->dense_cs_grp ||
+        basis_out->dense_cl_tilde ||
+        basis_out->dense_clh_grp[0] || basis_out->dense_clh_grp[1] ||
+        basis_out->dense_csh_grp[0] || basis_out->dense_csh_grp[1] ||
         basis_out->prepared) return AIM_ERR_ARG;
     int32_t rc = aim_4c_pair_transition_state_validate(d);
     if (rc != AIM_OK) return rc;
@@ -139953,40 +144362,315 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_basis_build(
     rc = aim_4c_pair_coefficients_build(d, basis.n_spinors, basis.n_prims,
                                         &basis.coef_re, &basis.coef_im);
     if (rc != AIM_OK) { aim_4c_pair_transition_basis_free(&basis); return rc; }
+    basis.prim_comp_mask = (uint8_t *)calloc((size_t)basis.n_prims, sizeof(*basis.prim_comp_mask));
+    const size_t n_chan = 4u * (size_t)basis.n_prims;
+    basis.chan_nz_off = (size_t *)calloc(n_chan + 1u, sizeof(*basis.chan_nz_off));
+    if (!basis.prim_comp_mask || !basis.chan_nz_off) {
+        aim_4c_pair_transition_basis_free(&basis);
+        return AIM_ERR_NOMEM;
+    }
+    size_t total_nz = 0u;
+    for (int32_t mu = 0; mu < basis.n_prims; ++mu) {
+        uint8_t mask = 0u;
+        for (int32_t c = 0; c < 4; ++c) {
+            const uint8_t bit = c < 2 ? 1u : 2u;
+            basis.chan_nz_off[(size_t)mu * 4u + (size_t)c] = total_nz;
+            for (int32_t p = 0; p < basis.n_spinors; ++p) {
+                const size_t idx = aim_4c_pair_coef_index(basis.n_spinors, mu, c, p);
+                if (basis.coef_re[idx] != 0.0 || basis.coef_im[idx] != 0.0) {
+                    mask |= bit;
+                    ++total_nz;
+                }
+            }
+        }
+        basis.prim_comp_mask[mu] = mask;
+    }
+    basis.chan_nz_off[n_chan] = total_nz;
+    const size_t alloc_nz = total_nz ? total_nz : 1u;
+    basis.chan_nz_q = (int32_t *)malloc(alloc_nz * sizeof(*basis.chan_nz_q));
+    basis.chan_nz_re = (double *)malloc(alloc_nz * sizeof(*basis.chan_nz_re));
+    basis.chan_nz_im = (double *)malloc(alloc_nz * sizeof(*basis.chan_nz_im));
+    if (!basis.chan_nz_q || !basis.chan_nz_re || !basis.chan_nz_im) {
+        aim_4c_pair_transition_basis_free(&basis);
+        return AIM_ERR_NOMEM;
+    }
+    size_t pos = 0u;
+    for (int32_t mu = 0; mu < basis.n_prims; ++mu) {
+        for (int32_t c = 0; c < 4; ++c) {
+            for (int32_t p = 0; p < basis.n_spinors; ++p) {
+                const size_t idx = aim_4c_pair_coef_index(basis.n_spinors, mu, c, p);
+                if (basis.coef_re[idx] != 0.0 || basis.coef_im[idx] != 0.0) {
+                    basis.chan_nz_q[pos] = p;
+                    basis.chan_nz_re[pos] = basis.coef_re[idx];
+                    basis.chan_nz_im[pos] = basis.coef_im[idx];
+                    ++pos;
+                }
+            }
+        }
+    }
+    {
+        int32_t nl = 0, ns = 0;
+        for (int32_t mu = 0; mu < basis.n_prims; ++mu) {
+            if (basis.prim_comp_mask[mu] & 1u) ++nl;
+            if (basis.prim_comp_mask[mu] & 2u) ++ns;
+        }
+        const size_t n = (size_t)basis.n_spinors;
+        if (n > SIZE_MAX / 4u || (size_t)nl > SIZE_MAX / (4u * n) ||
+            (size_t)ns > SIZE_MAX / (4u * n) ||
+            (size_t)nl * 4u * n > SIZE_MAX / sizeof(double) ||
+            (size_t)ns * 4u * n > SIZE_MAX / sizeof(double)) {
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_RANGE;
+        }
+        basis.n_prim_l_act = nl;
+        basis.n_prim_s_act = ns;
+        basis.prim_l_idx = (int32_t *)malloc((nl > 0 ? (size_t)nl : 1u) * sizeof(*basis.prim_l_idx));
+        basis.prim_s_idx = (int32_t *)malloc((ns > 0 ? (size_t)ns : 1u) * sizeof(*basis.prim_s_idx));
+        basis.dense_cl = (double *)calloc(nl > 0 ? (size_t)nl * 4u * n : 1u, sizeof(*basis.dense_cl));
+        basis.dense_cs = (double *)calloc(ns > 0 ? (size_t)ns * 4u * n : 1u, sizeof(*basis.dense_cs));
+        basis.dense_cl_half = (double *)calloc(nl > 0 ? (size_t)nl * 4u * n : 1u, sizeof(*basis.dense_cl_half));
+        basis.dense_cs_half = (double *)calloc(ns > 0 ? (size_t)ns * 4u * n : 1u, sizeof(*basis.dense_cs_half));
+        if (!basis.prim_l_idx || !basis.prim_s_idx || !basis.dense_cl || !basis.dense_cs ||
+            !basis.dense_cl_half || !basis.dense_cs_half) {
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_NOMEM;
+        }
+        const size_t n2c = 2u * n;
+        int32_t il = 0, is = 0;
+        for (int32_t mu = 0; mu < basis.n_prims; ++mu) {
+            if (basis.prim_comp_mask[mu] & 1u) {
+                basis.prim_l_idx[il] = mu;
+                double *row = basis.dense_cl + (size_t)il * 4u * n;
+                double *row_h0 = basis.dense_cl_half + (size_t)il * n2c;
+                double *row_h1 = basis.dense_cl_half + ((size_t)nl + (size_t)il) * n2c;
+                for (int32_t q = 0; q < basis.n_spinors; ++q) {
+                    const size_t i0 = aim_4c_pair_coef_index(basis.n_spinors, mu, 0, q);
+                    const size_t i1 = aim_4c_pair_coef_index(basis.n_spinors, mu, 1, q);
+                    row[0u * n + (size_t)q] = basis.coef_re[i0];
+                    row[1u * n + (size_t)q] = basis.coef_im[i0];
+                    row[2u * n + (size_t)q] = basis.coef_re[i1];
+                    row[3u * n + (size_t)q] = basis.coef_im[i1];
+                    row_h0[(size_t)q] = basis.coef_re[i0];
+                    row_h0[n + (size_t)q] = basis.coef_im[i0];
+                    row_h1[(size_t)q] = basis.coef_re[i1];
+                    row_h1[n + (size_t)q] = basis.coef_im[i1];
+                }
+                ++il;
+            }
+            if (basis.prim_comp_mask[mu] & 2u) {
+                basis.prim_s_idx[is] = mu;
+                double *row = basis.dense_cs + (size_t)is * 4u * n;
+                double *row_h0 = basis.dense_cs_half + (size_t)is * n2c;
+                double *row_h1 = basis.dense_cs_half + ((size_t)ns + (size_t)is) * n2c;
+                for (int32_t q = 0; q < basis.n_spinors; ++q) {
+                    const size_t i2 = aim_4c_pair_coef_index(basis.n_spinors, mu, 2, q);
+                    const size_t i3 = aim_4c_pair_coef_index(basis.n_spinors, mu, 3, q);
+                    row[0u * n + (size_t)q] = basis.coef_re[i2];
+                    row[1u * n + (size_t)q] = basis.coef_im[i2];
+                    row[2u * n + (size_t)q] = basis.coef_re[i3];
+                    row[3u * n + (size_t)q] = basis.coef_im[i3];
+                    row_h0[(size_t)q] = basis.coef_re[i2];
+                    row_h0[n + (size_t)q] = basis.coef_im[i2];
+                    row_h1[(size_t)q] = basis.coef_re[i3];
+                    row_h1[n + (size_t)q] = basis.coef_im[i3];
+                }
+                ++is;
+            }
+        }
+        basis.n_cl_cols = 0;
+        basis.n_cs_cols = 0;
+        basis.cl_col_idx = (int32_t *)malloc(4u * n * sizeof(int32_t));
+        basis.cs_col_idx = (int32_t *)malloc(4u * n * sizeof(int32_t));
+        for (int half = 0; half < 2; ++half) {
+            basis.n_clh_cols[half] = 0;
+            basis.n_csh_cols[half] = 0;
+            basis.clh_col_idx[half] = (int32_t *)malloc(n2c * sizeof(int32_t));
+            basis.csh_col_idx[half] = (int32_t *)malloc(n2c * sizeof(int32_t));
+        }
+        if (!basis.cl_col_idx || !basis.cs_col_idx ||
+            !basis.clh_col_idx[0] || !basis.clh_col_idx[1] ||
+            !basis.csh_col_idx[0] || !basis.csh_col_idx[1]) {
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_NOMEM;
+        }
+        for (size_t c = 0u; c < 4u * n; ++c) {
+            int nz_l = 0, nz_s = 0;
+            for (int32_t r = 0; r < nl; ++r)
+                if (basis.dense_cl[(size_t)r * 4u * n + c] != 0.0) { nz_l = 1; break; }
+            for (int32_t r = 0; r < ns; ++r)
+                if (basis.dense_cs[(size_t)r * 4u * n + c] != 0.0) { nz_s = 1; break; }
+            if (nz_l) basis.cl_col_idx[basis.n_cl_cols++] = (int32_t)c;
+            if (nz_s) basis.cs_col_idx[basis.n_cs_cols++] = (int32_t)c;
+        }
+        for (int half = 0; half < 2; ++half) {
+            const double *clh = basis.dense_cl_half + (size_t)half * (size_t)nl * n2c;
+            const double *csh = basis.dense_cs_half + (size_t)half * (size_t)ns * n2c;
+            for (size_t c = 0u; c < n2c; ++c) {
+                int nz_l = 0, nz_s = 0;
+                for (int32_t r = 0; r < nl; ++r)
+                    if (clh[(size_t)r * n2c + c] != 0.0) { nz_l = 1; break; }
+                for (int32_t r = 0; r < ns; ++r)
+                    if (csh[(size_t)r * n2c + c] != 0.0) { nz_s = 1; break; }
+                if (nz_l) basis.clh_col_idx[half][basis.n_clh_cols[half]++] = (int32_t)c;
+                if (nz_s) basis.csh_col_idx[half][basis.n_csh_cols[half]++] = (int32_t)c;
+            }
+        }
+        const size_t ncl = (size_t)basis.n_cl_cols;
+        const size_t ncs = (size_t)basis.n_cs_cols;
+        basis.dense_cl_act = (double *)malloc((nl > 0 && ncl > 0 ? (size_t)nl * ncl : 1u) * sizeof(double));
+        basis.dense_cs_act = (double *)malloc((ns > 0 && ncs > 0 ? (size_t)ns * ncs : 1u) * sizeof(double));
+        for (int half = 0; half < 2; ++half) {
+            const size_t nclh = (size_t)basis.n_clh_cols[half];
+            const size_t ncsh = (size_t)basis.n_csh_cols[half];
+            basis.dense_cl_half_act[half] = (double *)malloc(
+                (nl > 0 && nclh > 0 ? (size_t)nl * nclh : 1u) * sizeof(double));
+            basis.dense_cs_half_act[half] = (double *)malloc(
+                (ns > 0 && ncsh > 0 ? (size_t)ns * ncsh : 1u) * sizeof(double));
+        }
+        if (!basis.dense_cl_act || !basis.dense_cs_act ||
+            !basis.dense_cl_half_act[0] || !basis.dense_cl_half_act[1] ||
+            !basis.dense_cs_half_act[0] || !basis.dense_cs_half_act[1]) {
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_NOMEM;
+        }
+        for (int32_t r = 0; r < nl; ++r) {
+            for (size_t ci = 0u; ci < ncl; ++ci)
+                basis.dense_cl_act[(size_t)r * ncl + ci] =
+                    basis.dense_cl[(size_t)r * 4u * n + (size_t)basis.cl_col_idx[ci]];
+        }
+        for (int32_t r = 0; r < ns; ++r) {
+            for (size_t ci = 0u; ci < ncs; ++ci)
+                basis.dense_cs_act[(size_t)r * ncs + ci] =
+                    basis.dense_cs[(size_t)r * 4u * n + (size_t)basis.cs_col_idx[ci]];
+        }
+        for (int half = 0; half < 2; ++half) {
+            const double *clh = basis.dense_cl_half + (size_t)half * (size_t)nl * n2c;
+            const double *csh = basis.dense_cs_half + (size_t)half * (size_t)ns * n2c;
+            const size_t nclh = (size_t)basis.n_clh_cols[half];
+            const size_t ncsh = (size_t)basis.n_csh_cols[half];
+            for (int32_t r = 0; r < nl; ++r) {
+                for (size_t ci = 0u; ci < nclh; ++ci)
+                    basis.dense_cl_half_act[half][(size_t)r * nclh + ci] =
+                        clh[(size_t)r * n2c + (size_t)basis.clh_col_idx[half][ci]];
+            }
+            for (int32_t r = 0; r < ns; ++r) {
+                for (size_t ci = 0u; ci < ncsh; ++ci)
+                    basis.dense_cs_half_act[half][(size_t)r * ncsh + ci] =
+                        csh[(size_t)r * n2c + (size_t)basis.csh_col_idx[half][ci]];
+            }
+        }
+        int32_t *grp_rep_l = NULL, *grp_rep_s = NULL;
+        rc = aim_4c_pair_build_row_groups(
+            nl, 4u * n, basis.dense_cl,
+            &basis.n_grp_l, &basis.prim_l_grp, &basis.prim_l_w, &grp_rep_l);
+        if (rc == AIM_OK) {
+            rc = aim_4c_pair_build_row_groups(
+                ns, 4u * n, basis.dense_cs,
+                &basis.n_grp_s, &basis.prim_s_grp, &basis.prim_s_w, &grp_rep_s);
+        }
+        if (rc != AIM_OK) {
+            free(grp_rep_l);
+            free(grp_rep_s);
+            aim_4c_pair_transition_basis_free(&basis);
+            return rc;
+        }
+        const size_t ngl = (size_t)basis.n_grp_l;
+        const size_t ngs = (size_t)basis.n_grp_s;
+        basis.dense_cl_grp = (double *)malloc((ngl > 0u && ncl > 0u ? ngl * ncl : 1u) * sizeof(double));
+        basis.dense_cs_grp = (double *)malloc((ngs > 0u && ncs > 0u ? ngs * ncs : 1u) * sizeof(double));
+        basis.dense_cl_tilde = (double *)calloc(
+            (ngl > 0u ? 4u * ngl * 2u * n : 1u), sizeof(double));
+        for (int half = 0; half < 2; ++half) {
+            const size_t nclh = (size_t)basis.n_clh_cols[half];
+            const size_t ncsh = (size_t)basis.n_csh_cols[half];
+            basis.dense_clh_grp[half] = (double *)malloc(
+                (ngl > 0u && nclh > 0u ? ngl * nclh : 1u) * sizeof(double));
+            basis.dense_csh_grp[half] = (double *)malloc(
+                (ngs > 0u && ncsh > 0u ? ngs * ncsh : 1u) * sizeof(double));
+        }
+        if (!basis.dense_cl_grp || !basis.dense_cs_grp || !basis.dense_cl_tilde ||
+            !basis.dense_clh_grp[0] || !basis.dense_clh_grp[1] ||
+            !basis.dense_csh_grp[0] || !basis.dense_csh_grp[1]) {
+            free(grp_rep_l);
+            free(grp_rep_s);
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_NOMEM;
+        }
+        double cl_row_stack[1024];
+        double *cl_row = (4u * n <= 1024u) ? cl_row_stack : (double *)malloc(4u * n * sizeof(double));
+        if (!cl_row) {
+            free(grp_rep_l);
+            free(grp_rep_s);
+            aim_4c_pair_transition_basis_free(&basis);
+            return AIM_ERR_NOMEM;
+        }
+        for (size_t I = 0u; I < ngl; ++I) {
+            const size_t rep = (size_t)grp_rep_l[I];
+            if (ncl > 0u)
+                memcpy(basis.dense_cl_grp + I * ncl, basis.dense_cl_act + rep * ncl, ncl * sizeof(double));
+            memset(cl_row, 0, 4u * n * sizeof(double));
+            for (size_t ci = 0u; ci < ncl; ++ci)
+                cl_row[(size_t)basis.cl_col_idx[ci]] = basis.dense_cl_grp[I * ncl + ci];
+            double *t0 = basis.dense_cl_tilde + (4u * I + 0u) * n2c;
+            double *t1 = basis.dense_cl_tilde + (4u * I + 1u) * n2c;
+            double *t2 = basis.dense_cl_tilde + (4u * I + 2u) * n2c;
+            double *t3 = basis.dense_cl_tilde + (4u * I + 3u) * n2c;
+            for (size_t q = 0u; q < n; ++q) {
+                const double l0r = cl_row[0u * n + q];
+                const double l0i = cl_row[1u * n + q];
+                const double l1r = cl_row[2u * n + q];
+                const double l1i = cl_row[3u * n + q];
+                t0[2u * q] = l0r;  t0[2u * q + 1u] = l0i;
+                t1[2u * q] = l0i;  t1[2u * q + 1u] = -l0r;
+                t2[2u * q] = l1r;  t2[2u * q + 1u] = l1i;
+                t3[2u * q] = l1i;  t3[2u * q + 1u] = -l1r;
+            }
+            for (int half = 0; half < 2; ++half) {
+                const size_t nclh = (size_t)basis.n_clh_cols[half];
+                if (nclh > 0u)
+                    memcpy(basis.dense_clh_grp[half] + I * nclh,
+                           basis.dense_cl_half_act[half] + rep * nclh, nclh * sizeof(double));
+            }
+        }
+        if (cl_row != cl_row_stack) free(cl_row);
+        for (size_t A = 0u; A < ngs; ++A) {
+            const size_t rep = (size_t)grp_rep_s[A];
+            if (ncs > 0u)
+                memcpy(basis.dense_cs_grp + A * ncs, basis.dense_cs_act + rep * ncs, ncs * sizeof(double));
+            for (int half = 0; half < 2; ++half) {
+                const size_t ncsh = (size_t)basis.n_csh_cols[half];
+                if (ncsh > 0u)
+                    memcpy(basis.dense_csh_grp[half] + A * ncsh,
+                           basis.dense_cs_half_act[half] + rep * ncsh, ncsh * sizeof(double));
+            }
+        }
+        free(grp_rep_l);
+        free(grp_rep_s);
+    }
     *basis_out = basis;
     return AIM_OK;
-}
-
-static aim_4c_pair_mode_basis aim_4c_pair_coefficient_view(const aim_4c_pair_transition_basis *basis)
-{
-    aim_4c_pair_mode_basis view = {0};
-    view.n_spinors = basis->n_spinors;
-    view.n_prims = basis->n_prims;
-    view.coef_re = basis->coef_re;
-    view.coef_im = basis->coef_im;
-    return view;
-}
-
-static void aim_4c_pair_weights_build(const aim_4c_pair_mode_basis *view,
-    int32_t mu, int32_t nu, int32_t p, int32_t q, aim_4c_pair_weights *weights)
-{
-    weights->charge = aim_4c_pair_primitive_transition(view, mu, nu, p, q, 0);
-    for (int32_t axis = 0; axis < 3; ++axis)
-        weights->current[axis] = aim_4c_pair_primitive_transition(view, mu, nu, p, q, axis + 1);
 }
 
 static void aim_4c_pair_preparation_free(aim_4c_pair_preparation *cache)
 {
     if (!cache) return;
+    free(cache->ll_ops);
+    free(cache->ss_ops);
+    free(cache->sl_ops);
+    free(cache->flat_terms);
+    free(cache->flat_off);
     free(cache->products);
-    free(cache->weights);
     free(cache);
 }
 
-/* Only a fixed, run-owned field plan opts in. The ordered coefficients come from
- * its private dense spinor copy. No density-matrix contraction, point value,
- * Boys function or observation-point derivative is stored here. An unavailable
- * cache leaves the original evaluator responsible for both values and errors. */
+static int aim_4c_pair_build_radial_layout(
+    const aim_wfx_4c_density *density, size_t *pair_count_out, size_t *value_count_out,
+    int32_t **slot_map_out, struct aim_4c_pair_radial_entry **pairs_out);
+
+/* Only a fixed, run-owned field plan opts in. Products depend solely on the
+ * Gaussian primitive pair (no spinor coefficients, density contraction, point
+ * value, Boys function, or observation-point derivative). An unavailable cache
+ * leaves the direct product builder responsible for both values and errors. */
 AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_basis_prepare(
     aim_4c_pair_transition_basis *basis, size_t max_bytes)
 {
@@ -139994,24 +144678,19 @@ AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_basis_prepare(
         basis->n_prims <= 0 || basis->n_spinors <= 0) return;
     const aim_wfx_4c_density *d = basis->density;
     if (!d->terms || basis->n_prims != d->n_prims || basis->n_spinors != d->n_active_spinors) return;
-    const size_t m = (size_t)basis->n_prims, n = (size_t)basis->n_spinors;
+    const size_t m = (size_t)basis->n_prims;
     const size_t scratch = 3u * AIM_4C_PAIR_E_CAP * sizeof(double);
     const size_t fixed = sizeof(aim_4c_pair_preparation) + scratch;
     if (max_bytes > AIM_4C_PAIR_PREPARE_MAX_BYTES) max_bytes = AIM_4C_PAIR_PREPARE_MAX_BYTES;
     if (max_bytes < fixed || m > (max_bytes - fixed) / sizeof(aim_4c_pair_saved_product) / m) return;
     const size_t pairs = m * m;
-    const size_t remaining = max_bytes - fixed - pairs * sizeof(aim_4c_pair_saved_product);
-    if (n > remaining / sizeof(aim_4c_pair_weights) / pairs / n) return;
-    const size_t n2 = n * n;
     aim_4c_pair_preparation *cache = calloc(1, sizeof(*cache));
     if (!cache) return;
     cache->density = d;
     cache->terms = d->terms;
     cache->products = malloc(pairs * sizeof(*cache->products));
-    cache->weights = malloc(pairs * n2 * sizeof(*cache->weights));
     double (*ex)[AIM_4C_PAIR_E_CAP] = malloc(scratch);
-    if (!cache->products || !cache->weights || !ex) goto fallback;
-    const aim_4c_pair_mode_basis view = aim_4c_pair_coefficient_view(basis);
+    if (!cache->products || !ex) goto fallback;
     for (int32_t mu = 0; mu < d->n_prims; ++mu) {
         for (int32_t nu = 0; nu < d->n_prims; ++nu) {
             const size_t pair = (size_t)mu * m + (size_t)nu;
@@ -140026,15 +144705,303 @@ AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_basis_prepare(
                 product->axis[k] = saved->rows + offset;
                 offset += length;
             }
-            for (int32_t p = 0; p < d->n_active_spinors; ++p) {
-                for (int32_t q = 0; q < d->n_active_spinors; ++q) {
-                    const size_t pq = (size_t)p * n + (size_t)q;
-                    aim_4c_pair_weights_build(&view, mu, nu, p, q, &cache->weights[pair * n2 + pq]);
-                }
-            }
         }
     }
     free(ex);
+    {
+        size_t total_flat = 0u;
+        int flat_ok = 1;
+        for (size_t pair = 0u; pair < pairs && flat_ok; ++pair) {
+            const aim_4c_pair_product *product = &cache->products[pair].product;
+            for (int32_t t = 0; t <= product->degree[0]; ++t) {
+                const double e_x = product->axis[0][t];
+                if (e_x == 0.0) continue;
+                for (int32_t u = 0; u <= product->degree[1]; ++u) {
+                    const double exy = e_x * product->axis[1][u];
+                    if (exy == 0.0) continue;
+                    for (int32_t v = 0; v <= product->degree[2]; ++v) {
+                        const double ev = exy * product->axis[2][v];
+                        if (ev == 0.0) continue;
+                        const int rem = u + v;
+                        const int s = t + rem;
+                        const int d1 = ((s + 1) * (s + 2)) >> 1;
+                        const int d2 = ((s + 2) * (s + 3)) >> 1;
+                        const int i000 = aim_tuv_idx(t, u, v);
+                        const int i100 = i000 + d1;
+                        const int i010 = i100 + rem + 1;
+                        const int i110 = i010 + d2;
+                        const int i020 = i110 + rem + 2;
+                        const int i002 = i020 + 2;
+                        if (i002 < 0 || (uint32_t)i002 > UINT16_MAX || total_flat >= (size_t)UINT32_MAX) {
+                            flat_ok = 0;
+                            break;
+                        }
+                        ++total_flat;
+                    }
+                    if (!flat_ok) break;
+                }
+                if (!flat_ok) break;
+            }
+        }
+        const size_t base_bytes = fixed + pairs * sizeof(*cache->products);
+        const size_t off_bytes = (pairs <= SIZE_MAX - 1u &&
+                                  pairs + 1u <= SIZE_MAX / sizeof(uint32_t))
+            ? (pairs + 1u) * sizeof(uint32_t) : SIZE_MAX;
+        const size_t term_bytes = total_flat <= SIZE_MAX / sizeof(aim_4c_pair_flat_term)
+            ? total_flat * sizeof(aim_4c_pair_flat_term) : SIZE_MAX;
+        if (flat_ok && off_bytes != SIZE_MAX && term_bytes != SIZE_MAX &&
+            base_bytes <= max_bytes && off_bytes <= max_bytes - base_bytes &&
+            term_bytes <= max_bytes - base_bytes - off_bytes) {
+            uint32_t *flat_off = (uint32_t *)malloc(off_bytes);
+            aim_4c_pair_flat_term *flat_terms = (aim_4c_pair_flat_term *)malloc(
+                total_flat > 0u ? term_bytes : sizeof(aim_4c_pair_flat_term));
+            if (flat_off && flat_terms) {
+                uint32_t cursor = 0u;
+                for (size_t pair = 0u; pair < pairs; ++pair) {
+                    flat_off[pair] = cursor;
+                    const aim_4c_pair_product *product = &cache->products[pair].product;
+                    for (int32_t t = 0; t <= product->degree[0]; ++t) {
+                        const double e_x = product->axis[0][t];
+                        if (e_x == 0.0) continue;
+                        for (int32_t u = 0; u <= product->degree[1]; ++u) {
+                            const double exy = e_x * product->axis[1][u];
+                            if (exy == 0.0) continue;
+                            for (int32_t v = 0; v <= product->degree[2]; ++v) {
+                                const double ev = exy * product->axis[2][v];
+                                if (ev == 0.0) continue;
+                                const int rem = u + v;
+                                const int s = t + rem;
+                                const int d1 = ((s + 1) * (s + 2)) >> 1;
+                                const int d2 = ((s + 2) * (s + 3)) >> 1;
+                                const int i000 = aim_tuv_idx(t, u, v);
+                                const int i100 = i000 + d1;
+                                const int i010 = i100 + rem + 1;
+                                const int i200 = i100 + d2;
+                                const int i110 = i010 + d2;
+                                const int i020 = i110 + rem + 2;
+                                aim_4c_pair_flat_term *ft = &flat_terms[cursor++];
+                                ft->e = ev;
+                                ft->i000 = (uint16_t)i000;
+                                ft->i100 = (uint16_t)i100;
+                                ft->i010 = (uint16_t)i010;
+                                ft->i200 = (uint16_t)i200;
+                                ft->i110 = (uint16_t)i110;
+                                ft->i020 = (uint16_t)i020;
+                                ft->pad = 0u;
+                            }
+                        }
+                    }
+                }
+                flat_off[pairs] = cursor;
+                cache->flat_off = flat_off;
+                cache->flat_terms = flat_terms;
+                const size_t used_bytes = base_bytes + off_bytes + term_bytes;
+                if (basis->n_prim_l_act >= 0 && basis->n_prim_s_act >= 0 &&
+                    basis->n_grp_l >= 0 && basis->n_grp_l <= 255 &&
+                    basis->n_grp_s >= 0 && basis->n_grp_s <= 255 &&
+                    basis->prim_l_idx && basis->prim_s_idx &&
+                    basis->prim_l_grp && basis->prim_s_grp &&
+                    basis->prim_l_w && basis->prim_s_w) {
+                    const size_t nl = (size_t)basis->n_prim_l_act;
+                    const size_t ns = (size_t)basis->n_prim_s_act;
+                    const size_t ngl = (size_t)basis->n_grp_l;
+                    const size_t ngs = (size_t)basis->n_grp_s;
+                    const int use_k_ls = (ngs >= ngl);
+                    const size_t n_ll = (nl <= (SIZE_MAX - 1u) / (nl > 0u ? nl : 1u)) ? (nl * (nl + 1u)) / 2u : SIZE_MAX;
+                    const size_t n_ss = (ns <= (SIZE_MAX - 1u) / (ns > 0u ? ns : 1u)) ? (ns * (ns + 1u)) / 2u : SIZE_MAX;
+                    const size_t n_sl = (ns == 0u || nl <= SIZE_MAX / ns) ? (ns * nl) : SIZE_MAX;
+                    if (n_ll != SIZE_MAX && n_ss != SIZE_MAX && n_sl != SIZE_MAX &&
+                        n_ll <= SIZE_MAX / sizeof(aim_4c_pair_chg_op) &&
+                        n_ss <= SIZE_MAX / sizeof(aim_4c_pair_chg_op) &&
+                        n_sl <= SIZE_MAX / sizeof(aim_4c_pair_cur_op)) {
+                        const size_t ll_b = n_ll * sizeof(aim_4c_pair_chg_op);
+                        const size_t ss_b = n_ss * sizeof(aim_4c_pair_chg_op);
+                        const size_t sl_b = n_sl * sizeof(aim_4c_pair_cur_op);
+                        if (used_bytes <= max_bytes &&
+                            ll_b <= max_bytes - used_bytes &&
+                            ss_b <= max_bytes - used_bytes - ll_b &&
+                            sl_b <= max_bytes - used_bytes - ll_b - ss_b) {
+                            aim_4c_pair_chg_op *ll_ops = (aim_4c_pair_chg_op *)malloc(ll_b > 0u ? ll_b : sizeof(*ll_ops));
+                            aim_4c_pair_chg_op *ss_ops = (aim_4c_pair_chg_op *)malloc(ss_b > 0u ? ss_b : sizeof(*ss_ops));
+                            aim_4c_pair_cur_op *sl_ops = (aim_4c_pair_cur_op *)malloc(sl_b > 0u ? sl_b : sizeof(*sl_ops));
+                            size_t rad_pair_count = 0u, rad_value_count = 0u;
+                            int32_t *rad_slot_map = NULL;
+                            struct aim_4c_pair_radial_entry *rad_pairs = NULL;
+                            int rad_ok = aim_4c_pair_build_radial_layout(
+                                d, &rad_pair_count, &rad_value_count, &rad_slot_map, &rad_pairs);
+                            if (ll_ops && ss_ops && sl_ops && rad_ok) {
+                                size_t pos = 0u;
+                                for (size_t i = 0u; i < nl && rad_ok; ++i) {
+                                    const int32_t mu = basis->prim_l_idx[i];
+                                    const size_t row_mu = (size_t)mu * m;
+                                    const int32_t I = basis->prim_l_grp[i];
+                                    const double wi = basis->prim_l_w[i];
+                                    for (size_t j = i; j < nl; ++j) {
+                                        const int32_t nu = basis->prim_l_idx[j];
+                                        const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                                        const int32_t slot = rad_slot_map[pair];
+                                        if (slot < 0 || (size_t)slot >= rad_pair_count ||
+                                            rad_pairs[slot].value_offset > (size_t)UINT32_MAX) {
+                                            rad_ok = 0;
+                                            break;
+                                        }
+                                        const int32_t J = basis->prim_l_grp[j];
+                                        const double wij = wi * basis->prim_l_w[j];
+                                        aim_4c_pair_chg_op *op = &ll_ops[pos++];
+                                        op->val_c_off = (uint32_t)rad_pairs[slot].value_offset;
+                                        op->beg = flat_off[pair];
+                                        op->end = flat_off[pair + 1u];
+                                        op->w = (I == J && i != j) ? (2.0 * wij) : wij;
+                                        op->grp_a = (uint8_t)I;
+                                        op->grp_b = (uint8_t)J;
+                                    }
+                                }
+                                pos = 0u;
+                                for (size_t a = 0u; a < ns && rad_ok; ++a) {
+                                    const int32_t mu = basis->prim_s_idx[a];
+                                    const size_t row_mu = (size_t)mu * m;
+                                    const int32_t A = basis->prim_s_grp[a];
+                                    const double wa = basis->prim_s_w[a];
+                                    for (size_t b = a; b < ns; ++b) {
+                                        const int32_t nu = basis->prim_s_idx[b];
+                                        const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                                        const int32_t slot = rad_slot_map[pair];
+                                        if (slot < 0 || (size_t)slot >= rad_pair_count ||
+                                            rad_pairs[slot].value_offset > (size_t)UINT32_MAX) {
+                                            rad_ok = 0;
+                                            break;
+                                        }
+                                        const int32_t B = basis->prim_s_grp[b];
+                                        const double wab = wa * basis->prim_s_w[b];
+                                        aim_4c_pair_chg_op *op = &ss_ops[pos++];
+                                        op->val_c_off = (uint32_t)rad_pairs[slot].value_offset;
+                                        op->beg = flat_off[pair];
+                                        op->end = flat_off[pair + 1u];
+                                        op->w = (A == B && a != b) ? (2.0 * wab) : wab;
+                                        op->grp_a = (uint8_t)A;
+                                        op->grp_b = (uint8_t)B;
+                                    }
+                                }
+                                pos = 0u;
+                                for (size_t a = 0u; a < ns && rad_ok; ++a) {
+                                    const int32_t mu = basis->prim_s_idx[a];
+                                    const size_t row_mu = (size_t)mu * m;
+                                    const size_t A = (size_t)basis->prim_s_grp[a];
+                                    const double wa = basis->prim_s_w[a];
+                                    for (size_t j = 0u; j < nl; ++j) {
+                                        const int32_t nu = basis->prim_l_idx[j];
+                                        const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                                        const int32_t slot = rad_slot_map[pair];
+                                        if (slot < 0 || (size_t)slot >= rad_pair_count ||
+                                            rad_pairs[slot].value_offset > (size_t)UINT32_MAX ||
+                                            rad_pairs[slot].radial_c_count > (size_t)UINT32_MAX - rad_pairs[slot].value_offset) {
+                                            rad_ok = 0;
+                                            break;
+                                        }
+                                        const size_t J = (size_t)basis->prim_l_grp[j];
+                                        aim_4c_pair_cur_op *op = &sl_ops[pos++];
+                                        op->val_c_off = (uint32_t)rad_pairs[slot].value_offset;
+                                        op->val_r_off = (uint32_t)(rad_pairs[slot].value_offset + rad_pairs[slot].radial_c_count);
+                                        op->beg = flat_off[pair];
+                                        op->end = flat_off[pair + 1u];
+                                        op->w = wa * basis->prim_l_w[j];
+                                        op->dst_off = (uint16_t)(use_k_ls ? (J * ngs + A) : (A * ngl + J));
+                                    }
+                                }
+                                    if (rad_ok) {
+                                        /* Stably bucket ops by destination cell while preserving exact (i,j)/(a,b)/(a,j) order. */
+                                        const size_t ll_keys = ngl * ngl;
+                                        const size_t ss_keys = ngs * ngs;
+                                        const size_t sl_keys = ngs * ngl;
+                                        size_t max_keys = ll_keys;
+                                        if (ss_keys > max_keys) max_keys = ss_keys;
+                                        if (sl_keys > max_keys) max_keys = sl_keys;
+                                        size_t max_ops = n_ll;
+                                        if (n_ss > max_ops) max_ops = n_ss;
+                                        if (n_sl > max_ops) max_ops = n_sl;
+                                        size_t *cnt = max_keys > 0u ? (size_t *)malloc((max_keys + 1u) * sizeof(*cnt)) : NULL;
+                                        aim_4c_pair_chg_op *chg_tmp = (n_ll > 0u || n_ss > 0u)
+                                            ? (aim_4c_pair_chg_op *)malloc(((n_ll > n_ss ? n_ll : n_ss) > 0u ? (n_ll > n_ss ? n_ll : n_ss) : 1u) * sizeof(*chg_tmp)) : NULL;
+                                        aim_4c_pair_cur_op *cur_tmp = n_sl > 0u
+                                            ? (aim_4c_pair_cur_op *)malloc(n_sl * sizeof(*cur_tmp)) : NULL;
+                                        if (cnt && (max_ops == 0u || ((n_ll == 0u && n_ss == 0u) || chg_tmp)) && (n_sl == 0u || cur_tmp)) {
+                                            if (n_ll > 1u && ll_keys > 0u) {
+                                                memset(cnt, 0, (ll_keys + 1u) * sizeof(*cnt));
+                                                for (size_t k = 0u; k < n_ll; ++k) {
+                                                    if (ll_ops[k].grp_a > ll_ops[k].grp_b) {
+                                                        const uint8_t t = ll_ops[k].grp_a;
+                                                        ll_ops[k].grp_a = ll_ops[k].grp_b;
+                                                        ll_ops[k].grp_b = t;
+                                                    }
+                                                    ++cnt[(size_t)ll_ops[k].grp_a * ngl + (size_t)ll_ops[k].grp_b + 1u];
+                                                }
+                                                for (size_t k = 1u; k <= ll_keys; ++k) cnt[k] += cnt[k - 1u];
+                                                for (size_t k = 0u; k < n_ll; ++k) {
+                                                    const size_t key = (size_t)ll_ops[k].grp_a * ngl + (size_t)ll_ops[k].grp_b;
+                                                    chg_tmp[cnt[key]++] = ll_ops[k];
+                                                }
+                                                memcpy(ll_ops, chg_tmp, n_ll * sizeof(*ll_ops));
+                                            }
+                                            if (n_ss > 1u && ss_keys > 0u) {
+                                                memset(cnt, 0, (ss_keys + 1u) * sizeof(*cnt));
+                                                for (size_t k = 0u; k < n_ss; ++k) {
+                                                    if (ss_ops[k].grp_a > ss_ops[k].grp_b) {
+                                                        const uint8_t t = ss_ops[k].grp_a;
+                                                        ss_ops[k].grp_a = ss_ops[k].grp_b;
+                                                        ss_ops[k].grp_b = t;
+                                                    }
+                                                    ++cnt[(size_t)ss_ops[k].grp_a * ngs + (size_t)ss_ops[k].grp_b + 1u];
+                                                }
+                                                for (size_t k = 1u; k <= ss_keys; ++k) cnt[k] += cnt[k - 1u];
+                                                for (size_t k = 0u; k < n_ss; ++k) {
+                                                    const size_t key = (size_t)ss_ops[k].grp_a * ngs + (size_t)ss_ops[k].grp_b;
+                                                    chg_tmp[cnt[key]++] = ss_ops[k];
+                                                }
+                                                memcpy(ss_ops, chg_tmp, n_ss * sizeof(*ss_ops));
+                                            }
+                                            if (n_sl > 1u && sl_keys > 0u) {
+                                                memset(cnt, 0, (sl_keys + 1u) * sizeof(*cnt));
+                                                for (size_t k = 0u; k < n_sl; ++k)
+                                                    ++cnt[(size_t)sl_ops[k].dst_off + 1u];
+                                                for (size_t k = 1u; k <= sl_keys; ++k) cnt[k] += cnt[k - 1u];
+                                                for (size_t k = 0u; k < n_sl; ++k)
+                                                    cur_tmp[cnt[(size_t)sl_ops[k].dst_off]++] = sl_ops[k];
+                                                memcpy(sl_ops, cur_tmp, n_sl * sizeof(*sl_ops));
+                                            }
+                                        }
+                                        free(cnt);
+                                        free(chg_tmp);
+                                        free(cur_tmp);
+                                        cache->ll_ops = ll_ops;
+                                        cache->ss_ops = ss_ops;
+                                        cache->sl_ops = sl_ops;
+                                        cache->n_ll_ops = n_ll;
+                                        cache->n_ss_ops = n_ss;
+                                        cache->n_sl_ops = n_sl;
+                                        cache->radial_pair_count = rad_pair_count;
+                                        cache->radial_value_count = rad_value_count;
+                                        cache->radial_layout_ready = 1u;
+                                    } else {
+                                    free(ll_ops);
+                                    free(ss_ops);
+                                    free(sl_ops);
+                                }
+                            } else {
+                                free(ll_ops);
+                                free(ss_ops);
+                                free(sl_ops);
+                            }
+                            free(rad_slot_map);
+                            free(rad_pairs);
+                        }
+                    }
+                }
+            } else {
+                free(flat_off);
+                free(flat_terms);
+            }
+        }
+    }
     basis->prepared = cache;
     return;
 
@@ -140048,6 +145015,40 @@ AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_basis_free(
 {
     if (!basis) return;
     aim_4c_pair_preparation_free(basis->prepared);
+    free(basis->prim_comp_mask);
+    free(basis->chan_nz_off);
+    free(basis->chan_nz_q);
+    free(basis->chan_nz_re);
+    free(basis->chan_nz_im);
+    free(basis->prim_l_idx);
+    free(basis->prim_s_idx);
+    free(basis->dense_cl);
+    free(basis->dense_cs);
+    free(basis->dense_cl_half);
+    free(basis->dense_cs_half);
+    free(basis->cl_col_idx);
+    free(basis->cs_col_idx);
+    free(basis->clh_col_idx[0]);
+    free(basis->clh_col_idx[1]);
+    free(basis->csh_col_idx[0]);
+    free(basis->csh_col_idx[1]);
+    free(basis->dense_cl_act);
+    free(basis->dense_cs_act);
+    free(basis->dense_cl_half_act[0]);
+    free(basis->dense_cl_half_act[1]);
+    free(basis->dense_cs_half_act[0]);
+    free(basis->dense_cs_half_act[1]);
+    free(basis->prim_l_grp);
+    free(basis->prim_s_grp);
+    free(basis->prim_l_w);
+    free(basis->prim_s_w);
+    free(basis->dense_cl_grp);
+    free(basis->dense_cs_grp);
+    free(basis->dense_cl_tilde);
+    free(basis->dense_clh_grp[0]);
+    free(basis->dense_clh_grp[1]);
+    free(basis->dense_csh_grp[0]);
+    free(basis->dense_csh_grp[1]);
     free(basis->coef_re);
     free(basis->coef_im);
     memset(basis, 0, sizeof(*basis));
@@ -140215,7 +145216,9 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_mode_fields_at(
     for (int32_t mu = 0; mu < d->n_prims; ++mu) {
         for (int32_t nu = 0; nu < d->n_prims; ++nu) {
             aim_4c_pair_kernel kernel;
-            rc = aim_4c_pair_primitive_kernel(&d->terms[mu], &d->terms[nu], xyz, e, NULL, &kernel);
+            const double prod_val = aim_4c_pair_primitive_value(&d->terms[mu], xyz) *
+                                    aim_4c_pair_primitive_value(&d->terms[nu], xyz);
+            rc = aim_4c_pair_primitive_kernel(&d->terms[mu], &d->terms[nu], xyz, e, NULL, prod_val, 1, 1, &kernel);
             if (rc != AIM_OK) goto done;
             for (size_t mode = 0; mode < n_modes; ++mode) {
                 const aim_4c_pair_mode_transition *tr = &basis->transitions[mode];
@@ -140286,37 +145289,38 @@ done:
     return rc;
 }
 
-static void aim_4c_pair_transition_complex_kahan_add(
-    aim_4c_pair_complex value, double scale,
-    aim_4c_pair_complex *sum, aim_4c_pair_complex *correction)
-{
-    aim_4c_pair_mode_kahan_add(scale * value.re, &sum->re, &correction->re);
-    aim_4c_pair_mode_kahan_add(scale * value.im, &sum->im, &correction->im);
-}
-
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_fields_init(
     int32_t n_spinors, aim_4c_pair_transition_fields *fields_out)
 {
     if (!fields_out || n_spinors <= 0) return AIM_ERR_ARG;
-    if (fields_out->n_spinors != 0 || fields_out->values || fields_out->correction || fields_out->density ||
+    if (fields_out->n_spinors != 0 || fields_out->values || fields_out->correction ||
+        fields_out->row_work || fields_out->row_corr || fields_out->dgemm_work ||
+        fields_out->dgemm_work_count != 0u || fields_out->density ||
         fields_out->radial_density || fields_out->radial_pairs || fields_out->radial_values ||
-        fields_out->radial_pair_count != 0u || fields_out->radial_value_count != 0u)
+        fields_out->radial_slot_map || fields_out->radial_pair_count != 0u ||
+        fields_out->radial_value_count != 0u || fields_out->radial_slot_map_count != 0u)
         return AIM_ERR_ARG;
     const size_t n = (size_t)n_spinors;
-    if (n > SIZE_MAX / n) return AIM_ERR_RANGE;
+    if (n > SIZE_MAX / n || n > SIZE_MAX / 64u) return AIM_ERR_RANGE;
     const size_t n2 = n * n;
     if (n2 > SIZE_MAX / (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT) return AIM_ERR_RANGE;
     const size_t count = n2 * (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT;
-    if (count > SIZE_MAX / sizeof(aim_4c_pair_complex)) return AIM_ERR_RANGE;
+    const size_t row_count = 64u * n;
+    if (count > SIZE_MAX / sizeof(aim_4c_pair_complex) ||
+        row_count > SIZE_MAX / sizeof(aim_4c_pair_complex)) return AIM_ERR_RANGE;
     aim_4c_pair_complex *values = (aim_4c_pair_complex *)calloc(count, sizeof(*values));
     aim_4c_pair_complex *correction = (aim_4c_pair_complex *)calloc(count, sizeof(*correction));
-    if (!values || !correction) {
-        free(values); free(correction);
+    aim_4c_pair_complex *row_work = (aim_4c_pair_complex *)calloc(row_count, sizeof(*row_work));
+    aim_4c_pair_complex *row_corr = (aim_4c_pair_complex *)calloc(row_count, sizeof(*row_corr));
+    if (!values || !correction || !row_work || !row_corr) {
+        free(values); free(correction); free(row_work); free(row_corr);
         return AIM_ERR_NOMEM;
     }
     fields_out->n_spinors = n_spinors;
     fields_out->values = values;
     fields_out->correction = correction;
+    fields_out->row_work = row_work;
+    fields_out->row_corr = row_corr;
     return AIM_OK;
 }
 
@@ -140349,76 +145353,193 @@ static int aim_4c_pair_radial_pair_count(size_t n_prims, size_t *count_out)
     return 1;
 }
 
-/* The Boys seeds and their Coulomb/Hessian R tables depend on the symmetric Gaussian product,
- * while the ordered Hermite E rows and transition weights remain separate. Keep one compact R
- * pair per unordered primitive pair in each worker; exceeding the byte cap simply leaves the
- * exact direct evaluator in use. */
+static int aim_4c_pair_build_radial_layout(
+    const aim_wfx_4c_density *density, size_t *pair_count_out, size_t *value_count_out,
+    int32_t **slot_map_out, struct aim_4c_pair_radial_entry **pairs_out)
+{
+    *pair_count_out = 0u;
+    *value_count_out = 0u;
+    *slot_map_out = NULL;
+    *pairs_out = NULL;
+    if (!density || density->n_prims <= 1 || !density->terms) return 0;
+    const size_t n = (size_t)density->n_prims;
+    if (n > SIZE_MAX / n) return 0;
+    const size_t slot_map_count = n * n;
+    if (slot_map_count > SIZE_MAX / sizeof(int32_t)) return 0;
+    const size_t slot_map_bytes = slot_map_count * sizeof(int32_t);
+    if (slot_map_bytes >= AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES) return 0;
+
+    int32_t *prim_rg = (int32_t *)malloc(n * sizeof(*prim_rg));
+    int32_t *prim_l = (int32_t *)malloc(n * sizeof(*prim_l));
+    int32_t *rg_rep = (int32_t *)malloc(n * sizeof(*rg_rep));
+    int32_t *slot_map = (int32_t *)malloc(slot_map_bytes);
+    int32_t *rg_lpair_slot = NULL;
+    struct aim_4c_pair_radial_entry *pairs = NULL;
+    if (!prim_rg || !prim_l || !rg_rep || !slot_map) goto cleanup;
+
+    size_t n_rg = 0u;
+    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
+        const aim_prim_term *t = &density->terms[mu];
+        int32_t l_mu = 0;
+        for (int32_t axis = 0; axis < 3; ++axis) {
+            if (t->exp_xyz[axis] < 0 || t->exp_xyz[axis] > AIM_MAX_PRIM_L) goto cleanup;
+            l_mu += t->exp_xyz[axis];
+        }
+        prim_l[mu] = l_mu;
+        size_t found = n_rg;
+        for (size_t g = 0u; g < n_rg; ++g) {
+            const aim_prim_term *s = &density->terms[rg_rep[g]];
+            if (memcmp(&s->alpha, &t->alpha, sizeof(t->alpha)) == 0 &&
+                memcmp(s->center, t->center, sizeof(t->center)) == 0) {
+                found = g;
+                break;
+            }
+        }
+        if (found == n_rg) rg_rep[n_rg++] = mu;
+        prim_rg[mu] = (int32_t)found;
+    }
+
+    size_t rg_pair_count = 0u;
+    if (!aim_4c_pair_radial_pair_count(n_rg, &rg_pair_count)) goto cleanup;
+    const size_t lpair_span = (size_t)AIM_MAX_LPAIR;
+    if (lpair_span == 0u || rg_pair_count > SIZE_MAX / lpair_span) goto cleanup;
+    const size_t lookup_count = rg_pair_count * lpair_span;
+    if (lookup_count > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES / sizeof(*rg_lpair_slot)) goto cleanup;
+    rg_lpair_slot = (int32_t *)malloc(lookup_count * sizeof(*rg_lpair_slot));
+    if (!rg_lpair_slot) goto cleanup;
+    for (size_t i = 0u; i < lookup_count; ++i) rg_lpair_slot[i] = -1;
+
+    size_t pair_count = 0u;
+    int32_t *slot_lpair = (int32_t *)malloc(lookup_count * sizeof(*slot_lpair));
+    uint8_t *slot_need_rk = (uint8_t *)calloc(lookup_count, sizeof(*slot_need_rk));
+    if (!slot_lpair || !slot_need_rk) {
+        free(slot_lpair);
+        free(slot_need_rk);
+        goto cleanup;
+    }
+    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
+        for (int32_t nu = 0; nu < density->n_prims; ++nu) {
+            const int32_t lpair = prim_l[mu] + prim_l[nu];
+            if (lpair < 0 || (size_t)lpair >= lpair_span || lpair + 2 > AIM_MAX_LPAIR + 1) {
+                free(slot_lpair);
+                free(slot_need_rk);
+                goto cleanup;
+            }
+            const size_t ra = (size_t)(prim_rg[mu] <= prim_rg[nu] ? prim_rg[mu] : prim_rg[nu]);
+            const size_t rb = (size_t)(prim_rg[mu] <= prim_rg[nu] ? prim_rg[nu] : prim_rg[mu]);
+            const size_t key = aim_4c_pair_radial_index(ra, rb, n_rg) * lpair_span + (size_t)lpair;
+            int32_t slot = rg_lpair_slot[key];
+            if (slot < 0) {
+                if (pair_count >= (size_t)INT32_MAX) {
+                    free(slot_lpair);
+                    free(slot_need_rk);
+                    goto cleanup;
+                }
+                slot = (int32_t)pair_count++;
+                rg_lpair_slot[key] = slot;
+                slot_lpair[slot] = lpair;
+            }
+            if (!density->prim_comp_base || density->prim_comp_base[mu] != density->prim_comp_base[nu])
+                slot_need_rk[slot] = 1u;
+            slot_map[(size_t)mu * n + (size_t)nu] = slot;
+        }
+    }
+    size_t value_count = 0u;
+    for (size_t s = 0u; s < pair_count; ++s) {
+        const int32_t lpair = slot_lpair[s];
+        const size_t pair_values = aim_4c_pair_radial_tuv_count(lpair + 1) +
+            (slot_need_rk[s] ? aim_4c_pair_radial_tuv_count(lpair + 2) : 0u);
+        if (value_count > SIZE_MAX - pair_values) {
+            free(slot_lpair);
+            free(slot_need_rk);
+            goto cleanup;
+        }
+        value_count += pair_values;
+    }
+    free(slot_lpair);
+    free(slot_need_rk);
+    if (pair_count == 0u || value_count == 0u ||
+        pair_count > SIZE_MAX / sizeof(*pairs) || value_count > SIZE_MAX / sizeof(double)) goto cleanup;
+    const size_t pair_bytes = pair_count * sizeof(*pairs);
+    const size_t value_bytes = value_count * sizeof(double);
+    if (pair_bytes > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES - slot_map_bytes ||
+        value_bytes > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES - slot_map_bytes - pair_bytes) goto cleanup;
+
+    pairs = (struct aim_4c_pair_radial_entry *)calloc(pair_count, sizeof(*pairs));
+    if (!pairs) goto cleanup;
+
+    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
+        for (int32_t nu = 0; nu < density->n_prims; ++nu) {
+            const int32_t slot = slot_map[(size_t)mu * n + (size_t)nu];
+            struct aim_4c_pair_radial_entry *entry = &pairs[slot];
+            if (!density->prim_comp_base || density->prim_comp_base[mu] != density->prim_comp_base[nu])
+                entry->need_rk = 1u;
+        }
+    }
+    size_t offset = 0u;
+    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
+        for (int32_t nu = 0; nu < density->n_prims; ++nu) {
+            const int32_t slot = slot_map[(size_t)mu * n + (size_t)nu];
+            struct aim_4c_pair_radial_entry *entry = &pairs[slot];
+            if (entry->radial_c_count != 0u) continue;
+            const int32_t lpair = prim_l[mu] + prim_l[nu];
+            entry->rep_pair = (size_t)mu * n + (size_t)nu;
+            entry->value_offset = offset;
+            entry->layout_lpair = lpair;
+            entry->radial_c_count = aim_4c_pair_radial_tuv_count(lpair + 1);
+            entry->radial_r_count = entry->need_rk ? aim_4c_pair_radial_tuv_count(lpair + 2) : 0u;
+            offset += entry->radial_c_count + entry->radial_r_count;
+        }
+    }
+    free(prim_rg);
+    free(prim_l);
+    free(rg_rep);
+    free(rg_lpair_slot);
+    *pair_count_out = pair_count;
+    *value_count_out = value_count;
+    *slot_map_out = slot_map;
+    *pairs_out = pairs;
+    return 1;
+
+cleanup:
+    free(prim_rg);
+    free(prim_l);
+    free(rg_rep);
+    free(rg_lpair_slot);
+    free(slot_map);
+    free(pairs);
+    return 0;
+}
+
+/* The Boys seeds and their Coulomb/Hessian R tables depend only on the radial Gaussian product
+ * (alpha_a + alpha_b, P_ab, lpair = l_a + l_b), independent of how lpair splits across x, y, z.
+ * Group primitives by exact (center, alpha) and allocate one entry per distinct (rg_lo, rg_hi, lpair)
+ * tuple in each worker; exceeding the byte cap leaves the exact direct evaluator in use. */
 AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_fields_prepare_radial(
     aim_4c_pair_transition_fields *fields, const aim_wfx_4c_density *density)
 {
     if (!fields || !density || fields->n_spinors != density->n_active_spinors ||
         !fields->values || !fields->correction || fields->radial_density || fields->radial_pairs ||
-        fields->radial_values || density->n_prims <= 1 || !density->terms) return;
-    const size_t n = (size_t)density->n_prims;
+        fields->radial_values || fields->radial_slot_map || density->n_prims <= 1 || !density->terms) return;
     size_t pair_count = 0u;
-    if (!aim_4c_pair_radial_pair_count(n, &pair_count)) return;
-    if (pair_count > SIZE_MAX / sizeof(*fields->radial_pairs)) return;
-    const size_t pair_bytes = pair_count * sizeof(*fields->radial_pairs);
-    const size_t minimum_values_per_pair = aim_4c_pair_radial_tuv_count(1) +
-                                           aim_4c_pair_radial_tuv_count(2);
-    if (pair_bytes > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES ||
-        pair_count > (AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES - pair_bytes) /
-                     (minimum_values_per_pair * sizeof(*fields->radial_values))) return;
-
     size_t value_count = 0u;
-    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
-        for (int32_t nu = mu; nu < density->n_prims; ++nu) {
-            int32_t lpair = 0;
-            for (int32_t axis = 0; axis < 3; ++axis) {
-                const int32_t la = density->terms[mu].exp_xyz[axis];
-                const int32_t lb = density->terms[nu].exp_xyz[axis];
-                if (la < 0 || lb < 0 || la > AIM_MAX_PRIM_L || lb > AIM_MAX_PRIM_L) return;
-                lpair += la + lb;
-            }
-            if (lpair + 2 > AIM_MAX_LPAIR + 1) return;
-            const size_t pair_values = aim_4c_pair_radial_tuv_count(lpair + 1) +
-                                       aim_4c_pair_radial_tuv_count(lpair + 2);
-            if (value_count > SIZE_MAX - pair_values) return;
-            value_count += pair_values;
-        }
-    }
-    if (value_count > SIZE_MAX / sizeof(*fields->radial_values)) return;
-    const size_t value_bytes = value_count * sizeof(*fields->radial_values);
-    if (pair_bytes > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES ||
-        value_bytes > AIM_4C_PAIR_RADIAL_WORKSPACE_MAX_BYTES - pair_bytes) return;
-
-    struct aim_4c_pair_radial_entry *pairs = (struct aim_4c_pair_radial_entry *)calloc(
-        pair_count, sizeof(*pairs));
-    double *values = (double *)malloc(value_bytes);
-    if (!pairs || !values) {
+    int32_t *slot_map = NULL;
+    struct aim_4c_pair_radial_entry *pairs = NULL;
+    if (!aim_4c_pair_build_radial_layout(density, &pair_count, &value_count, &slot_map, &pairs)) return;
+    double *values = (double *)malloc(value_count * sizeof(*values));
+    if (!values) {
+        free(slot_map);
         free(pairs);
-        free(values);
         return;
     }
-    size_t offset = 0u;
-    for (int32_t mu = 0; mu < density->n_prims; ++mu) {
-        for (int32_t nu = mu; nu < density->n_prims; ++nu) {
-            int32_t lpair = 0;
-            for (int32_t axis = 0; axis < 3; ++axis)
-                lpair += density->terms[mu].exp_xyz[axis] + density->terms[nu].exp_xyz[axis];
-            const size_t pair = aim_4c_pair_radial_index((size_t)mu, (size_t)nu, n);
-            pairs[pair].value_offset = offset;
-            pairs[pair].layout_lpair = lpair;
-            pairs[pair].radial_c_count = aim_4c_pair_radial_tuv_count(lpair + 1);
-            pairs[pair].radial_r_count = aim_4c_pair_radial_tuv_count(lpair + 2);
-            offset += pairs[pair].radial_c_count + pairs[pair].radial_r_count;
-        }
-    }
+    const size_t n = (size_t)density->n_prims;
     fields->radial_density = density;
     fields->radial_pairs = pairs;
     fields->radial_values = values;
+    fields->radial_slot_map = slot_map;
     fields->radial_pair_count = pair_count;
     fields->radial_value_count = value_count;
+    fields->radial_slot_map_count = n * n;
 }
 
 AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_fields_free(
@@ -140427,8 +145548,12 @@ AIM_INTERNAL AIM_MAYBE_UNUSED void aim_4c_pair_transition_fields_free(
     if (!fields) return;
     free(fields->values);
     free(fields->correction);
+    free(fields->row_work);
+    free(fields->row_corr);
+    free(fields->dgemm_work);
     free(fields->radial_pairs);
     free(fields->radial_values);
+    free(fields->radial_slot_map);
     memset(fields, 0, sizeof(*fields));
 }
 
@@ -140461,15 +145586,591 @@ static void aim_4c_pair_radial_signature_set(
 }
 
 static int aim_4c_pair_radial_signature_matches(
-    const struct aim_4c_pair_radial_entry *entry, const aim_4c_pair_product *product, const double xyz[3])
+    const struct aim_4c_pair_radial_entry *entry, const aim_4c_pair_product *product)
 {
-    double T = 0.0;
-    if (!entry->valid || aim_4c_pair_radial_argument(product, xyz, NULL, &T) != AIM_OK) return 0;
-    return entry->lpair == product->lpair &&
-        memcmp(&entry->p, &product->p, sizeof(entry->p)) == 0 &&
-        memcmp(entry->center, product->center, sizeof(entry->center)) == 0 &&
-        memcmp(&entry->T, &T, sizeof(entry->T)) == 0 &&
-        memcmp(entry->degree, product->degree, sizeof(entry->degree)) == 0;
+    return entry->valid && entry->lpair == product->lpair &&
+        entry->p == product->p &&
+        entry->center[0] == product->center[0] &&
+        entry->center[1] == product->center[1] &&
+        entry->center[2] == product->center[2];
+}
+
+static int32_t aim_4c_pair_eval_kernel_sym(
+    const aim_wfx_4c_density *d, const aim_4c_pair_preparation *cache,
+    aim_4c_pair_transition_fields *fields, int radial_cache, const double xyz[3],
+    double e[3][AIM_4C_PAIR_E_CAP], const double *prim_val,
+    int32_t mu, int32_t nu, int need_charge, int need_current, aim_4c_pair_kernel *kernel)
+{
+    const int32_t lo = mu <= nu ? mu : nu;
+    const int32_t hi = mu <= nu ? nu : mu;
+    const size_t m = (size_t)d->n_prims;
+    const size_t pair = (size_t)lo * m + (size_t)hi;
+    const aim_4c_pair_product *product = cache ? &cache->products[pair].product : NULL;
+    const double prod_val = prim_val[lo] * prim_val[hi];
+    if (radial_cache) {
+        aim_4c_pair_product direct_product;
+        if (!product) {
+            const int32_t prc = aim_4c_pair_product_build(&d->terms[lo], &d->terms[hi], e, &direct_product);
+            if (prc != AIM_OK) return prc;
+            product = &direct_product;
+        }
+        const int32_t slot = fields->radial_slot_map[pair];
+        if (slot >= 0 && (size_t)slot < fields->radial_pair_count) {
+            struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[slot];
+            const size_t radial_c_count = aim_4c_pair_radial_tuv_count(product->lpair + 1);
+            const size_t radial_r_count = entry->need_rk ? aim_4c_pair_radial_tuv_count(product->lpair + 2) : 0u;
+            const int radial_layout_ok = entry->layout_lpair == product->lpair &&
+                entry->radial_c_count == radial_c_count && entry->radial_r_count == radial_r_count &&
+                (!need_current || entry->need_rk) &&
+                entry->value_offset <= fields->radial_value_count &&
+                radial_c_count <= fields->radial_value_count - entry->value_offset &&
+                radial_r_count <= fields->radial_value_count - entry->value_offset - radial_c_count;
+            if (radial_layout_ok && !entry->valid) {
+                double *radial_c = fields->radial_values + entry->value_offset;
+                double *radial_r = entry->need_rk ? (radial_c + radial_c_count) : NULL;
+                double T = 0.0;
+                const int32_t rrc = aim_4c_pair_primitive_radial_ext(
+                    product, xyz, radial_c, radial_r, (int)entry->need_rk, &T);
+                if (rrc == AIM_OK) {
+                    aim_4c_pair_radial_signature_set(entry, product, T);
+                    entry->valid = 1;
+                    return aim_4c_pair_primitive_kernel_apply(
+                        product, radial_c, radial_r ? radial_r : radial_c, prod_val,
+                        need_charge, need_current, kernel);
+                }
+                return aim_4c_pair_primitive_kernel(
+                    &d->terms[lo], &d->terms[hi], xyz, e, product, prod_val,
+                    need_charge, need_current, kernel);
+            }
+            if (radial_layout_ok && aim_4c_pair_radial_signature_matches(entry, product)) {
+                double *radial_c = fields->radial_values + entry->value_offset;
+                double *radial_r = entry->need_rk ? (radial_c + radial_c_count) : radial_c;
+                return aim_4c_pair_primitive_kernel_apply(
+                    product, radial_c, radial_r, prod_val, need_charge, need_current, kernel);
+            }
+        }
+    }
+    return aim_4c_pair_primitive_kernel(
+        &d->terms[lo], &d->terms[hi], xyz, e, product, prod_val, need_charge, need_current, kernel);
+}
+
+static int32_t aim_4c_pair_dgemm_reserve(aim_4c_pair_transition_fields *fields, size_t need)
+{
+    if (fields->dgemm_work_count >= need && fields->dgemm_work) return AIM_OK;
+    if (need > SIZE_MAX / sizeof(double)) return AIM_ERR_RANGE;
+    double *buf = (double *)realloc(fields->dgemm_work, need * sizeof(double));
+    if (!buf) return AIM_ERR_NOMEM;
+    fields->dgemm_work = buf;
+    fields->dgemm_work_count = need;
+    return AIM_OK;
+}
+
+static int32_t aim_4c_pair_eval_charge_kc5(
+    const aim_wfx_4c_density *d, const aim_4c_pair_preparation *cache,
+    aim_4c_pair_transition_fields *fields, int radial_cache, const double xyz[3],
+    double e[3][AIM_4C_PAIR_E_CAP], const double *prim_val,
+    int32_t mu, int32_t nu, double kc[5])
+{
+    const int32_t lo = mu <= nu ? mu : nu;
+    const int32_t hi = mu <= nu ? nu : mu;
+    const size_t m = (size_t)d->n_prims;
+    const size_t pair = (size_t)lo * m + (size_t)hi;
+    if (radial_cache && cache && cache->flat_terms && cache->flat_off) {
+        const aim_4c_pair_product *product = &cache->products[pair].product;
+        const int32_t slot = fields->radial_slot_map[pair];
+        if (slot >= 0 && (size_t)slot < fields->radial_pair_count) {
+            struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[slot];
+            const size_t rc_cnt = entry->radial_c_count;
+            const size_t rr_cnt = entry->radial_r_count;
+            const int layout_ok = entry->layout_lpair == product->lpair &&
+                entry->value_offset <= fields->radial_value_count &&
+                rc_cnt <= fields->radial_value_count - entry->value_offset &&
+                rr_cnt <= fields->radial_value_count - entry->value_offset - rc_cnt;
+            if (layout_ok) {
+                double *radial_c = fields->radial_values + entry->value_offset;
+                double *radial_r = entry->need_rk ? (radial_c + rc_cnt) : NULL;
+                int ready = aim_4c_pair_radial_signature_matches(entry, product);
+                if (!entry->valid) {
+                    double T = 0.0;
+                    if (aim_4c_pair_primitive_radial_ext(
+                            product, xyz, radial_c, radial_r, (int)entry->need_rk, &T) == AIM_OK) {
+                        aim_4c_pair_radial_signature_set(entry, product, T);
+                        entry->valid = 1;
+                        ready = 1;
+                    }
+                }
+                if (ready) {
+                    const double pv = prim_val[lo] * prim_val[hi];
+                    const uint32_t beg = cache->flat_off[pair];
+                    const uint32_t end = cache->flat_off[pair + 1u];
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        const aim_4c_pair_flat_term * restrict ft = &cache->flat_terms[idx];
+                        const double ev = ft->e;
+                        c0 += ev * radial_c[ft->i000];
+                        d0 += ev * radial_c[ft->i100];
+                        d1 += ev * radial_c[ft->i010];
+                        d2 += ev * radial_c[ft->i010 + 1u];
+                    }
+                    if (!isfinite(pv) || !isfinite(c0) || !isfinite(d0) || !isfinite(d1) || !isfinite(d2))
+                        return AIM_ERR_RANGE;
+                    kc[0] = pv;
+                    kc[1] = c0;
+                    kc[2] = d0;
+                    kc[3] = d1;
+                    kc[4] = d2;
+                    return AIM_OK;
+                }
+            }
+        }
+    }
+    aim_4c_pair_kernel kernel;
+    const int32_t rc = aim_4c_pair_eval_kernel_sym(
+        d, cache, fields, radial_cache, xyz, e, prim_val, mu, nu, 1, 0, &kernel);
+    if (rc != AIM_OK) return rc;
+    kc[0] = kernel.product_at_point;
+    kc[1] = kernel.coulomb;
+    kc[2] = -kernel.coulomb_source_derivative[0];
+    kc[3] = -kernel.coulomb_source_derivative[1];
+    kc[4] = -kernel.coulomb_source_derivative[2];
+    return AIM_OK;
+}
+
+static int32_t aim_4c_pair_eval_current_ku11(
+    const aim_wfx_4c_density *d, const aim_4c_pair_preparation *cache,
+    aim_4c_pair_transition_fields *fields, int radial_cache, const double xyz[3],
+    double e[3][AIM_4C_PAIR_E_CAP], const double *prim_val,
+    int32_t mu, int32_t nu, double ku[11])
+{
+    const int32_t lo = mu <= nu ? mu : nu;
+    const int32_t hi = mu <= nu ? nu : mu;
+    const size_t m = (size_t)d->n_prims;
+    const size_t pair = (size_t)lo * m + (size_t)hi;
+    if (radial_cache && cache && cache->flat_terms && cache->flat_off) {
+        const aim_4c_pair_product *product = &cache->products[pair].product;
+        const int32_t slot = fields->radial_slot_map[pair];
+        if (slot >= 0 && (size_t)slot < fields->radial_pair_count) {
+            struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[slot];
+            const size_t rc_cnt = entry->radial_c_count;
+            const size_t rr_cnt = entry->radial_r_count;
+            const int layout_ok = entry->layout_lpair == product->lpair &&
+                entry->value_offset <= fields->radial_value_count &&
+                rc_cnt <= fields->radial_value_count - entry->value_offset &&
+                rr_cnt <= fields->radial_value_count - entry->value_offset - rc_cnt;
+            if (layout_ok) {
+                double *radial_c = fields->radial_values + entry->value_offset;
+                double *radial_r = radial_c + rc_cnt;
+                int ready = aim_4c_pair_radial_signature_matches(entry, product);
+                if (!entry->valid) {
+                    double T = 0.0;
+                    if (aim_4c_pair_primitive_radial(product, xyz, radial_c, radial_r, &T) == AIM_OK) {
+                        aim_4c_pair_radial_signature_set(entry, product, T);
+                        entry->valid = 1;
+                        ready = 1;
+                    }
+                }
+                if (ready) {
+                    const double pv = prim_val[lo] * prim_val[hi];
+                    const uint32_t beg = cache->flat_off[pair];
+                    const uint32_t end = cache->flat_off[pair + 1u];
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        const aim_4c_pair_flat_term * restrict ft = &cache->flat_terms[idx];
+                        const double ev = ft->e;
+                        c0  += ev * radial_c[ft->i000];
+                        d0  -= ev * radial_c[ft->i100];
+                        d1  -= ev * radial_c[ft->i010];
+                        d2  -= ev * radial_c[ft->i010 + 1u];
+                        h00 += ev * radial_r[ft->i200];
+                        h01 += ev * radial_r[ft->i110];
+                        h02 += ev * radial_r[ft->i110 + 1u];
+                        h11 += ev * radial_r[ft->i020];
+                        h12 += ev * radial_r[ft->i020 + 1u];
+                        h22 += ev * radial_r[ft->i020 + 2u];
+                    }
+                    ku[0] = pv;
+                    ku[1] = c0;
+                    ku[2] = d0;
+                    ku[3] = d1;
+                    ku[4] = d2;
+                    ku[5] = 0.5 * h00;
+                    ku[6] = 0.5 * h01;
+                    ku[7] = 0.5 * h02;
+                    ku[8] = 0.5 * h11;
+                    ku[9] = 0.5 * h12;
+                    ku[10] = 0.5 * h22;
+                    if (!aim_all_finite(ku, 11u)) return AIM_ERR_RANGE;
+                    return AIM_OK;
+                }
+            }
+        }
+    }
+    aim_4c_pair_kernel kernel;
+    const int32_t rc = aim_4c_pair_eval_kernel_sym(
+        d, cache, fields, radial_cache, xyz, e, prim_val, mu, nu, 0, 1, &kernel);
+    if (rc != AIM_OK) return rc;
+    ku[0] = kernel.product_at_point;
+    ku[1] = kernel.coulomb;
+    ku[2] = kernel.coulomb_source_derivative[0];
+    ku[3] = kernel.coulomb_source_derivative[1];
+    ku[4] = kernel.coulomb_source_derivative[2];
+    ku[5] = 0.5 * kernel.distance_source_hessian[0][0];
+    ku[6] = 0.5 * kernel.distance_source_hessian[0][1];
+    ku[7] = 0.5 * kernel.distance_source_hessian[0][2];
+    ku[8] = 0.5 * kernel.distance_source_hessian[1][1];
+    ku[9] = 0.5 * kernel.distance_source_hessian[1][2];
+    ku[10] = 0.5 * kernel.distance_source_hessian[2][2];
+    return AIM_OK;
+}
+
+static inline void aim_4c_pair_pauli_accum(
+    double dst[4], double sign, int axis,
+    double s2r, double s2i, double s3r, double s3i)
+{
+    if (axis == 0) {
+        dst[0] -= sign * s3r; dst[1] -= sign * s3i;
+        dst[2] -= sign * s2r; dst[3] -= sign * s2i;
+    } else if (axis == 1) {
+        dst[0] -= sign * s3i; dst[1] += sign * s3r;
+        dst[2] += sign * s2i; dst[3] -= sign * s2r;
+    } else {
+        dst[0] -= sign * s2r; dst[1] -= sign * s2i;
+        dst[2] += sign * s3r; dst[3] += sign * s3i;
+    }
+}
+
+static inline void aim_4c_pair_add_sym_block(
+    aim_4c_pair_complex *mat, size_t n, size_t p, size_t q, double re, double im, double sign)
+{
+    const size_t pq = p * n + q;
+    const size_t qp = q * n + p;
+    mat[pq].re += sign * re;
+    mat[pq].im += sign * im;
+    mat[qp].re += sign * re;
+    mat[qp].im -= sign * im;
+}
+
+static void aim_4c_pair_gemm_nn(
+    int32_t m, int32_t n, int32_t k, const double * restrict A, const double * restrict B,
+    double beta, double * restrict C)
+{
+    const size_t ns = (size_t)n;
+    const size_t ks = (size_t)k;
+#if defined(AIM_HAVE_X86_SSE2)
+    const __m128d betav = _mm_set1_pd(beta);
+    int32_t i = 0;
+    for (; i + 3 < m; i += 4) {
+        double * restrict c_row0 = C + (size_t)i * ns;
+        double * restrict c_row1 = c_row0 + ns;
+        double * restrict c_row2 = c_row1 + ns;
+        double * restrict c_row3 = c_row2 + ns;
+        const double * restrict a_row0 = A + (size_t)i * ks;
+        const double * restrict a_row1 = a_row0 + ks;
+        const double * restrict a_row2 = a_row1 + ks;
+        const double * restrict a_row3 = a_row2 + ks;
+        int32_t j = 0;
+        for (; j + 3 < n; j += 4) {
+            __m128d c00, c01, c10, c11, c20, c21, c30, c31;
+            if (beta == 0.0) {
+                c00 = _mm_setzero_pd(); c01 = _mm_setzero_pd();
+                c10 = _mm_setzero_pd(); c11 = _mm_setzero_pd();
+                c20 = _mm_setzero_pd(); c21 = _mm_setzero_pd();
+                c30 = _mm_setzero_pd(); c31 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c00 = _mm_loadu_pd(c_row0 + j); c01 = _mm_loadu_pd(c_row0 + j + 2);
+                c10 = _mm_loadu_pd(c_row1 + j); c11 = _mm_loadu_pd(c_row1 + j + 2);
+                c20 = _mm_loadu_pd(c_row2 + j); c21 = _mm_loadu_pd(c_row2 + j + 2);
+                c30 = _mm_loadu_pd(c_row3 + j); c31 = _mm_loadu_pd(c_row3 + j + 2);
+            } else {
+                c00 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j), betav);
+                c01 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j + 2), betav);
+                c10 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j), betav);
+                c11 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j + 2), betav);
+                c20 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j), betav);
+                c21 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j + 2), betav);
+                c30 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j), betav);
+                c31 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j + 2), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict b_row = B + (size_t)p * ns + (size_t)j;
+                const __m128d b0 = _mm_loadu_pd(b_row);
+                const __m128d b1 = _mm_loadu_pd(b_row + 2);
+                const __m128d a0 = _mm_set1_pd(a_row0[p]);
+                const __m128d a1 = _mm_set1_pd(a_row1[p]);
+                const __m128d a2 = _mm_set1_pd(a_row2[p]);
+                const __m128d a3 = _mm_set1_pd(a_row3[p]);
+                c00 = _mm_add_pd(c00, _mm_mul_pd(a0, b0));
+                c01 = _mm_add_pd(c01, _mm_mul_pd(a0, b1));
+                c10 = _mm_add_pd(c10, _mm_mul_pd(a1, b0));
+                c11 = _mm_add_pd(c11, _mm_mul_pd(a1, b1));
+                c20 = _mm_add_pd(c20, _mm_mul_pd(a2, b0));
+                c21 = _mm_add_pd(c21, _mm_mul_pd(a2, b1));
+                c30 = _mm_add_pd(c30, _mm_mul_pd(a3, b0));
+                c31 = _mm_add_pd(c31, _mm_mul_pd(a3, b1));
+            }
+            _mm_storeu_pd(c_row0 + j, c00); _mm_storeu_pd(c_row0 + j + 2, c01);
+            _mm_storeu_pd(c_row1 + j, c10); _mm_storeu_pd(c_row1 + j + 2, c11);
+            _mm_storeu_pd(c_row2 + j, c20); _mm_storeu_pd(c_row2 + j + 2, c21);
+            _mm_storeu_pd(c_row3 + j, c30); _mm_storeu_pd(c_row3 + j + 2, c31);
+        }
+        for (; j + 1 < n; j += 2) {
+            __m128d c0, c1, c2, c3;
+            if (beta == 0.0) {
+                c0 = _mm_setzero_pd(); c1 = _mm_setzero_pd();
+                c2 = _mm_setzero_pd(); c3 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c0 = _mm_loadu_pd(c_row0 + j); c1 = _mm_loadu_pd(c_row1 + j);
+                c2 = _mm_loadu_pd(c_row2 + j); c3 = _mm_loadu_pd(c_row3 + j);
+            } else {
+                c0 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j), betav);
+                c1 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j), betav);
+                c2 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j), betav);
+                c3 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const __m128d b0 = _mm_loadu_pd(B + (size_t)p * ns + (size_t)j);
+                c0 = _mm_add_pd(c0, _mm_mul_pd(_mm_set1_pd(a_row0[p]), b0));
+                c1 = _mm_add_pd(c1, _mm_mul_pd(_mm_set1_pd(a_row1[p]), b0));
+                c2 = _mm_add_pd(c2, _mm_mul_pd(_mm_set1_pd(a_row2[p]), b0));
+                c3 = _mm_add_pd(c3, _mm_mul_pd(_mm_set1_pd(a_row3[p]), b0));
+            }
+            _mm_storeu_pd(c_row0 + j, c0); _mm_storeu_pd(c_row1 + j, c1);
+            _mm_storeu_pd(c_row2 + j, c2); _mm_storeu_pd(c_row3 + j, c3);
+        }
+        if (j < n) {
+            double c0 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row0[j] : c_row0[j] * beta);
+            double c1 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row1[j] : c_row1[j] * beta);
+            double c2 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row2[j] : c_row2[j] * beta);
+            double c3 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row3[j] : c_row3[j] * beta);
+            for (int32_t p = 0; p < k; ++p) {
+                const double bp = B[(size_t)p * ns + (size_t)j];
+                c0 += a_row0[p] * bp;
+                c1 += a_row1[p] * bp;
+                c2 += a_row2[p] * bp;
+                c3 += a_row3[p] * bp;
+            }
+            c_row0[j] = c0; c_row1[j] = c1; c_row2[j] = c2; c_row3[j] = c3;
+        }
+    }
+    for (; i < m; ++i) {
+        double * restrict c_row = C + (size_t)i * ns;
+        const double * restrict a_row = A + (size_t)i * ks;
+        int32_t j = 0;
+        for (; j + 3 < n; j += 4) {
+            __m128d c0, c1;
+            if (beta == 0.0) {
+                c0 = _mm_setzero_pd(); c1 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c0 = _mm_loadu_pd(c_row + j); c1 = _mm_loadu_pd(c_row + j + 2);
+            } else {
+                c0 = _mm_mul_pd(_mm_loadu_pd(c_row + j), betav);
+                c1 = _mm_mul_pd(_mm_loadu_pd(c_row + j + 2), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict b_row = B + (size_t)p * ns + (size_t)j;
+                const __m128d av = _mm_set1_pd(a_row[p]);
+                c0 = _mm_add_pd(c0, _mm_mul_pd(av, _mm_loadu_pd(b_row)));
+                c1 = _mm_add_pd(c1, _mm_mul_pd(av, _mm_loadu_pd(b_row + 2)));
+            }
+            _mm_storeu_pd(c_row + j, c0);
+            _mm_storeu_pd(c_row + j + 2, c1);
+        }
+        for (; j + 1 < n; j += 2) {
+            __m128d c0;
+            if (beta == 0.0) c0 = _mm_setzero_pd();
+            else if (beta == 1.0) c0 = _mm_loadu_pd(c_row + j);
+            else c0 = _mm_mul_pd(_mm_loadu_pd(c_row + j), betav);
+            for (int32_t p = 0; p < k; ++p) {
+                c0 = _mm_add_pd(c0, _mm_mul_pd(_mm_set1_pd(a_row[p]), _mm_loadu_pd(B + (size_t)p * ns + (size_t)j)));
+            }
+            _mm_storeu_pd(c_row + j, c0);
+        }
+        if (j < n) {
+            double c0 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row[j] : c_row[j] * beta);
+            for (int32_t p = 0; p < k; ++p) {
+                c0 += a_row[p] * B[(size_t)p * ns + (size_t)j];
+            }
+            c_row[j] = c0;
+        }
+    }
+#else
+    for (int32_t i = 0; i < m; ++i) {
+        double * restrict c_row = C + (size_t)i * ns;
+        if (beta == 0.0) {
+            memset(c_row, 0, ns * sizeof(double));
+        } else if (beta != 1.0) {
+            for (int32_t j = 0; j < n; ++j) c_row[j] *= beta;
+        }
+        const double * restrict a_row = A + (size_t)i * ks;
+        for (int32_t p = 0; p < k; ++p) {
+            const double aip = a_row[p];
+            if (aip == 0.0) continue;
+            const double * restrict b_row = B + (size_t)p * ns;
+            for (int32_t j = 0; j < n; ++j) c_row[j] += aip * b_row[j];
+        }
+    }
+#endif
+}
+
+static void aim_4c_pair_gemm_tn(
+    int32_t m, int32_t n, int32_t k, const double * restrict A, const double * restrict B,
+    double beta, double * restrict C)
+{
+    const size_t ms = (size_t)m;
+    const size_t ns = (size_t)n;
+#if defined(AIM_HAVE_X86_SSE2)
+    const __m128d betav = _mm_set1_pd(beta);
+    int32_t i = 0;
+    for (; i + 3 < m; i += 4) {
+        double * restrict c_row0 = C + (size_t)i * ns;
+        double * restrict c_row1 = c_row0 + ns;
+        double * restrict c_row2 = c_row1 + ns;
+        double * restrict c_row3 = c_row2 + ns;
+        int32_t j = 0;
+        for (; j + 3 < n; j += 4) {
+            __m128d c00, c01, c10, c11, c20, c21, c30, c31;
+            if (beta == 0.0) {
+                c00 = _mm_setzero_pd(); c01 = _mm_setzero_pd();
+                c10 = _mm_setzero_pd(); c11 = _mm_setzero_pd();
+                c20 = _mm_setzero_pd(); c21 = _mm_setzero_pd();
+                c30 = _mm_setzero_pd(); c31 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c00 = _mm_loadu_pd(c_row0 + j); c01 = _mm_loadu_pd(c_row0 + j + 2);
+                c10 = _mm_loadu_pd(c_row1 + j); c11 = _mm_loadu_pd(c_row1 + j + 2);
+                c20 = _mm_loadu_pd(c_row2 + j); c21 = _mm_loadu_pd(c_row2 + j + 2);
+                c30 = _mm_loadu_pd(c_row3 + j); c31 = _mm_loadu_pd(c_row3 + j + 2);
+            } else {
+                c00 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j), betav);
+                c01 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j + 2), betav);
+                c10 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j), betav);
+                c11 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j + 2), betav);
+                c20 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j), betav);
+                c21 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j + 2), betav);
+                c30 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j), betav);
+                c31 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j + 2), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict a_col = A + (size_t)p * ms + (size_t)i;
+                const double * restrict b_row = B + (size_t)p * ns + (size_t)j;
+                const __m128d b0 = _mm_loadu_pd(b_row);
+                const __m128d b1 = _mm_loadu_pd(b_row + 2);
+                const __m128d a0 = _mm_set1_pd(a_col[0]);
+                const __m128d a1 = _mm_set1_pd(a_col[1]);
+                const __m128d a2 = _mm_set1_pd(a_col[2]);
+                const __m128d a3 = _mm_set1_pd(a_col[3]);
+                c00 = _mm_add_pd(c00, _mm_mul_pd(a0, b0));
+                c01 = _mm_add_pd(c01, _mm_mul_pd(a0, b1));
+                c10 = _mm_add_pd(c10, _mm_mul_pd(a1, b0));
+                c11 = _mm_add_pd(c11, _mm_mul_pd(a1, b1));
+                c20 = _mm_add_pd(c20, _mm_mul_pd(a2, b0));
+                c21 = _mm_add_pd(c21, _mm_mul_pd(a2, b1));
+                c30 = _mm_add_pd(c30, _mm_mul_pd(a3, b0));
+                c31 = _mm_add_pd(c31, _mm_mul_pd(a3, b1));
+            }
+            _mm_storeu_pd(c_row0 + j, c00); _mm_storeu_pd(c_row0 + j + 2, c01);
+            _mm_storeu_pd(c_row1 + j, c10); _mm_storeu_pd(c_row1 + j + 2, c11);
+            _mm_storeu_pd(c_row2 + j, c20); _mm_storeu_pd(c_row2 + j + 2, c21);
+            _mm_storeu_pd(c_row3 + j, c30); _mm_storeu_pd(c_row3 + j + 2, c31);
+        }
+        for (; j + 1 < n; j += 2) {
+            __m128d c0, c1, c2, c3;
+            if (beta == 0.0) {
+                c0 = _mm_setzero_pd(); c1 = _mm_setzero_pd();
+                c2 = _mm_setzero_pd(); c3 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c0 = _mm_loadu_pd(c_row0 + j); c1 = _mm_loadu_pd(c_row1 + j);
+                c2 = _mm_loadu_pd(c_row2 + j); c3 = _mm_loadu_pd(c_row3 + j);
+            } else {
+                c0 = _mm_mul_pd(_mm_loadu_pd(c_row0 + j), betav);
+                c1 = _mm_mul_pd(_mm_loadu_pd(c_row1 + j), betav);
+                c2 = _mm_mul_pd(_mm_loadu_pd(c_row2 + j), betav);
+                c3 = _mm_mul_pd(_mm_loadu_pd(c_row3 + j), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict a_col = A + (size_t)p * ms + (size_t)i;
+                const __m128d b0 = _mm_loadu_pd(B + (size_t)p * ns + (size_t)j);
+                c0 = _mm_add_pd(c0, _mm_mul_pd(_mm_set1_pd(a_col[0]), b0));
+                c1 = _mm_add_pd(c1, _mm_mul_pd(_mm_set1_pd(a_col[1]), b0));
+                c2 = _mm_add_pd(c2, _mm_mul_pd(_mm_set1_pd(a_col[2]), b0));
+                c3 = _mm_add_pd(c3, _mm_mul_pd(_mm_set1_pd(a_col[3]), b0));
+            }
+            _mm_storeu_pd(c_row0 + j, c0); _mm_storeu_pd(c_row1 + j, c1);
+            _mm_storeu_pd(c_row2 + j, c2); _mm_storeu_pd(c_row3 + j, c3);
+        }
+        if (j < n) {
+            double c0 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row0[j] : c_row0[j] * beta);
+            double c1 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row1[j] : c_row1[j] * beta);
+            double c2 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row2[j] : c_row2[j] * beta);
+            double c3 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row3[j] : c_row3[j] * beta);
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict a_col = A + (size_t)p * ms + (size_t)i;
+                const double bp = B[(size_t)p * ns + (size_t)j];
+                c0 += a_col[0] * bp;
+                c1 += a_col[1] * bp;
+                c2 += a_col[2] * bp;
+                c3 += a_col[3] * bp;
+            }
+            c_row0[j] = c0; c_row1[j] = c1; c_row2[j] = c2; c_row3[j] = c3;
+        }
+    }
+    for (; i < m; ++i) {
+        double * restrict c_row = C + (size_t)i * ns;
+        int32_t j = 0;
+        for (; j + 3 < n; j += 4) {
+            __m128d c0, c1;
+            if (beta == 0.0) {
+                c0 = _mm_setzero_pd(); c1 = _mm_setzero_pd();
+            } else if (beta == 1.0) {
+                c0 = _mm_loadu_pd(c_row + j); c1 = _mm_loadu_pd(c_row + j + 2);
+            } else {
+                c0 = _mm_mul_pd(_mm_loadu_pd(c_row + j), betav);
+                c1 = _mm_mul_pd(_mm_loadu_pd(c_row + j + 2), betav);
+            }
+            for (int32_t p = 0; p < k; ++p) {
+                const double * restrict b_row = B + (size_t)p * ns + (size_t)j;
+                const __m128d av = _mm_set1_pd(A[(size_t)p * ms + (size_t)i]);
+                c0 = _mm_add_pd(c0, _mm_mul_pd(av, _mm_loadu_pd(b_row)));
+                c1 = _mm_add_pd(c1, _mm_mul_pd(av, _mm_loadu_pd(b_row + 2)));
+            }
+            _mm_storeu_pd(c_row + j, c0);
+            _mm_storeu_pd(c_row + j + 2, c1);
+        }
+        for (; j + 1 < n; j += 2) {
+            __m128d c0;
+            if (beta == 0.0) c0 = _mm_setzero_pd();
+            else if (beta == 1.0) c0 = _mm_loadu_pd(c_row + j);
+            else c0 = _mm_mul_pd(_mm_loadu_pd(c_row + j), betav);
+            for (int32_t p = 0; p < k; ++p) {
+                c0 = _mm_add_pd(c0, _mm_mul_pd(_mm_set1_pd(A[(size_t)p * ms + (size_t)i]),
+                                               _mm_loadu_pd(B + (size_t)p * ns + (size_t)j)));
+            }
+            _mm_storeu_pd(c_row + j, c0);
+        }
+        if (j < n) {
+            double c0 = (beta == 0.0) ? 0.0 : (beta == 1.0 ? c_row[j] : c_row[j] * beta);
+            for (int32_t p = 0; p < k; ++p) {
+                c0 += A[(size_t)p * ms + (size_t)i] * B[(size_t)p * ns + (size_t)j];
+            }
+            c_row[j] = c0;
+        }
+    }
+#else
+    for (int32_t i = 0; i < m; ++i) {
+        double * restrict c_row = C + (size_t)i * ns;
+        if (beta == 0.0) {
+            memset(c_row, 0, ns * sizeof(double));
+        } else if (beta != 1.0) {
+            for (int32_t j = 0; j < n; ++j) c_row[j] *= beta;
+        }
+        for (int32_t p = 0; p < k; ++p) {
+            const double aip = A[(size_t)p * ms + (size_t)i];
+            if (aip == 0.0) continue;
+            const double * restrict b_row = B + (size_t)p * ns;
+            for (int32_t j = 0; j < n; ++j) c_row[j] += aip * b_row[j];
+        }
+    }
+#endif
 }
 
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_fields_at(
@@ -140479,7 +146180,9 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_fields_at(
     if (!d || !basis || !xyz || !fields) return AIM_ERR_ARG;
     if (basis->density != d || basis->n_spinors != d->n_active_spinors ||
         basis->n_prims != d->n_prims || !basis->coef_re || !basis->coef_im ||
-        fields->n_spinors != d->n_active_spinors || !fields->values || !fields->correction)
+        !basis->chan_nz_off || !basis->chan_nz_q || !basis->chan_nz_re || !basis->chan_nz_im ||
+        fields->n_spinors != d->n_active_spinors || !fields->values || !fields->correction ||
+        !fields->row_work || !fields->row_corr)
         return AIM_ERR_ARG;
     const aim_4c_pair_preparation *cache = basis->prepared;
     if (cache && (cache->density != d || cache->terms != d->terms)) return AIM_ERR_ARG;
@@ -140490,229 +146193,1993 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_fields_at(
     const size_t n = (size_t)d->n_active_spinors;
     const size_t n2 = n * n;
     if (n2 > SIZE_MAX / (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT ||
-        n2 * (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT > SIZE_MAX / sizeof(aim_4c_pair_complex))
+        n2 * (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT > SIZE_MAX / sizeof(aim_4c_pair_complex) ||
+        n > SIZE_MAX / 64u || 64u * n > SIZE_MAX / sizeof(aim_4c_pair_complex))
         return AIM_ERR_RANGE;
     const size_t count = n2 * (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT;
+    const size_t row_count = 64u * n;
     const size_t m = (size_t)d->n_prims;
-    int radial_cache = 0;
-    size_t radial_pair_count = 0u;
-    if (aim_4c_pair_radial_pair_count(m, &radial_pair_count)) {
-        radial_cache = fields->radial_density == d && fields->radial_pairs && fields->radial_values &&
-                       fields->radial_pair_count == radial_pair_count && fields->radial_value_count != 0u;
+    double prim_val_stack[256];
+    double *prim_val = m <= 256u ? prim_val_stack : (double *)malloc(m * sizeof(*prim_val));
+    if (!prim_val) return AIM_ERR_NOMEM;
+    if (d->shell_off && d->n_shells > 0) {
+        int have_prev_env = 0;
+        double prev_cx = 0.0, prev_cy = 0.0, prev_cz = 0.0, prev_a = 0.0;
+        double prev_dx = 0.0, prev_dy = 0.0, prev_dz = 0.0, prev_env = 0.0;
+        for (int32_t sh = 0; sh < d->n_shells; ++sh) {
+            const size_t sb = d->shell_off[sh];
+            const size_t se = d->shell_off[sh + 1u];
+            if (sb >= se) continue;
+            const aim_prim_term *rep = &d->terms[sb];
+            double dx, dy, dz, e_env;
+            if (have_prev_env && rep->alpha == prev_a &&
+                rep->center[0] == prev_cx && rep->center[1] == prev_cy &&
+                rep->center[2] == prev_cz) {
+                dx = prev_dx; dy = prev_dy; dz = prev_dz; e_env = prev_env;
+            } else {
+                dx = xyz[0] - rep->center[0];
+                dy = xyz[1] - rep->center[1];
+                dz = xyz[2] - rep->center[2];
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                e_env = exp(-rep->alpha * r2);
+                prev_cx = rep->center[0]; prev_cy = rep->center[1]; prev_cz = rep->center[2];
+                prev_a = rep->alpha;
+                prev_dx = dx; prev_dy = dy; prev_dz = dz; prev_env = e_env;
+                have_prev_env = 1;
+            }
+            for (size_t mu = sb; mu < se; ++mu) {
+                const aim_prim_term *term = &d->terms[mu];
+                double pv;
+                if (term->alpha == rep->alpha && term->center[0] == rep->center[0] &&
+                    term->center[1] == rep->center[1] && term->center[2] == rep->center[2]) {
+                    pv = e_env;
+                    for (int32_t p = 0; p < term->exp_xyz[0]; ++p) pv *= dx;
+                    for (int32_t p = 0; p < term->exp_xyz[1]; ++p) pv *= dy;
+                    for (int32_t p = 0; p < term->exp_xyz[2]; ++p) pv *= dz;
+                } else {
+                    pv = aim_4c_pair_primitive_value(term, xyz);
+                }
+                if (!isfinite(pv)) {
+                    if (prim_val != prim_val_stack) free(prim_val);
+                    return AIM_ERR_RANGE;
+                }
+                prim_val[mu] = pv;
+            }
+        }
+    } else {
+        for (int32_t mu = 0; mu < d->n_prims; ++mu) {
+            const double pv = aim_4c_pair_primitive_value(&d->terms[mu], xyz);
+            if (!isfinite(pv)) {
+                if (prim_val != prim_val_stack) free(prim_val);
+                return AIM_ERR_RANGE;
+            }
+            prim_val[mu] = pv;
+        }
     }
-    memset(fields->values, 0, count * sizeof(*fields->values));
-    memset(fields->correction, 0, count * sizeof(*fields->correction));
+    const int radial_cache = m <= SIZE_MAX / m &&
+        fields->radial_density == d && fields->radial_pairs && fields->radial_values &&
+        fields->radial_slot_map && fields->radial_pair_count != 0u &&
+        fields->radial_value_count != 0u && fields->radial_slot_map_count == m * m;
+    const int full_radial_overwrite = radial_cache && cache && cache->radial_layout_ready &&
+        fields->radial_pair_count == cache->radial_pair_count &&
+        fields->radial_value_count == cache->radial_value_count;
+    if (radial_cache && !full_radial_overwrite) {
+        for (size_t i = 0u; i < fields->radial_pair_count; ++i) fields->radial_pairs[i].valid = 0;
+    }
+    const int dense_grp_ok = m <= 512u && n <= 256u && basis->dense_cl && basis->dense_cs &&
+        basis->dense_cl_half && basis->dense_cs_half &&
+        basis->dense_cl_act && basis->dense_cs_act &&
+        basis->dense_cl_half_act[0] && basis->dense_cl_half_act[1] &&
+        basis->dense_cs_half_act[0] && basis->dense_cs_half_act[1] &&
+        basis->dense_cl_grp && basis->dense_cs_grp &&
+        basis->dense_clh_grp[0] && basis->dense_clh_grp[1] &&
+        basis->dense_csh_grp[0] && basis->dense_csh_grp[1] &&
+        (basis->n_prim_l_act <= 0 || (basis->n_grp_l > 0 && basis->prim_l_grp && basis->prim_l_w)) &&
+        (basis->n_prim_s_act <= 0 || (basis->n_grp_s > 0 && basis->prim_s_grp && basis->prim_s_w)) &&
+        basis->prim_l_idx && basis->prim_s_idx;
+    const int dense_fast_overwrite = dense_grp_ok &&
+        basis->n_grp_s > 0 && basis->n_grp_l > 0 &&
+        basis->n_cs_cols > 0 && basis->n_cl_cols > 0 &&
+        basis->n_grp_l <= 32 && basis->n_grp_s <= 32 &&
+        basis->n_grp_s >= basis->n_grp_l && basis->dense_cl_tilde != NULL;
+    if (!dense_fast_overwrite)
+        memset(fields->values, 0, count * sizeof(*fields->values));
     fields->density = NULL;
-    const aim_4c_pair_mode_basis coefficient_view = aim_4c_pair_coefficient_view(basis);
 
-    static const int32_t curl_first_component[3] = {2, 0, 1};
-    static const int32_t curl_first_derivative[3] = {1, 2, 0};
-    static const int32_t curl_second_component[3] = {1, 2, 0};
-    static const int32_t curl_second_derivative[3] = {2, 0, 1};
+    static const int32_t hess_idx[3][3] = {
+        {5, 6, 7},
+        {6, 8, 9},
+        {7, 9, 10}
+    };
     double e[3][AIM_4C_PAIR_E_CAP];
+
+    if (dense_grp_ok) {
+        const size_t nl = (size_t)basis->n_prim_l_act;
+        const size_t ns = (size_t)basis->n_prim_s_act;
+        const size_t ngl = (size_t)basis->n_grp_l;
+        const size_t ngs = (size_t)basis->n_grp_s;
+        const int use_k_ls = (ngs >= ngl);
+        int all_l_zero = 1, all_s_zero = 1;
+        for (size_t i = 0u; i < nl; ++i)
+            if (prim_val[basis->prim_l_idx[i]] != 0.0) { all_l_zero = 0; break; }
+        for (size_t a = 0u; a < ns; ++a)
+            if (prim_val[basis->prim_s_idx[a]] != 0.0) { all_s_zero = 0; break; }
+        const size_t n2c = 2u * n;
+        const size_t n4 = 4u * n;
+        const size_t ncl = (size_t)basis->n_cl_cols;
+        const size_t ncs = (size_t)basis->n_cs_cols;
+        const size_t kll_cnt = 4u * ngl * ngl;
+        const size_t kss_cnt = 4u * ngs * ngs;
+        const size_t ksl_cnt = 10u * ngs * ngl;
+        const size_t phi_grp_cnt = ngl + ngs + 2u * n4;
+        size_t t_rows = 4u * ngl;
+        if (4u * ngs > t_rows) t_rows = 4u * ngs;
+        if (use_k_ls) {
+            if (10u * ngl > t_rows) t_rows = 10u * ngl;
+        } else {
+            if (10u * ngs > t_rows) t_rows = 10u * ngs;
+        }
+        const size_t t_cnt = t_rows * n4;
+        const size_t m_chg_cnt = 8u * n2c * n2c;
+        const size_t m_cur_one_cnt = 16u * n2;
+        const int cur_small_pre = (ngl <= 32u && ngs <= 32u);
+        const int cur_full_pre = (ncl == n4 && ncs == n4) && !cur_small_pre;
+        const size_t m_cnt = cur_full_pre ? (10u * m_cur_one_cnt)
+            : (m_chg_cnt > m_cur_one_cnt ? m_chg_cnt : m_cur_one_cnt);
+        size_t c_tmp_cnt = 10u * ncs * ncl;
+        for (int half = 0; half < 2; ++half) {
+            const size_t lh = (size_t)basis->n_clh_cols[half];
+            const size_t sh = (size_t)basis->n_csh_cols[half];
+            if (4u * lh * lh > c_tmp_cnt) c_tmp_cnt = 4u * lh * lh;
+            if (4u * sh * sh > c_tmp_cnt) c_tmp_cnt = 4u * sh * sh;
+        }
+        const size_t t_full_cnt = (use_k_ls && cur_small_pre && ncs < n4) ? (10u * ngl * n4) : 0u;
+        const size_t u_cur_cnt = (use_k_ls && cur_small_pre && basis->dense_cl_tilde) ? (40u * n * ngl) : 0u;
+        const size_t w_cur_cnt = (use_k_ls && cur_small_pre && basis->dense_cl_tilde) ? (20u * n2) : 0u;
+        const size_t pauli_cnt = t_full_cnt + u_cur_cnt + w_cur_cnt;
+        const size_t m_c_need = (m_cnt + c_tmp_cnt) > pauli_cnt ? (m_cnt + c_tmp_cnt) : pauli_cnt;
+        const size_t need = kll_cnt + kss_cnt + ksl_cnt + phi_grp_cnt + t_cnt + m_c_need;
+        rc = aim_4c_pair_dgemm_reserve(fields, need);
+        if (rc != AIM_OK) goto fail;
+
+        double *k_ll = fields->dgemm_work;
+        double *k_ss = k_ll + kll_cnt;
+        double *k_sl = k_ss + kss_cnt;
+        double *phi_l_grp = k_sl + ksl_cnt;
+        double *phi_s_grp = phi_l_grp + ngl;
+        double *v_l = phi_s_grp + ngs;
+        double *v_s = v_l + n4;
+        double *t_work = v_s + n4;
+        double *m_work = t_work + t_cnt;
+        double *c_tmp = m_work + m_cnt;
+        double *pauli_buf = m_work;
+        const size_t ngl2 = ngl * ngl;
+        const size_t ngs2 = ngs * ngs;
+        const size_t ngsl = ngs * ngl;
+        if (kll_cnt > 0u) memset(k_ll, 0, kll_cnt * sizeof(double));
+        if (kss_cnt > 0u) memset(k_ss, 0, kss_cnt * sizeof(double));
+        if (ksl_cnt > 0u) memset(k_sl, 0, ksl_cnt * sizeof(double));
+        memset(phi_l_grp, 0, phi_grp_cnt * sizeof(double));
+
+        /* Exact rank-1 k = 0 endpoint planes (CHARGE_SOURCE and CURRENT_SOURCE). */
+        if (dense_fast_overwrite) {
+            if (all_l_zero && all_s_zero)
+                memset(fields->values, 0, n2 * sizeof(*fields->values));
+            memset(fields->values + (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X * n2,
+                   0, 3u * n2 * sizeof(*fields->values));
+        }
+        if (!all_l_zero || !all_s_zero) {
+            if (!all_l_zero && ngl > 0u && ncl > 0u) {
+                const int32_t * restrict lgrp = basis->prim_l_grp;
+                const double * restrict lw = basis->prim_l_w;
+                for (size_t i = 0u; i < nl; ++i)
+                    phi_l_grp[lgrp[i]] += lw[i] * prim_val[basis->prim_l_idx[i]];
+                const int32_t *cidx = basis->cl_col_idx;
+                for (size_t ci = 0u; ci < ncl; ++ci) {
+                    double acc = 0.0;
+                    for (size_t I = 0u; I < ngl; ++I)
+                        acc += basis->dense_cl_grp[I * ncl + ci] * phi_l_grp[I];
+                    v_l[(size_t)cidx[ci]] = acc;
+                }
+            }
+            if (!all_s_zero && ngs > 0u && ncs > 0u) {
+                const int32_t * restrict sgrp = basis->prim_s_grp;
+                const double * restrict sw = basis->prim_s_w;
+                for (size_t a = 0u; a < ns; ++a)
+                    phi_s_grp[sgrp[a]] += sw[a] * prim_val[basis->prim_s_idx[a]];
+                const int32_t *ridx = basis->cs_col_idx;
+                for (size_t ci = 0u; ci < ncs; ++ci) {
+                    double acc = 0.0;
+                    for (size_t A = 0u; A < ngs; ++A)
+                        acc += basis->dense_cs_grp[A * ncs + ci] * phi_s_grp[A];
+                    v_s[(size_t)ridx[ci]] = acc;
+                }
+            }
+            aim_4c_pair_complex *mat_chg = fields->values;
+            for (size_t p = 0u; p < n; ++p) {
+                const double l0rp = v_l[0u * n + p], l0ip = v_l[1u * n + p];
+                const double l1rp = v_l[2u * n + p], l1ip = v_l[3u * n + p];
+                const double s2rp = v_s[0u * n + p], s2ip = v_s[1u * n + p];
+                const double s3rp = v_s[2u * n + p], s3ip = v_s[3u * n + p];
+                aim_4c_pair_complex *drow = mat_chg + p * n;
+                for (size_t q = 0u; q < n; ++q) {
+                    const double l0rq = v_l[0u * n + q], l0iq = v_l[1u * n + q];
+                    const double l1rq = v_l[2u * n + q], l1iq = v_l[3u * n + q];
+                    const double s2rq = v_s[0u * n + q], s2iq = v_s[1u * n + q];
+                    const double s3rq = v_s[2u * n + q], s3iq = v_s[3u * n + q];
+                    drow[q].re = -((l0rp * l0rq + l0ip * l0iq + l1rp * l1rq + l1ip * l1iq) +
+                                   (s2rp * s2rq + s2ip * s2iq + s3rp * s3rq + s3ip * s3iq));
+                    drow[q].im = -((l0rp * l0iq - l0ip * l0rq + l1rp * l1iq - l1ip * l1rq) +
+                                   (s2rp * s2iq - s2ip * s2rq + s3rp * s3iq - s3ip * s3rq));
+                }
+            }
+            if (!all_l_zero && !all_s_zero && ns > 0u && nl > 0u && ncs > 0u && ncl > 0u) {
+                aim_4c_pair_complex *mat_src = fields->values +
+                    (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X * n2;
+                for (size_t p = 0u; p < n; ++p) {
+                    const double s2rp = v_s[0u * n + p], s2ip = v_s[1u * n + p];
+                    const double s3rp = v_s[2u * n + p], s3ip = v_s[3u * n + p];
+                    for (size_t q = 0u; q < n; ++q) {
+                        const double l0rq = v_l[0u * n + q], l0iq = v_l[1u * n + q];
+                        const double l1rq = v_l[2u * n + q], l1iq = v_l[3u * n + q];
+                        const double z00r = -(s2rp * l0rq + s2ip * l0iq);
+                        const double z00i = -(s2rp * l0iq - s2ip * l0rq);
+                        const double z01r = -(s2rp * l1rq + s2ip * l1iq);
+                        const double z01i = -(s2rp * l1iq - s2ip * l1rq);
+                        const double z10r = -(s3rp * l0rq + s3ip * l0iq);
+                        const double z10i = -(s3rp * l0iq - s3ip * l0rq);
+                        const double z11r = -(s3rp * l1rq + s3ip * l1iq);
+                        const double z11i = -(s3rp * l1iq - s3ip * l1rq);
+                        aim_4c_pair_add_sym_block(mat_src + 0u * n2, n, p, q, z01r + z10r, z01i + z10i, 1.0);
+                        aim_4c_pair_add_sym_block(mat_src + 1u * n2, n, p, q, z01i - z10i, -z01r + z10r, 1.0);
+                        aim_4c_pair_add_sym_block(mat_src + 2u * n2, n, p, q, z00r - z11r, z00i - z11i, 1.0);
+                    }
+                }
+            }
+        }
+
+        int fast_radial_ready = 0;
+        if (radial_cache && cache && cache->products && cache->flat_terms && cache->flat_off) {
+            fast_radial_ready = 1;
+            for (size_t slot = 0u; slot < fields->radial_pair_count; ++slot) {
+                struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[slot];
+                double *radial_c = fields->radial_values + entry->value_offset;
+                double *radial_r = radial_c + entry->radial_c_count;
+                if (aim_4c_pair_primitive_radial_ext(&cache->products[entry->rep_pair].product,
+                                                       xyz, radial_c, entry->need_rk ? radial_r : NULL,
+                                                       (int)entry->need_rk, NULL) != AIM_OK) {
+                    for (size_t rem = slot; rem < fields->radial_pair_count; ++rem)
+                        fields->radial_pairs[rem].valid = 0;
+                    fast_radial_ready = 0;
+                    break;
+                }
+                entry->valid = 1;
+            }
+            if (fast_radial_ready && !aim_all_finite(fields->radial_values, fields->radial_value_count)) {
+                rc = AIM_ERR_RANGE;
+                goto fail;
+            }
+        }
+
+        if (fast_radial_ready && cache->ll_ops && cache->ss_ops && cache->sl_ops &&
+            cache->radial_layout_ready &&
+            fields->radial_pair_count == cache->radial_pair_count &&
+            fields->radial_value_count == cache->radial_value_count) {
+            const aim_4c_pair_flat_term * restrict flat_terms = cache->flat_terms;
+            const double * restrict rvals = fields->radial_values;
+            const aim_4c_pair_chg_op * restrict ll_ops = cache->ll_ops;
+            const size_t n_ll_ops = cache->n_ll_ops;
+            for (size_t idx_op = 0u; idx_op < n_ll_ops; ) {
+                const uint8_t gI = ll_ops[idx_op].grp_a;
+                const uint8_t gJ = ll_ops[idx_op].grp_b;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d acc_cd01 = _mm_setzero_pd();
+                __m128d acc_d12 = _mm_setzero_pd();
+                do {
+                    const aim_4c_pair_chg_op * restrict op = &ll_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    __m128d v_cd01, v_d12;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const __m128d ev = _mm_set1_pd(ft->e);
+                        const __m128d rc01 = (ft->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c)
+                            : _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000]);
+                        const __m128d rc23 = (ft->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c + 2)
+                            : _mm_loadu_pd(&radial_c[ft->i010]);
+                        v_cd01 = _mm_mul_pd(ev, rc01);
+                        v_d12  = _mm_mul_pd(ev, rc23);
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const __m128d e0 = _mm_set1_pd(f0->e);
+                        const __m128d e1 = _mm_set1_pd(f1->e);
+                        const __m128d c0_01 = (f0->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c)
+                            : _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000]);
+                        const __m128d c0_23 = (f0->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c + 2)
+                            : _mm_loadu_pd(&radial_c[f0->i010]);
+                        const __m128d c1_01 = _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000]);
+                        const __m128d c1_23 = _mm_loadu_pd(&radial_c[f1->i010]);
+                        v_cd01 = _mm_add_pd(_mm_mul_pd(e0, c0_01), _mm_mul_pd(e1, c1_01));
+                        v_d12  = _mm_add_pd(_mm_mul_pd(e0, c0_23), _mm_mul_pd(e1, c1_23));
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const __m128d e0 = _mm_set1_pd(f0->e);
+                        const __m128d e1 = _mm_set1_pd(f1->e);
+                        const __m128d e2 = _mm_set1_pd(f2->e);
+                        v_cd01 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0, _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000])),
+                                       _mm_mul_pd(e1, _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000]))),
+                            _mm_mul_pd(e2, _mm_set_pd(radial_c[f2->i100], radial_c[f2->i000])));
+                        v_d12 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0, _mm_loadu_pd(&radial_c[f0->i010])),
+                                       _mm_mul_pd(e1, _mm_loadu_pd(&radial_c[f1->i010]))),
+                            _mm_mul_pd(e2, _mm_loadu_pd(&radial_c[f2->i010])));
+                    } else {
+                        v_cd01 = _mm_setzero_pd();
+                        v_d12 = _mm_setzero_pd();
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const __m128d ev = _mm_set1_pd(ft->e);
+                            v_cd01 = _mm_add_pd(v_cd01, _mm_mul_pd(ev, _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000])));
+                            v_d12  = _mm_add_pd(v_d12,  _mm_mul_pd(ev, _mm_loadu_pd(&radial_c[ft->i010])));
+                        }
+                    }
+                    const __m128d vw = _mm_set1_pd(op->w);
+                    acc_cd01 = _mm_add_pd(acc_cd01, _mm_mul_pd(vw, v_cd01));
+                    acc_d12  = _mm_add_pd(acc_d12,  _mm_mul_pd(vw, v_d12));
+                } while (idx_op < n_ll_ops && ll_ops[idx_op].grp_a == gI && ll_ops[idx_op].grp_b == gJ);
+                double cd01_s[2], d12_s[2];
+                _mm_storeu_pd(cd01_s, acc_cd01);
+                _mm_storeu_pd(d12_s, acc_d12);
+                const size_t I = (size_t)gI;
+                const size_t J = (size_t)gJ;
+                if (I == J) {
+                    const size_t ii = I * ngl + I;
+                    k_ll[0u * ngl2 + ii] = cd01_s[0];
+                    k_ll[1u * ngl2 + ii] = cd01_s[1];
+                    k_ll[2u * ngl2 + ii] = d12_s[0];
+                    k_ll[3u * ngl2 + ii] = d12_s[1];
+                } else {
+                    const size_t ij = I * ngl + J;
+                    const size_t ji = J * ngl + I;
+                    k_ll[0u * ngl2 + ij] = cd01_s[0]; k_ll[0u * ngl2 + ji] = cd01_s[0];
+                    k_ll[1u * ngl2 + ij] = cd01_s[1]; k_ll[1u * ngl2 + ji] = cd01_s[1];
+                    k_ll[2u * ngl2 + ij] = d12_s[0];  k_ll[2u * ngl2 + ji] = d12_s[0];
+                    k_ll[3u * ngl2 + ij] = d12_s[1];  k_ll[3u * ngl2 + ji] = d12_s[1];
+                }
+#else
+                double acc_c0 = 0.0, acc_d0 = 0.0, acc_d1 = 0.0, acc_d2 = 0.0;
+                do {
+                    const aim_4c_pair_chg_op * restrict op = &ll_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0 = ev * radial_c[ft->i000];
+                        d0 = ev * radial_c[ft->i100];
+                        d1 = ev * radial_c[ft->i010];
+                        d2 = ev * radial_c[ft->i010 + 1u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0 = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0 = e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100];
+                        d1 = e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010];
+                        d2 = e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0 = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0 = (e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100]) + e2 * radial_c[f2->i100];
+                        d1 = (e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010]) + e2 * radial_c[f2->i010];
+                        d2 = (e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u]) + e2 * radial_c[f2->i010 + 1u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0 += ev * radial_c[ft->i000];
+                            d0 += ev * radial_c[ft->i100];
+                            d1 += ev * radial_c[ft->i010];
+                            d2 += ev * radial_c[ft->i010 + 1u];
+                        }
+                    }
+                    acc_c0 += op->w * c0;
+                    acc_d0 += op->w * d0;
+                    acc_d1 += op->w * d1;
+                    acc_d2 += op->w * d2;
+                } while (idx_op < n_ll_ops && ll_ops[idx_op].grp_a == gI && ll_ops[idx_op].grp_b == gJ);
+                const size_t I = (size_t)gI;
+                const size_t J = (size_t)gJ;
+                if (I == J) {
+                    const size_t ii = I * ngl + I;
+                    k_ll[0u * ngl2 + ii] = acc_c0;
+                    k_ll[1u * ngl2 + ii] = acc_d0;
+                    k_ll[2u * ngl2 + ii] = acc_d1;
+                    k_ll[3u * ngl2 + ii] = acc_d2;
+                } else {
+                    const size_t ij = I * ngl + J;
+                    const size_t ji = J * ngl + I;
+                    k_ll[0u * ngl2 + ij] = acc_c0; k_ll[0u * ngl2 + ji] = acc_c0;
+                    k_ll[1u * ngl2 + ij] = acc_d0; k_ll[1u * ngl2 + ji] = acc_d0;
+                    k_ll[2u * ngl2 + ij] = acc_d1; k_ll[2u * ngl2 + ji] = acc_d1;
+                    k_ll[3u * ngl2 + ij] = acc_d2; k_ll[3u * ngl2 + ji] = acc_d2;
+                }
+#endif
+            }
+            const aim_4c_pair_chg_op * restrict ss_ops = cache->ss_ops;
+            const size_t n_ss_ops = cache->n_ss_ops;
+            for (size_t idx_op = 0u; idx_op < n_ss_ops; ) {
+                const uint8_t gA = ss_ops[idx_op].grp_a;
+                const uint8_t gB = ss_ops[idx_op].grp_b;
+#if defined(AIM_HAVE_X86_SSE2)
+                __m128d acc_cd01 = _mm_setzero_pd();
+                __m128d acc_d12 = _mm_setzero_pd();
+                do {
+                    const aim_4c_pair_chg_op * restrict op = &ss_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    __m128d v_cd01, v_d12;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const __m128d ev = _mm_set1_pd(ft->e);
+                        const __m128d rc01 = (ft->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c)
+                            : _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000]);
+                        const __m128d rc23 = (ft->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c + 2)
+                            : _mm_loadu_pd(&radial_c[ft->i010]);
+                        v_cd01 = _mm_mul_pd(ev, rc01);
+                        v_d12  = _mm_mul_pd(ev, rc23);
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const __m128d e0 = _mm_set1_pd(f0->e);
+                        const __m128d e1 = _mm_set1_pd(f1->e);
+                        const __m128d c0_01 = (f0->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c)
+                            : _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000]);
+                        const __m128d c0_23 = (f0->i000 == 0u)
+                            ? _mm_loadu_pd(radial_c + 2)
+                            : _mm_loadu_pd(&radial_c[f0->i010]);
+                        const __m128d c1_01 = _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000]);
+                        const __m128d c1_23 = _mm_loadu_pd(&radial_c[f1->i010]);
+                        v_cd01 = _mm_add_pd(_mm_mul_pd(e0, c0_01), _mm_mul_pd(e1, c1_01));
+                        v_d12  = _mm_add_pd(_mm_mul_pd(e0, c0_23), _mm_mul_pd(e1, c1_23));
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const __m128d e0 = _mm_set1_pd(f0->e);
+                        const __m128d e1 = _mm_set1_pd(f1->e);
+                        const __m128d e2 = _mm_set1_pd(f2->e);
+                        v_cd01 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0, _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000])),
+                                       _mm_mul_pd(e1, _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000]))),
+                            _mm_mul_pd(e2, _mm_set_pd(radial_c[f2->i100], radial_c[f2->i000])));
+                        v_d12 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0, _mm_loadu_pd(&radial_c[f0->i010])),
+                                       _mm_mul_pd(e1, _mm_loadu_pd(&radial_c[f1->i010]))),
+                            _mm_mul_pd(e2, _mm_loadu_pd(&radial_c[f2->i010])));
+                    } else {
+                        v_cd01 = _mm_setzero_pd();
+                        v_d12 = _mm_setzero_pd();
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const __m128d ev = _mm_set1_pd(ft->e);
+                            v_cd01 = _mm_add_pd(v_cd01, _mm_mul_pd(ev, _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000])));
+                            v_d12  = _mm_add_pd(v_d12,  _mm_mul_pd(ev, _mm_loadu_pd(&radial_c[ft->i010])));
+                        }
+                    }
+                    const __m128d vw = _mm_set1_pd(op->w);
+                    acc_cd01 = _mm_add_pd(acc_cd01, _mm_mul_pd(vw, v_cd01));
+                    acc_d12  = _mm_add_pd(acc_d12,  _mm_mul_pd(vw, v_d12));
+                } while (idx_op < n_ss_ops && ss_ops[idx_op].grp_a == gA && ss_ops[idx_op].grp_b == gB);
+                double cd01_s[2], d12_s[2];
+                _mm_storeu_pd(cd01_s, acc_cd01);
+                _mm_storeu_pd(d12_s, acc_d12);
+                const size_t A = (size_t)gA;
+                const size_t B = (size_t)gB;
+                if (A == B) {
+                    const size_t aa = A * ngs + A;
+                    k_ss[0u * ngs2 + aa] = cd01_s[0];
+                    k_ss[1u * ngs2 + aa] = cd01_s[1];
+                    k_ss[2u * ngs2 + aa] = d12_s[0];
+                    k_ss[3u * ngs2 + aa] = d12_s[1];
+                } else {
+                    const size_t ab = A * ngs + B;
+                    const size_t ba = B * ngs + A;
+                    k_ss[0u * ngs2 + ab] = cd01_s[0]; k_ss[0u * ngs2 + ba] = cd01_s[0];
+                    k_ss[1u * ngs2 + ab] = cd01_s[1]; k_ss[1u * ngs2 + ba] = cd01_s[1];
+                    k_ss[2u * ngs2 + ab] = d12_s[0];  k_ss[2u * ngs2 + ba] = d12_s[0];
+                    k_ss[3u * ngs2 + ab] = d12_s[1];  k_ss[3u * ngs2 + ba] = d12_s[1];
+                }
+#else
+                double acc_c0 = 0.0, acc_d0 = 0.0, acc_d1 = 0.0, acc_d2 = 0.0;
+                do {
+                    const aim_4c_pair_chg_op * restrict op = &ss_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0 = ev * radial_c[ft->i000];
+                        d0 = ev * radial_c[ft->i100];
+                        d1 = ev * radial_c[ft->i010];
+                        d2 = ev * radial_c[ft->i010 + 1u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0 = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0 = e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100];
+                        d1 = e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010];
+                        d2 = e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0 = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0 = (e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100]) + e2 * radial_c[f2->i100];
+                        d1 = (e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010]) + e2 * radial_c[f2->i010];
+                        d2 = (e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u]) + e2 * radial_c[f2->i010 + 1u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0 += ev * radial_c[ft->i000];
+                            d0 += ev * radial_c[ft->i100];
+                            d1 += ev * radial_c[ft->i010];
+                            d2 += ev * radial_c[ft->i010 + 1u];
+                        }
+                    }
+                    acc_c0 += op->w * c0;
+                    acc_d0 += op->w * d0;
+                    acc_d1 += op->w * d1;
+                    acc_d2 += op->w * d2;
+                } while (idx_op < n_ss_ops && ss_ops[idx_op].grp_a == gA && ss_ops[idx_op].grp_b == gB);
+                const size_t A = (size_t)gA;
+                const size_t B = (size_t)gB;
+                if (A == B) {
+                    const size_t aa = A * ngs + A;
+                    k_ss[0u * ngs2 + aa] = acc_c0;
+                    k_ss[1u * ngs2 + aa] = acc_d0;
+                    k_ss[2u * ngs2 + aa] = acc_d1;
+                    k_ss[3u * ngs2 + aa] = acc_d2;
+                } else {
+                    const size_t ab = A * ngs + B;
+                    const size_t ba = B * ngs + A;
+                    k_ss[0u * ngs2 + ab] = acc_c0; k_ss[0u * ngs2 + ba] = acc_c0;
+                    k_ss[1u * ngs2 + ab] = acc_d0; k_ss[1u * ngs2 + ba] = acc_d0;
+                    k_ss[2u * ngs2 + ab] = acc_d1; k_ss[2u * ngs2 + ba] = acc_d1;
+                    k_ss[3u * ngs2 + ab] = acc_d2; k_ss[3u * ngs2 + ba] = acc_d2;
+                }
+#endif
+            }
+            const aim_4c_pair_cur_op * restrict sl_ops = cache->sl_ops;
+            const size_t n_sl_ops = cache->n_sl_ops;
+            for (size_t idx_op = 0u; idx_op < n_sl_ops; ) {
+                const uint16_t dst_u16 = sl_ops[idx_op].dst_off;
+                const size_t dst_off = (size_t)dst_u16;
+#if defined(AIM_HAVE_X86_SSE2)
+                const __m128d vhalf = _mm_set1_pd(0.5);
+                __m128d acc_cd01 = _mm_setzero_pd();
+                __m128d acc_d12 = _mm_setzero_pd();
+                __m128d acc_h00_22 = _mm_setzero_pd();
+                __m128d acc_h012 = _mm_setzero_pd();
+                __m128d acc_h112 = _mm_setzero_pd();
+                do {
+                    const aim_4c_pair_cur_op * restrict op = &sl_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const double * restrict radial_r = rvals + op->val_r_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    __m128d v_cd01, v_d12, v_h00_22, v_h012, v_h112;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        const __m128d ev_pos = _mm_set1_pd(ev);
+                        const __m128d ev_neg = _mm_set1_pd(-ev);
+                        const __m128d ev_pn = _mm_set_pd(-ev, ev);
+                        if (ft->i000 == 0u) {
+                            v_cd01   = _mm_mul_pd(ev_pn,  _mm_loadu_pd(radial_c));
+                            v_d12    = _mm_mul_pd(ev_neg, _mm_loadu_pd(radial_c + 2));
+                            v_h00_22 = _mm_mul_pd(ev_pos, _mm_set_pd(radial_r[9], radial_r[4]));
+                            v_h012   = _mm_mul_pd(ev_pos, _mm_loadu_pd(radial_r + 5));
+                            v_h112   = _mm_mul_pd(ev_pos, _mm_loadu_pd(radial_r + 7));
+                        } else {
+                            v_cd01   = _mm_mul_pd(ev_pn,  _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000]));
+                            v_d12    = _mm_mul_pd(ev_neg, _mm_loadu_pd(&radial_c[ft->i010]));
+                            v_h00_22 = _mm_mul_pd(ev_pos, _mm_set_pd(radial_r[ft->i020 + 2u], radial_r[ft->i200]));
+                            v_h012   = _mm_mul_pd(ev_pos, _mm_loadu_pd(&radial_r[ft->i110]));
+                            v_h112   = _mm_mul_pd(ev_pos, _mm_loadu_pd(&radial_r[ft->i020]));
+                        }
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        const __m128d e0_pos = _mm_set1_pd(e0), e1_pos = _mm_set1_pd(e1);
+                        const __m128d e0_neg = _mm_set1_pd(-e0);
+                        const __m128d e0_pn  = _mm_set_pd(-e0, e0);
+                        const __m128d e1_pn  = _mm_set_pd(e1, -e1);
+                        const __m128d c0_01 = (f0->i000 == 0u) ? _mm_loadu_pd(radial_c) : _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000]);
+                        const __m128d c0_23 = (f0->i000 == 0u) ? _mm_loadu_pd(radial_c + 2) : _mm_loadu_pd(&radial_c[f0->i010]);
+                        const __m128d r0_02 = (f0->i000 == 0u) ? _mm_set_pd(radial_r[9], radial_r[4]) : _mm_set_pd(radial_r[f0->i020 + 2u], radial_r[f0->i200]);
+                        const __m128d r0_01 = (f0->i000 == 0u) ? _mm_loadu_pd(radial_r + 5) : _mm_loadu_pd(&radial_r[f0->i110]);
+                        const __m128d r0_11 = (f0->i000 == 0u) ? _mm_loadu_pd(radial_r + 7) : _mm_loadu_pd(&radial_r[f0->i020]);
+                        v_cd01   = _mm_add_pd(_mm_mul_pd(e0_pn,  c0_01), _mm_mul_pd(_mm_set_pd(-e1, e1), _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000])));
+                        (void)e1_pn;
+                        v_d12    = _mm_sub_pd(_mm_mul_pd(e0_neg, c0_23), _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_c[f1->i010])));
+                        v_h00_22 = _mm_add_pd(_mm_mul_pd(e0_pos, r0_02), _mm_mul_pd(e1_pos, _mm_set_pd(radial_r[f1->i020 + 2u], radial_r[f1->i200])));
+                        v_h012   = _mm_add_pd(_mm_mul_pd(e0_pos, r0_01), _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_r[f1->i110])));
+                        v_h112   = _mm_add_pd(_mm_mul_pd(e0_pos, r0_11), _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_r[f1->i020])));
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        const __m128d e0_pos = _mm_set1_pd(e0), e1_pos = _mm_set1_pd(e1), e2_pos = _mm_set1_pd(e2);
+                        v_cd01 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(_mm_set_pd(-e0, e0), _mm_set_pd(radial_c[f0->i100], radial_c[f0->i000])),
+                                       _mm_mul_pd(_mm_set_pd(-e1, e1), _mm_set_pd(radial_c[f1->i100], radial_c[f1->i000]))),
+                            _mm_mul_pd(_mm_set_pd(-e2, e2), _mm_set_pd(radial_c[f2->i100], radial_c[f2->i000])));
+                        v_d12 = _mm_sub_pd(
+                            _mm_sub_pd(_mm_mul_pd(_mm_set1_pd(-e0), _mm_loadu_pd(&radial_c[f0->i010])),
+                                       _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_c[f1->i010]))),
+                            _mm_mul_pd(e2_pos, _mm_loadu_pd(&radial_c[f2->i010])));
+                        v_h00_22 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0_pos, _mm_set_pd(radial_r[f0->i020 + 2u], radial_r[f0->i200])),
+                                       _mm_mul_pd(e1_pos, _mm_set_pd(radial_r[f1->i020 + 2u], radial_r[f1->i200]))),
+                            _mm_mul_pd(e2_pos, _mm_set_pd(radial_r[f2->i020 + 2u], radial_r[f2->i200])));
+                        v_h012 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0_pos, _mm_loadu_pd(&radial_r[f0->i110])),
+                                       _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_r[f1->i110]))),
+                            _mm_mul_pd(e2_pos, _mm_loadu_pd(&radial_r[f2->i110])));
+                        v_h112 = _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(e0_pos, _mm_loadu_pd(&radial_r[f0->i020])),
+                                       _mm_mul_pd(e1_pos, _mm_loadu_pd(&radial_r[f1->i020]))),
+                            _mm_mul_pd(e2_pos, _mm_loadu_pd(&radial_r[f2->i020])));
+                    } else {
+                        v_cd01 = _mm_setzero_pd();
+                        v_d12 = _mm_setzero_pd();
+                        v_h00_22 = _mm_setzero_pd();
+                        v_h012 = _mm_setzero_pd();
+                        v_h112 = _mm_setzero_pd();
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            const __m128d ev_pos = _mm_set1_pd(ev);
+                            v_cd01   = _mm_add_pd(v_cd01,   _mm_mul_pd(_mm_set_pd(-ev, ev), _mm_set_pd(radial_c[ft->i100], radial_c[ft->i000])));
+                            v_d12    = _mm_sub_pd(v_d12,    _mm_mul_pd(ev_pos, _mm_loadu_pd(&radial_c[ft->i010])));
+                            v_h00_22 = _mm_add_pd(v_h00_22, _mm_mul_pd(ev_pos, _mm_set_pd(radial_r[ft->i020 + 2u], radial_r[ft->i200])));
+                            v_h012   = _mm_add_pd(v_h012,   _mm_mul_pd(ev_pos, _mm_loadu_pd(&radial_r[ft->i110])));
+                            v_h112   = _mm_add_pd(v_h112,   _mm_mul_pd(ev_pos, _mm_loadu_pd(&radial_r[ft->i020])));
+                        }
+                    }
+                    const __m128d vw = _mm_set1_pd(op->w);
+                    acc_cd01   = _mm_add_pd(acc_cd01,   _mm_mul_pd(vw, v_cd01));
+                    acc_d12    = _mm_add_pd(acc_d12,    _mm_mul_pd(vw, v_d12));
+                    acc_h00_22 = _mm_add_pd(acc_h00_22, _mm_mul_pd(vw, _mm_mul_pd(vhalf, v_h00_22)));
+                    acc_h012   = _mm_add_pd(acc_h012,   _mm_mul_pd(vw, _mm_mul_pd(vhalf, v_h012)));
+                    acc_h112   = _mm_add_pd(acc_h112,   _mm_mul_pd(vw, _mm_mul_pd(vhalf, v_h112)));
+                } while (idx_op < n_sl_ops && sl_ops[idx_op].dst_off == dst_u16);
+                double tmp2[2];
+                _mm_storeu_pd(tmp2, acc_cd01);   k_sl[0u * ngsl + dst_off] = tmp2[0]; k_sl[1u * ngsl + dst_off] = tmp2[1];
+                _mm_storeu_pd(tmp2, acc_d12);    k_sl[2u * ngsl + dst_off] = tmp2[0]; k_sl[3u * ngsl + dst_off] = tmp2[1];
+                _mm_storeu_pd(tmp2, acc_h00_22); k_sl[4u * ngsl + dst_off] = tmp2[0]; k_sl[9u * ngsl + dst_off] = tmp2[1];
+                _mm_storeu_pd(tmp2, acc_h012);   k_sl[5u * ngsl + dst_off] = tmp2[0]; k_sl[6u * ngsl + dst_off] = tmp2[1];
+                _mm_storeu_pd(tmp2, acc_h112);   k_sl[7u * ngsl + dst_off] = tmp2[0]; k_sl[8u * ngsl + dst_off] = tmp2[1];
+#else
+                double acc_c0 = 0.0, acc_d0 = 0.0, acc_d1 = 0.0, acc_d2 = 0.0;
+                double acc_h00 = 0.0, acc_h01 = 0.0, acc_h02 = 0.0, acc_h11 = 0.0, acc_h12 = 0.0, acc_h22 = 0.0;
+                do {
+                    const aim_4c_pair_cur_op * restrict op = &sl_ops[idx_op++];
+                    const double * restrict radial_c = rvals + op->val_c_off;
+                    const double * restrict radial_r = rvals + op->val_r_off;
+                    const uint32_t beg = op->beg;
+                    const uint32_t end = op->end;
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0  = ev * radial_c[ft->i000];
+                        d0  = -ev * radial_c[ft->i100];
+                        d1  = -ev * radial_c[ft->i010];
+                        d2  = -ev * radial_c[ft->i010 + 1u];
+                        h00 = ev * radial_r[ft->i200];
+                        h01 = ev * radial_r[ft->i110];
+                        h02 = ev * radial_r[ft->i110 + 1u];
+                        h11 = ev * radial_r[ft->i020];
+                        h12 = ev * radial_r[ft->i020 + 1u];
+                        h22 = ev * radial_r[ft->i020 + 2u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0  = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0  = (-e0 * radial_c[f0->i100]) - e1 * radial_c[f1->i100];
+                        d1  = (-e0 * radial_c[f0->i010]) - e1 * radial_c[f1->i010];
+                        d2  = (-e0 * radial_c[f0->i010 + 1u]) - e1 * radial_c[f1->i010 + 1u];
+                        h00 = e0 * radial_r[f0->i200] + e1 * radial_r[f1->i200];
+                        h01 = e0 * radial_r[f0->i110] + e1 * radial_r[f1->i110];
+                        h02 = e0 * radial_r[f0->i110 + 1u] + e1 * radial_r[f1->i110 + 1u];
+                        h11 = e0 * radial_r[f0->i020] + e1 * radial_r[f1->i020];
+                        h12 = e0 * radial_r[f0->i020 + 1u] + e1 * radial_r[f1->i020 + 1u];
+                        h22 = e0 * radial_r[f0->i020 + 2u] + e1 * radial_r[f1->i020 + 2u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0  = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0  = ((-e0 * radial_c[f0->i100]) - e1 * radial_c[f1->i100]) - e2 * radial_c[f2->i100];
+                        d1  = ((-e0 * radial_c[f0->i010]) - e1 * radial_c[f1->i010]) - e2 * radial_c[f2->i010];
+                        d2  = ((-e0 * radial_c[f0->i010 + 1u]) - e1 * radial_c[f1->i010 + 1u]) - e2 * radial_c[f2->i010 + 1u];
+                        h00 = (e0 * radial_r[f0->i200] + e1 * radial_r[f1->i200]) + e2 * radial_r[f2->i200];
+                        h01 = (e0 * radial_r[f0->i110] + e1 * radial_r[f1->i110]) + e2 * radial_r[f2->i110];
+                        h02 = (e0 * radial_r[f0->i110 + 1u] + e1 * radial_r[f1->i110 + 1u]) + e2 * radial_r[f2->i110 + 1u];
+                        h11 = (e0 * radial_r[f0->i020] + e1 * radial_r[f1->i020]) + e2 * radial_r[f2->i020];
+                        h12 = (e0 * radial_r[f0->i020 + 1u] + e1 * radial_r[f1->i020 + 1u]) + e2 * radial_r[f2->i020 + 1u];
+                        h22 = (e0 * radial_r[f0->i020 + 2u] + e1 * radial_r[f1->i020 + 2u]) + e2 * radial_r[f2->i020 + 2u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0  += ev * radial_c[ft->i000];
+                            d0  -= ev * radial_c[ft->i100];
+                            d1  -= ev * radial_c[ft->i010];
+                            d2  -= ev * radial_c[ft->i010 + 1u];
+                            h00 += ev * radial_r[ft->i200];
+                            h01 += ev * radial_r[ft->i110];
+                            h02 += ev * radial_r[ft->i110 + 1u];
+                            h11 += ev * radial_r[ft->i020];
+                            h12 += ev * radial_r[ft->i020 + 1u];
+                            h22 += ev * radial_r[ft->i020 + 2u];
+                        }
+                    }
+                    const double waj = op->w;
+                    acc_c0  += waj * c0;
+                    acc_d0  += waj * d0;
+                    acc_d1  += waj * d1;
+                    acc_d2  += waj * d2;
+                    acc_h00 += waj * (0.5 * h00);
+                    acc_h01 += waj * (0.5 * h01);
+                    acc_h02 += waj * (0.5 * h02);
+                    acc_h11 += waj * (0.5 * h11);
+                    acc_h12 += waj * (0.5 * h12);
+                    acc_h22 += waj * (0.5 * h22);
+                } while (idx_op < n_sl_ops && sl_ops[idx_op].dst_off == dst_u16);
+                k_sl[0u * ngsl + dst_off] = acc_c0;
+                k_sl[1u * ngsl + dst_off] = acc_d0;
+                k_sl[2u * ngsl + dst_off] = acc_d1;
+                k_sl[3u * ngsl + dst_off] = acc_d2;
+                k_sl[4u * ngsl + dst_off] = acc_h00;
+                k_sl[5u * ngsl + dst_off] = acc_h01;
+                k_sl[6u * ngsl + dst_off] = acc_h02;
+                k_sl[7u * ngsl + dst_off] = acc_h11;
+                k_sl[8u * ngsl + dst_off] = acc_h12;
+                k_sl[9u * ngsl + dst_off] = acc_h22;
+#endif
+            }
+        } else if (fast_radial_ready) {
+            const uint32_t * restrict flat_off = cache->flat_off;
+            const aim_4c_pair_flat_term * restrict flat_terms = cache->flat_terms;
+            const int32_t * restrict slot_map = fields->radial_slot_map;
+            const struct aim_4c_pair_radial_entry * restrict rpairs = fields->radial_pairs;
+            const double * restrict rvals = fields->radial_values;
+            const int32_t * restrict lgrp = basis->prim_l_grp;
+            const double * restrict lw = basis->prim_l_w;
+            const int32_t * restrict sgrp = basis->prim_s_grp;
+            const double * restrict sw = basis->prim_s_w;
+            for (size_t i = 0u; i < nl; ++i) {
+                const int32_t mu = basis->prim_l_idx[i];
+                const size_t row_mu = (size_t)mu * m;
+                const size_t I = (size_t)lgrp[i];
+                const double wi = lw[i];
+                for (size_t j = i; j < nl; ++j) {
+                    const int32_t nu = basis->prim_l_idx[j];
+                    const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                    const double * restrict radial_c = rvals + rpairs[slot_map[pair]].value_offset;
+                    const uint32_t beg = flat_off[pair];
+                    const uint32_t end = flat_off[pair + 1u];
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0 = ev * radial_c[ft->i000];
+                        d0 = ev * radial_c[ft->i100];
+                        d1 = ev * radial_c[ft->i010];
+                        d2 = ev * radial_c[ft->i010 + 1u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0 = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0 = e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100];
+                        d1 = e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010];
+                        d2 = e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0 = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0 = (e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100]) + e2 * radial_c[f2->i100];
+                        d1 = (e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010]) + e2 * radial_c[f2->i010];
+                        d2 = (e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u]) + e2 * radial_c[f2->i010 + 1u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0 += ev * radial_c[ft->i000];
+                            d0 += ev * radial_c[ft->i100];
+                            d1 += ev * radial_c[ft->i010];
+                            d2 += ev * radial_c[ft->i010 + 1u];
+                        }
+                    }
+                    const size_t J = (size_t)lgrp[j];
+                    const double wij = wi * lw[j];
+                    if (I == J) {
+                        const double sc = (i == j) ? wij : (2.0 * wij);
+                        const size_t ii = I * ngl + I;
+                        k_ll[0u * ngl2 + ii] += sc * c0;
+                        k_ll[1u * ngl2 + ii] += sc * d0;
+                        k_ll[2u * ngl2 + ii] += sc * d1;
+                        k_ll[3u * ngl2 + ii] += sc * d2;
+                    } else {
+                        const size_t ij = I * ngl + J;
+                        const size_t ji = J * ngl + I;
+                        const double wc = wij * c0, wd0 = wij * d0, wd1 = wij * d1, wd2 = wij * d2;
+                        k_ll[0u * ngl2 + ij] += wc;  k_ll[0u * ngl2 + ji] += wc;
+                        k_ll[1u * ngl2 + ij] += wd0; k_ll[1u * ngl2 + ji] += wd0;
+                        k_ll[2u * ngl2 + ij] += wd1; k_ll[2u * ngl2 + ji] += wd1;
+                        k_ll[3u * ngl2 + ij] += wd2; k_ll[3u * ngl2 + ji] += wd2;
+                    }
+                }
+            }
+            for (size_t a = 0u; a < ns; ++a) {
+                const int32_t mu = basis->prim_s_idx[a];
+                const size_t row_mu = (size_t)mu * m;
+                const size_t A = (size_t)sgrp[a];
+                const double wa = sw[a];
+                for (size_t b = a; b < ns; ++b) {
+                    const int32_t nu = basis->prim_s_idx[b];
+                    const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                    const double * restrict radial_c = rvals + rpairs[slot_map[pair]].value_offset;
+                    const uint32_t beg = flat_off[pair];
+                    const uint32_t end = flat_off[pair + 1u];
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0 = ev * radial_c[ft->i000];
+                        d0 = ev * radial_c[ft->i100];
+                        d1 = ev * radial_c[ft->i010];
+                        d2 = ev * radial_c[ft->i010 + 1u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0 = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0 = e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100];
+                        d1 = e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010];
+                        d2 = e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0 = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0 = (e0 * radial_c[f0->i100] + e1 * radial_c[f1->i100]) + e2 * radial_c[f2->i100];
+                        d1 = (e0 * radial_c[f0->i010] + e1 * radial_c[f1->i010]) + e2 * radial_c[f2->i010];
+                        d2 = (e0 * radial_c[f0->i010 + 1u] + e1 * radial_c[f1->i010 + 1u]) + e2 * radial_c[f2->i010 + 1u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0 += ev * radial_c[ft->i000];
+                            d0 += ev * radial_c[ft->i100];
+                            d1 += ev * radial_c[ft->i010];
+                            d2 += ev * radial_c[ft->i010 + 1u];
+                        }
+                    }
+                    const size_t B = (size_t)sgrp[b];
+                    const double wab = wa * sw[b];
+                    if (A == B) {
+                        const double sc = (a == b) ? wab : (2.0 * wab);
+                        const size_t aa = A * ngs + A;
+                        k_ss[0u * ngs2 + aa] += sc * c0;
+                        k_ss[1u * ngs2 + aa] += sc * d0;
+                        k_ss[2u * ngs2 + aa] += sc * d1;
+                        k_ss[3u * ngs2 + aa] += sc * d2;
+                    } else {
+                        const size_t ab = A * ngs + B;
+                        const size_t ba = B * ngs + A;
+                        const double wc = wab * c0, wd0 = wab * d0, wd1 = wab * d1, wd2 = wab * d2;
+                        k_ss[0u * ngs2 + ab] += wc;  k_ss[0u * ngs2 + ba] += wc;
+                        k_ss[1u * ngs2 + ab] += wd0; k_ss[1u * ngs2 + ba] += wd0;
+                        k_ss[2u * ngs2 + ab] += wd1; k_ss[2u * ngs2 + ba] += wd1;
+                        k_ss[3u * ngs2 + ab] += wd2; k_ss[3u * ngs2 + ba] += wd2;
+                    }
+                }
+            }
+            for (size_t a = 0u; a < ns; ++a) {
+                const int32_t mu = basis->prim_s_idx[a];
+                const size_t row_mu = (size_t)mu * m;
+                const size_t A = (size_t)sgrp[a];
+                const double wa = sw[a];
+                for (size_t j = 0u; j < nl; ++j) {
+                    const int32_t nu = basis->prim_l_idx[j];
+                    const size_t pair = mu <= nu ? (row_mu + (size_t)nu) : ((size_t)nu * m + (size_t)mu);
+                    const struct aim_4c_pair_radial_entry * restrict entry = &rpairs[slot_map[pair]];
+                    const double * restrict radial_c = rvals + entry->value_offset;
+                    const double * restrict radial_r = radial_c + entry->radial_c_count;
+                    const uint32_t beg = flat_off[pair];
+                    const uint32_t end = flat_off[pair + 1u];
+                    const uint32_t n_ft = end - beg;
+                    double c0 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+                    double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+                    if (n_ft == 1u) {
+                        const aim_4c_pair_flat_term * restrict ft = &flat_terms[beg];
+                        const double ev = ft->e;
+                        c0  = ev * radial_c[ft->i000];
+                        d0  = -ev * radial_c[ft->i100];
+                        d1  = -ev * radial_c[ft->i010];
+                        d2  = -ev * radial_c[ft->i010 + 1u];
+                        h00 = ev * radial_r[ft->i200];
+                        h01 = ev * radial_r[ft->i110];
+                        h02 = ev * radial_r[ft->i110 + 1u];
+                        h11 = ev * radial_r[ft->i020];
+                        h12 = ev * radial_r[ft->i020 + 1u];
+                        h22 = ev * radial_r[ft->i020 + 2u];
+                    } else if (n_ft == 2u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const double e0 = f0->e, e1 = f1->e;
+                        c0  = e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000];
+                        d0  = (-e0 * radial_c[f0->i100]) - e1 * radial_c[f1->i100];
+                        d1  = (-e0 * radial_c[f0->i010]) - e1 * radial_c[f1->i010];
+                        d2  = (-e0 * radial_c[f0->i010 + 1u]) - e1 * radial_c[f1->i010 + 1u];
+                        h00 = e0 * radial_r[f0->i200] + e1 * radial_r[f1->i200];
+                        h01 = e0 * radial_r[f0->i110] + e1 * radial_r[f1->i110];
+                        h02 = e0 * radial_r[f0->i110 + 1u] + e1 * radial_r[f1->i110 + 1u];
+                        h11 = e0 * radial_r[f0->i020] + e1 * radial_r[f1->i020];
+                        h12 = e0 * radial_r[f0->i020 + 1u] + e1 * radial_r[f1->i020 + 1u];
+                        h22 = e0 * radial_r[f0->i020 + 2u] + e1 * radial_r[f1->i020 + 2u];
+                    } else if (n_ft == 3u) {
+                        const aim_4c_pair_flat_term * restrict f0 = &flat_terms[beg];
+                        const aim_4c_pair_flat_term * restrict f1 = &flat_terms[beg + 1u];
+                        const aim_4c_pair_flat_term * restrict f2 = &flat_terms[beg + 2u];
+                        const double e0 = f0->e, e1 = f1->e, e2 = f2->e;
+                        c0  = (e0 * radial_c[f0->i000] + e1 * radial_c[f1->i000]) + e2 * radial_c[f2->i000];
+                        d0  = ((-e0 * radial_c[f0->i100]) - e1 * radial_c[f1->i100]) - e2 * radial_c[f2->i100];
+                        d1  = ((-e0 * radial_c[f0->i010]) - e1 * radial_c[f1->i010]) - e2 * radial_c[f2->i010];
+                        d2  = ((-e0 * radial_c[f0->i010 + 1u]) - e1 * radial_c[f1->i010 + 1u]) - e2 * radial_c[f2->i010 + 1u];
+                        h00 = (e0 * radial_r[f0->i200] + e1 * radial_r[f1->i200]) + e2 * radial_r[f2->i200];
+                        h01 = (e0 * radial_r[f0->i110] + e1 * radial_r[f1->i110]) + e2 * radial_r[f2->i110];
+                        h02 = (e0 * radial_r[f0->i110 + 1u] + e1 * radial_r[f1->i110 + 1u]) + e2 * radial_r[f2->i110 + 1u];
+                        h11 = (e0 * radial_r[f0->i020] + e1 * radial_r[f1->i020]) + e2 * radial_r[f2->i020];
+                        h12 = (e0 * radial_r[f0->i020 + 1u] + e1 * radial_r[f1->i020 + 1u]) + e2 * radial_r[f2->i020 + 1u];
+                        h22 = (e0 * radial_r[f0->i020 + 2u] + e1 * radial_r[f1->i020 + 2u]) + e2 * radial_r[f2->i020 + 2u];
+                    } else {
+                        for (uint32_t idx = beg; idx < end; ++idx) {
+                            const aim_4c_pair_flat_term * restrict ft = &flat_terms[idx];
+                            const double ev = ft->e;
+                            c0  += ev * radial_c[ft->i000];
+                            d0  -= ev * radial_c[ft->i100];
+                            d1  -= ev * radial_c[ft->i010];
+                            d2  -= ev * radial_c[ft->i010 + 1u];
+                            h00 += ev * radial_r[ft->i200];
+                            h01 += ev * radial_r[ft->i110];
+                            h02 += ev * radial_r[ft->i110 + 1u];
+                            h11 += ev * radial_r[ft->i020];
+                            h12 += ev * radial_r[ft->i020 + 1u];
+                            h22 += ev * radial_r[ft->i020 + 2u];
+                        }
+                    }
+                    const size_t J = (size_t)lgrp[j];
+                    const double waj = wa * lw[j];
+                    const size_t dst_off = use_k_ls ? (J * ngs + A) : (A * ngl + J);
+                    k_sl[0u * ngsl + dst_off] += waj * c0;
+                    k_sl[1u * ngsl + dst_off] += waj * d0;
+                    k_sl[2u * ngsl + dst_off] += waj * d1;
+                    k_sl[3u * ngsl + dst_off] += waj * d2;
+                    k_sl[4u * ngsl + dst_off] += waj * (0.5 * h00);
+                    k_sl[5u * ngsl + dst_off] += waj * (0.5 * h01);
+                    k_sl[6u * ngsl + dst_off] += waj * (0.5 * h02);
+                    k_sl[7u * ngsl + dst_off] += waj * (0.5 * h11);
+                    k_sl[8u * ngsl + dst_off] += waj * (0.5 * h12);
+                    k_sl[9u * ngsl + dst_off] += waj * (0.5 * h22);
+                }
+            }
+        } else {
+            const int32_t * restrict lgrp = basis->prim_l_grp;
+            const double * restrict lw = basis->prim_l_w;
+            const int32_t * restrict sgrp = basis->prim_s_grp;
+            const double * restrict sw = basis->prim_s_w;
+            for (size_t i = 0u; i < nl; ++i) {
+                const int32_t mu = basis->prim_l_idx[i];
+                const size_t I = (size_t)lgrp[i];
+                const double wi = lw[i];
+                for (size_t j = i; j < nl; ++j) {
+                    const int32_t nu = basis->prim_l_idx[j];
+                    double kc[5];
+                    rc = aim_4c_pair_eval_charge_kc5(
+                        d, cache, fields, radial_cache, xyz, e, prim_val, mu, nu, kc);
+                    if (rc != AIM_OK) goto fail;
+                    const size_t J = (size_t)lgrp[j];
+                    const double wij = wi * lw[j];
+                    if (I == J) {
+                        const double sc = (i == j) ? wij : (2.0 * wij);
+                        const size_t ii = I * ngl + I;
+                        for (size_t p = 0u; p < 4u; ++p)
+                            k_ll[p * ngl2 + ii] += sc * kc[p + 1u];
+                    } else {
+                        const size_t ij = I * ngl + J;
+                        const size_t ji = J * ngl + I;
+                        for (size_t p = 0u; p < 4u; ++p) {
+                            const double wk = wij * kc[p + 1u];
+                            k_ll[p * ngl2 + ij] += wk;
+                            k_ll[p * ngl2 + ji] += wk;
+                        }
+                    }
+                }
+            }
+            for (size_t a = 0u; a < ns; ++a) {
+                const int32_t mu = basis->prim_s_idx[a];
+                const size_t A = (size_t)sgrp[a];
+                const double wa = sw[a];
+                for (size_t b = a; b < ns; ++b) {
+                    const int32_t nu = basis->prim_s_idx[b];
+                    double kc[5];
+                    rc = aim_4c_pair_eval_charge_kc5(
+                        d, cache, fields, radial_cache, xyz, e, prim_val, mu, nu, kc);
+                    if (rc != AIM_OK) goto fail;
+                    const size_t B = (size_t)sgrp[b];
+                    const double wab = wa * sw[b];
+                    if (A == B) {
+                        const double sc = (a == b) ? wab : (2.0 * wab);
+                        const size_t aa = A * ngs + A;
+                        for (size_t p = 0u; p < 4u; ++p)
+                            k_ss[p * ngs2 + aa] += sc * kc[p + 1u];
+                    } else {
+                        const size_t ab = A * ngs + B;
+                        const size_t ba = B * ngs + A;
+                        for (size_t p = 0u; p < 4u; ++p) {
+                            const double wk = wab * kc[p + 1u];
+                            k_ss[p * ngs2 + ab] += wk;
+                            k_ss[p * ngs2 + ba] += wk;
+                        }
+                    }
+                }
+            }
+            for (size_t a = 0u; a < ns; ++a) {
+                const int32_t mu = basis->prim_s_idx[a];
+                const size_t A = (size_t)sgrp[a];
+                const double wa = sw[a];
+                for (size_t j = 0u; j < nl; ++j) {
+                    const int32_t nu = basis->prim_l_idx[j];
+                    double ku[11];
+                    rc = aim_4c_pair_eval_current_ku11(
+                        d, cache, fields, radial_cache, xyz, e, prim_val, mu, nu, ku);
+                    if (rc != AIM_OK) goto fail;
+                    const size_t J = (size_t)lgrp[j];
+                    const double waj = wa * lw[j];
+                    const size_t dst_off = use_k_ls ? (J * ngs + A) : (A * ngl + J);
+                    for (size_t p = 0u; p < 10u; ++p)
+                        k_sl[p * ngsl + dst_off] += waj * ku[p + 1u];
+                }
+            }
+        }
+
+        const int32_t ngl_i = (int32_t)ngl;
+        const int32_t ngs_i = (int32_t)ngs;
+        const size_t blk = n2c * n2c;
+        double *m_chg = m_work;
+        memset(m_chg, 0, 8u * blk * sizeof(double));
+        if (ngl > 0u) {
+            for (size_t half = 0u; half < 2u; ++half) {
+                const int32_t nh_i = basis->n_clh_cols[half];
+                if (nh_i <= 0) continue;
+                const size_t nh = (size_t)nh_i;
+                const double *cl_half = basis->dense_clh_grp[half];
+                const double beta_c = (nh == n2c) ? 1.0 : 0.0;
+                if (ngl_i <= 32) {
+                    aim_4c_pair_gemm_nn(4 * ngl_i, nh_i, ngl_i, k_ll, cl_half, 0.0, t_work);
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        double *cp = (nh == n2c) ? (m_chg + (2u * p + half) * blk) : (c_tmp + p * nh * nh);
+                        aim_4c_pair_gemm_tn(nh_i, nh_i, ngl_i, cl_half, t_work + p * ngl * nh, beta_c, cp);
+                    }
+                } else {
+                    rc = aim_dgemm(0, 0, 4 * ngl_i, nh_i, ngl_i, 1.0, k_ll, cl_half, 0.0, t_work);
+                    if (rc != AIM_OK) goto fail;
+                    const double *a_ptrs[4];
+                    const double *b_ptrs[4];
+                    double *c_ptrs[4];
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        a_ptrs[p] = cl_half;
+                        b_ptrs[p] = t_work + p * ngl * nh;
+                        c_ptrs[p] = (nh == n2c) ? (m_chg + (2u * p + half) * blk) : (c_tmp + p * nh * nh);
+                    }
+                    rc = aim_dgemm_batch(1, 0, nh_i, nh_i, ngl_i, 4, 1.0, a_ptrs, b_ptrs, beta_c, c_ptrs);
+                    if (rc != AIM_OK) goto fail;
+                }
+                if (nh != n2c) {
+                    const int32_t *cidx = basis->clh_col_idx[half];
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        const double *src = c_tmp + p * nh * nh;
+                        double *dst = m_chg + (2u * p + half) * blk;
+                        for (size_t ia = 0u; ia < nh; ++ia) {
+                            double *drow = dst + (size_t)cidx[ia] * n2c;
+                            const double *srow = src + ia * nh;
+                            for (size_t ib = 0u; ib < nh; ++ib)
+                                drow[(size_t)cidx[ib]] += srow[ib];
+                        }
+                    }
+                }
+            }
+        }
+        if (ngs > 0u) {
+            for (size_t half = 0u; half < 2u; ++half) {
+                const int32_t nh_i = basis->n_csh_cols[half];
+                if (nh_i <= 0) continue;
+                const size_t nh = (size_t)nh_i;
+                const double *cs_half = basis->dense_csh_grp[half];
+                const double beta_c = (nh == n2c) ? 1.0 : 0.0;
+                if (ngs_i <= 32) {
+                    aim_4c_pair_gemm_nn(4 * ngs_i, nh_i, ngs_i, k_ss, cs_half, 0.0, t_work);
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        double *cp = (nh == n2c) ? (m_chg + (2u * p + half) * blk) : (c_tmp + p * nh * nh);
+                        aim_4c_pair_gemm_tn(nh_i, nh_i, ngs_i, cs_half, t_work + p * ngs * nh, beta_c, cp);
+                    }
+                } else {
+                    rc = aim_dgemm(0, 0, 4 * ngs_i, nh_i, ngs_i, 1.0, k_ss, cs_half, 0.0, t_work);
+                    if (rc != AIM_OK) goto fail;
+                    const double *a_ptrs[4];
+                    const double *b_ptrs[4];
+                    double *c_ptrs[4];
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        a_ptrs[p] = cs_half;
+                        b_ptrs[p] = t_work + p * ngs * nh;
+                        c_ptrs[p] = (nh == n2c) ? (m_chg + (2u * p + half) * blk) : (c_tmp + p * nh * nh);
+                    }
+                    rc = aim_dgemm_batch(1, 0, nh_i, nh_i, ngs_i, 4, 1.0, a_ptrs, b_ptrs, beta_c, c_ptrs);
+                    if (rc != AIM_OK) goto fail;
+                }
+                if (nh != n2c) {
+                    const int32_t *cidx = basis->csh_col_idx[half];
+                    for (size_t p = 0u; p < 4u; ++p) {
+                        const double *src = c_tmp + p * nh * nh;
+                        double *dst = m_chg + (2u * p + half) * blk;
+                        for (size_t ia = 0u; ia < nh; ++ia) {
+                            double *drow = dst + (size_t)cidx[ia] * n2c;
+                            const double *srow = src + ia * nh;
+                            for (size_t ib = 0u; ib < nh; ++ib)
+                                drow[(size_t)cidx[ib]] += srow[ib];
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t p_idx = 0u; p_idx < 4u; ++p_idx) {
+            const size_t k = p_idx + 1u;
+            const double *m0 = m_chg + (2u * p_idx) * blk;
+            const double *m1 = m0 + blk;
+            aim_4c_pair_complex *dst = fields->values + k * n2;
+            for (size_t p = 0u; p < n; ++p) {
+                const double *r0 = m0 + p * n2c;
+                const double *r1 = m0 + (n + p) * n2c;
+                const double *r2 = m1 + p * n2c;
+                const double *r3 = m1 + (n + p) * n2c;
+                aim_4c_pair_complex *drow = dst + p * n;
+                for (size_t q = 0u; q < n; ++q) {
+                    drow[q].re = -(r0[q] + r1[n + q] + r2[q] + r3[n + q]);
+                    drow[q].im = -(r0[n + q] - r1[q] + r2[n + q] - r3[q]);
+                }
+            }
+        }
+
+        if (ngs > 0u && ngl > 0u && ncs > 0u && ncl > 0u) {
+            double *m_cur_all = m_work;
+            const int32_t ncl_i = (int32_t)ncl;
+            const int32_t ncs_i = (int32_t)ncs;
+            const int cur_small_gemm = (ngl_i <= 32 && ngs_i <= 32);
+            const int cur_full = (ncl == n4 && ncs == n4);
+            aim_4c_pair_complex *mat_pot = fields->values + (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X * n2;
+            aim_4c_pair_complex *mat_div = fields->values + (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE * n2;
+            aim_4c_pair_complex *mat_curl = fields->values + (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X * n2;
+            aim_4c_pair_complex *mat_ret = fields->values + (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X * n2;
+            const int32_t *ridx = basis->cs_col_idx;
+            const int32_t *cidx = basis->cl_col_idx;
+            if (cur_small_gemm && use_k_ls && basis->dense_cl_tilde) {
+                aim_4c_pair_gemm_nn(10 * ngl_i, ncs_i, ngs_i, k_sl, basis->dense_cs_grp, 0.0, t_work);
+                const double *t_full = t_work;
+                double *u_cur = pauli_buf;
+                if (ncs < n4) {
+                    double *t_mut = pauli_buf;
+                    memset(t_mut, 0, 10u * ngl * n4 * sizeof(double));
+                    for (size_t row = 0u; row < 10u * ngl; ++row) {
+                        double *drow = t_mut + row * n4;
+                        const double *srow = t_work + row * ncs;
+                        for (size_t ci = 0u; ci < ncs; ++ci)
+                            drow[(size_t)ridx[ci]] = srow[ci];
+                    }
+                    t_full = t_mut;
+                    u_cur = t_mut + 10u * ngl * n4;
+                }
+                double *w_cur = u_cur + 40u * n * ngl;
+                const size_t ngl4 = 4u * ngl;
+                for (size_t p = 0u; p < n; ++p) {
+                    for (size_t I = 0u; I < ngl; ++I) {
+                        const double *T0 = t_full + (0u * ngl + I) * n4;
+                        const double *T1 = t_full + (1u * ngl + I) * n4;
+                        const double *T2 = t_full + (2u * ngl + I) * n4;
+                        const double *T3 = t_full + (3u * ngl + I) * n4;
+                        const double *T4 = t_full + (4u * ngl + I) * n4;
+                        const double *T5 = t_full + (5u * ngl + I) * n4;
+                        const double *T6 = t_full + (6u * ngl + I) * n4;
+                        const double *T7 = t_full + (7u * ngl + I) * n4;
+                        const double *T8 = t_full + (8u * ngl + I) * n4;
+                        const double *T9 = t_full + (9u * ngl + I) * n4;
+                        const size_t col = 4u * I;
+                        double u0[4] = {0}, u1[4] = {0}, u2[4] = {0}, u3[4] = {0}, u4[4] = {0};
+                        double u5[4] = {0}, u6[4] = {0}, u7[4] = {0}, u8[4] = {0}, u9[4] = {0};
+                        aim_4c_pair_pauli_accum(u0,  1.0, 0, T0[p], T0[n + p], T0[2u * n + p], T0[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u1,  1.0, 1, T0[p], T0[n + p], T0[2u * n + p], T0[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u2,  1.0, 2, T0[p], T0[n + p], T0[2u * n + p], T0[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u3,  1.0, 0, T1[p], T1[n + p], T1[2u * n + p], T1[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u3,  1.0, 1, T2[p], T2[n + p], T2[2u * n + p], T2[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u3,  1.0, 2, T3[p], T3[n + p], T3[2u * n + p], T3[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u4,  1.0, 2, T2[p], T2[n + p], T2[2u * n + p], T2[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u4, -1.0, 1, T3[p], T3[n + p], T3[2u * n + p], T3[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u5, -1.0, 2, T1[p], T1[n + p], T1[2u * n + p], T1[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u5,  1.0, 0, T3[p], T3[n + p], T3[2u * n + p], T3[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u6,  1.0, 1, T1[p], T1[n + p], T1[2u * n + p], T1[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u6, -1.0, 0, T2[p], T2[n + p], T2[2u * n + p], T2[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u7,  1.0, 0, T4[p], T4[n + p], T4[2u * n + p], T4[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u7,  1.0, 1, T5[p], T5[n + p], T5[2u * n + p], T5[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u7,  1.0, 2, T6[p], T6[n + p], T6[2u * n + p], T6[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u8,  1.0, 0, T5[p], T5[n + p], T5[2u * n + p], T5[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u8,  1.0, 1, T7[p], T7[n + p], T7[2u * n + p], T7[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u8,  1.0, 2, T8[p], T8[n + p], T8[2u * n + p], T8[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u9,  1.0, 0, T6[p], T6[n + p], T6[2u * n + p], T6[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u9,  1.0, 1, T8[p], T8[n + p], T8[2u * n + p], T8[3u * n + p]);
+                        aim_4c_pair_pauli_accum(u9,  1.0, 2, T9[p], T9[n + p], T9[2u * n + p], T9[3u * n + p]);
+                        memcpy(u_cur + (0u * n + p) * ngl4 + col, u0, sizeof(u0));
+                        memcpy(u_cur + (1u * n + p) * ngl4 + col, u1, sizeof(u1));
+                        memcpy(u_cur + (2u * n + p) * ngl4 + col, u2, sizeof(u2));
+                        memcpy(u_cur + (3u * n + p) * ngl4 + col, u3, sizeof(u3));
+                        memcpy(u_cur + (4u * n + p) * ngl4 + col, u4, sizeof(u4));
+                        memcpy(u_cur + (5u * n + p) * ngl4 + col, u5, sizeof(u5));
+                        memcpy(u_cur + (6u * n + p) * ngl4 + col, u6, sizeof(u6));
+                        memcpy(u_cur + (7u * n + p) * ngl4 + col, u7, sizeof(u7));
+                        memcpy(u_cur + (8u * n + p) * ngl4 + col, u8, sizeof(u8));
+                        memcpy(u_cur + (9u * n + p) * ngl4 + col, u9, sizeof(u9));
+                    }
+                }
+                aim_4c_pair_gemm_nn(10 * (int32_t)n, (int32_t)n2c, (int32_t)ngl4,
+                                    u_cur, basis->dense_cl_tilde, 0.0, w_cur);
+                aim_4c_pair_complex *dsts[10] = {
+                    mat_pot + 0u * n2, mat_pot + 1u * n2, mat_pot + 2u * n2,
+                    mat_div,
+                    mat_curl + 0u * n2, mat_curl + 1u * n2, mat_curl + 2u * n2,
+                    mat_ret + 0u * n2, mat_ret + 1u * n2, mat_ret + 2u * n2
+                };
+                for (size_t f = 0u; f < 10u; ++f) {
+                    const aim_4c_pair_complex *wf = (const aim_4c_pair_complex *)w_cur + f * n2;
+                    aim_4c_pair_complex *dst = dsts[f];
+                    for (size_t p = 0u; p < n; ++p) {
+                        const aim_4c_pair_complex d0 = wf[p * n + p];
+                        dst[p * n + p].re = d0.re + d0.re;
+                        dst[p * n + p].im = d0.im - d0.im;
+                        for (size_t q = p + 1u; q < n; ++q) {
+                            const aim_4c_pair_complex a = wf[p * n + q];
+                            const aim_4c_pair_complex b = wf[q * n + p];
+                            const double re = a.re + b.re;
+                            const double im = a.im - b.im;
+                            dst[p * n + q].re = re;
+                            dst[p * n + q].im = im;
+                            dst[q * n + p].re = re;
+                            dst[q * n + p].im = -im;
+                        }
+                    }
+                }
+            } else {
+            const double *a_cur[10];
+            const double *b_cur[10];
+            double *c_cur[10];
+            if (use_k_ls) {
+                if (cur_small_gemm) {
+                    aim_4c_pair_gemm_nn(10 * ngl_i, ncs_i, ngs_i, k_sl, basis->dense_cs_grp, 0.0, t_work);
+                } else {
+                    rc = aim_dgemm(0, 0, 10 * ngl_i, ncs_i, ngs_i, 1.0,
+                                   k_sl, basis->dense_cs_grp, 0.0, t_work);
+                    if (rc != AIM_OK) goto fail;
+                    for (size_t p_idx = 0u; p_idx < 10u; ++p_idx) {
+                        a_cur[p_idx] = t_work + p_idx * ngl * ncs;
+                        b_cur[p_idx] = basis->dense_cl_grp;
+                        c_cur[p_idx] = cur_full ? (m_cur_all + p_idx * 16u * n2) : (c_tmp + p_idx * ncs * ncl);
+                    }
+                    rc = aim_dgemm_batch(1, 0, ncs_i, ncl_i, ngl_i, 10, 1.0, a_cur, b_cur, 0.0, c_cur);
+                    if (rc != AIM_OK) goto fail;
+                }
+            } else {
+                if (cur_small_gemm) {
+                    aim_4c_pair_gemm_nn(10 * ngs_i, ncl_i, ngl_i, k_sl, basis->dense_cl_grp, 0.0, t_work);
+                } else {
+                    rc = aim_dgemm(0, 0, 10 * ngs_i, ncl_i, ngl_i, 1.0,
+                                   k_sl, basis->dense_cl_grp, 0.0, t_work);
+                    if (rc != AIM_OK) goto fail;
+                    for (size_t p_idx = 0u; p_idx < 10u; ++p_idx) {
+                        a_cur[p_idx] = basis->dense_cs_grp;
+                        b_cur[p_idx] = t_work + p_idx * ngs * ncl;
+                        c_cur[p_idx] = cur_full ? (m_cur_all + p_idx * 16u * n2) : (c_tmp + p_idx * ncs * ncl);
+                    }
+                    rc = aim_dgemm_batch(1, 0, ncs_i, ncl_i, ngs_i, 10, 1.0, a_cur, b_cur, 0.0, c_cur);
+                    if (rc != AIM_OK) goto fail;
+                }
+            }
+            for (size_t p_idx = 0u; p_idx < 10u; ++p_idx) {
+                const size_t k = p_idx + 1u;
+                const double *m_cur = m_cur_all + p_idx * 16u * n2;
+                if (cur_small_gemm) {
+                    double *cp = cur_full ? m_work : c_tmp;
+                    if (use_k_ls) {
+                        aim_4c_pair_gemm_tn(ncs_i, ncl_i, ngl_i, t_work + p_idx * ngl * ncs,
+                                            basis->dense_cl_grp, 0.0, cp);
+                    } else {
+                        aim_4c_pair_gemm_tn(ncs_i, ncl_i, ngs_i, basis->dense_cs_grp,
+                                            t_work + p_idx * ngs * ncl, 0.0, cp);
+                    }
+                    if (!cur_full) {
+                        double *m_cur_one = m_work;
+                        memset(m_cur_one, 0, 16u * n2 * sizeof(double));
+                        for (size_t ia = 0u; ia < ncs; ++ia) {
+                            double *drow = m_cur_one + (size_t)ridx[ia] * n4;
+                            const double *srow = cp + ia * ncl;
+                            for (size_t ib = 0u; ib < ncl; ++ib)
+                                drow[(size_t)cidx[ib]] = srow[ib];
+                        }
+                    }
+                    m_cur = m_work;
+                } else if (!cur_full) {
+                    double *m_cur_one = m_work;
+                    memset(m_cur_one, 0, 16u * n2 * sizeof(double));
+                    const double *src = c_tmp + p_idx * ncs * ncl;
+                    for (size_t ia = 0u; ia < ncs; ++ia) {
+                        double *drow = m_cur_one + (size_t)ridx[ia] * n4;
+                        const double *srow = src + ia * ncl;
+                        for (size_t ib = 0u; ib < ncl; ++ib)
+                            drow[(size_t)cidx[ib]] = srow[ib];
+                    }
+                    m_cur = m_cur_one;
+                }
+                int n_hpair = 0, hp_axis[2] = {0, 0}, hp_raxis[2] = {0, 0};
+                if (k >= 5u) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        for (int r_axis = 0; r_axis < 3; ++r_axis) {
+                            if (hess_idx[r_axis][axis] == (int32_t)k && n_hpair < 2) {
+                                hp_axis[n_hpair] = axis;
+                                hp_raxis[n_hpair] = r_axis;
+                                ++n_hpair;
+                            }
+                        }
+                    }
+                }
+                for (size_t p = 0u; p < n; ++p) {
+                    const double *r0 = m_cur + (0u * n + p) * n4;
+                    const double *r1 = m_cur + (1u * n + p) * n4;
+                    const double *r2 = m_cur + (2u * n + p) * n4;
+                    const double *r3 = m_cur + (3u * n + p) * n4;
+                    if (k == 1u) {
+                        for (size_t q = 0u; q < n; ++q) {
+                            const double z00r = -(r0[0u * n + q] + r1[1u * n + q]);
+                            const double z00i = -(r0[1u * n + q] - r1[0u * n + q]);
+                            const double z01r = -(r0[2u * n + q] + r1[3u * n + q]);
+                            const double z01i = -(r0[3u * n + q] - r1[2u * n + q]);
+                            const double z10r = -(r2[0u * n + q] + r3[1u * n + q]);
+                            const double z10i = -(r2[1u * n + q] - r3[0u * n + q]);
+                            const double z11r = -(r2[2u * n + q] + r3[3u * n + q]);
+                            const double z11i = -(r2[3u * n + q] - r3[2u * n + q]);
+                            aim_4c_pair_add_sym_block(mat_pot + 0u * n2, n, p, q, z01r + z10r, z01i + z10i, 1.0);
+                            aim_4c_pair_add_sym_block(mat_pot + 1u * n2, n, p, q, z01i - z10i, -z01r + z10r, 1.0);
+                            aim_4c_pair_add_sym_block(mat_pot + 2u * n2, n, p, q, z00r - z11r, z00i - z11i, 1.0);
+                        }
+                    } else if (k == 2u) {
+                        for (size_t q = 0u; q < n; ++q) {
+                            const double z00r = -(r0[0u * n + q] + r1[1u * n + q]);
+                            const double z00i = -(r0[1u * n + q] - r1[0u * n + q]);
+                            const double z01r = -(r0[2u * n + q] + r1[3u * n + q]);
+                            const double z01i = -(r0[3u * n + q] - r1[2u * n + q]);
+                            const double z10r = -(r2[0u * n + q] + r3[1u * n + q]);
+                            const double z10i = -(r2[1u * n + q] - r3[0u * n + q]);
+                            const double z11r = -(r2[2u * n + q] + r3[3u * n + q]);
+                            const double z11i = -(r2[3u * n + q] - r3[2u * n + q]);
+                            aim_4c_pair_add_sym_block(mat_div, n, p, q, z01r + z10r, z01i + z10i, 1.0);
+                            aim_4c_pair_add_sym_block(mat_curl + 2u * n2, n, p, q, z01i - z10i, -z01r + z10r, 1.0);
+                            aim_4c_pair_add_sym_block(mat_curl + 1u * n2, n, p, q, z00r - z11r, z00i - z11i, -1.0);
+                        }
+                    } else if (k == 3u) {
+                        for (size_t q = 0u; q < n; ++q) {
+                            const double z00r = -(r0[0u * n + q] + r1[1u * n + q]);
+                            const double z00i = -(r0[1u * n + q] - r1[0u * n + q]);
+                            const double z01r = -(r0[2u * n + q] + r1[3u * n + q]);
+                            const double z01i = -(r0[3u * n + q] - r1[2u * n + q]);
+                            const double z10r = -(r2[0u * n + q] + r3[1u * n + q]);
+                            const double z10i = -(r2[1u * n + q] - r3[0u * n + q]);
+                            const double z11r = -(r2[2u * n + q] + r3[3u * n + q]);
+                            const double z11i = -(r2[3u * n + q] - r3[2u * n + q]);
+                            aim_4c_pair_add_sym_block(mat_curl + 2u * n2, n, p, q, z01r + z10r, z01i + z10i, -1.0);
+                            aim_4c_pair_add_sym_block(mat_div, n, p, q, z01i - z10i, -z01r + z10r, 1.0);
+                            aim_4c_pair_add_sym_block(mat_curl + 0u * n2, n, p, q, z00r - z11r, z00i - z11i, 1.0);
+                        }
+                    } else if (k == 4u) {
+                        for (size_t q = 0u; q < n; ++q) {
+                            const double z00r = -(r0[0u * n + q] + r1[1u * n + q]);
+                            const double z00i = -(r0[1u * n + q] - r1[0u * n + q]);
+                            const double z01r = -(r0[2u * n + q] + r1[3u * n + q]);
+                            const double z01i = -(r0[3u * n + q] - r1[2u * n + q]);
+                            const double z10r = -(r2[0u * n + q] + r3[1u * n + q]);
+                            const double z10i = -(r2[1u * n + q] - r3[0u * n + q]);
+                            const double z11r = -(r2[2u * n + q] + r3[3u * n + q]);
+                            const double z11i = -(r2[3u * n + q] - r3[2u * n + q]);
+                            aim_4c_pair_add_sym_block(mat_curl + 1u * n2, n, p, q, z01r + z10r, z01i + z10i, 1.0);
+                            aim_4c_pair_add_sym_block(mat_curl + 0u * n2, n, p, q, z01i - z10i, -z01r + z10r, -1.0);
+                            aim_4c_pair_add_sym_block(mat_div, n, p, q, z00r - z11r, z00i - z11i, 1.0);
+                        }
+                    } else {
+                        for (size_t q = 0u; q < n; ++q) {
+                            const double z00r = -(r0[0u * n + q] + r1[1u * n + q]);
+                            const double z00i = -(r0[1u * n + q] - r1[0u * n + q]);
+                            const double z01r = -(r0[2u * n + q] + r1[3u * n + q]);
+                            const double z01i = -(r0[3u * n + q] - r1[2u * n + q]);
+                            const double z10r = -(r2[0u * n + q] + r3[1u * n + q]);
+                            const double z10i = -(r2[1u * n + q] - r3[0u * n + q]);
+                            const double z11r = -(r2[2u * n + q] + r3[3u * n + q]);
+                            const double z11i = -(r2[3u * n + q] - r3[2u * n + q]);
+                            const double wr[3] = {z01r + z10r, z01i - z10i, z00r - z11r};
+                            const double wi[3] = {z01i + z10i, -z01r + z10r, z00i - z11i};
+                            for (int hi = 0; hi < n_hpair; ++hi) {
+                                const int axis = hp_axis[hi];
+                                const int r_axis = hp_raxis[hi];
+                                aim_4c_pair_add_sym_block(
+                                    mat_ret + (size_t)r_axis * n2, n, p, q, wr[axis], wi[axis], 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+        if (prim_val != prim_val_stack) free(prim_val);
+        if (!aim_all_finite((const double *)fields->values, 2u * count)) return AIM_ERR_RANGE;
+        for (size_t field = 0; field < (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT; ++field) {
+            const aim_4c_pair_complex *mat = fields->values + field * n2;
+            for (size_t p = 0; p < n; ++p) {
+                const aim_4c_pair_complex diag = mat[p * n + p];
+                const double scale = fmax(1.0, fmax(fabs(diag.re), fabs(diag.im)));
+                if (fabs(diag.im) > 256.0 * DBL_EPSILON * scale) return AIM_ERR_PARSE;
+            }
+        }
+        fields->density = d;
+        return AIM_OK;
+    }
+
+    static const int32_t alpha_row[3][4] = {
+        {3, 2, 1, 0},
+        {3, 2, 1, 0},
+        {2, 3, 0, 1}
+    };
+    static const int8_t alpha_factor_re[3][4] = {
+        {1, 1, 1, 1},
+        {0, 0, 0, 0},
+        {1, -1, 1, -1}
+    };
+    static const int8_t alpha_factor_im[3][4] = {
+        {0, 0, 0, 0},
+        {-1, 1, -1, 1},
+        {0, 0, 0, 0}
+    };
+    /* Contiguous double layout fitting inside 64 * n complex entries (128 * n doubles):
+     * rw_chg[(comp * n + q) * 10 + (0..4 re, 5..9 im)]
+     * rw_cur[(comp * n + q) * 22 + (0..10 re, 11..21 im)] */
+    double *rw_chg = (double *)fields->row_work;
+    double *rw_cur = rw_chg + 40u * n;
     for (int32_t mu = 0; mu < d->n_prims; ++mu) {
+        const uint8_t mask_mu = basis->prim_comp_mask ? basis->prim_comp_mask[mu] : 3u;
+        if (mask_mu == 0u) continue;
+        memset(fields->row_work, 0, row_count * sizeof(*fields->row_work));
+        int mu_chg_blk[2] = {0, 0};
+        int mu_cur_blk[2] = {0, 0};
+        const double pv_mu = prim_val[mu];
         for (int32_t nu = 0; nu < d->n_prims; ++nu) {
+            const uint8_t mask_nu = basis->prim_comp_mask ? basis->prim_comp_mask[nu] : 3u;
+            if (mask_nu == 0u) continue;
+            const int chg_l = (mask_mu & 1u) && (mask_nu & 1u);
+            const int chg_s = (mask_mu & 2u) && (mask_nu & 2u);
+            const int cur_l = (mask_mu & 2u) && (mask_nu & 1u);
+            const int cur_s = (mask_mu & 1u) && (mask_nu & 2u);
+            const int pair_has_charge = chg_l || chg_s;
+            const int pair_has_current = cur_l || cur_s;
+            if (!pair_has_charge && !pair_has_current) continue;
+
             aim_4c_pair_kernel kernel = {0};
-            const size_t pair = (size_t)mu * (size_t)d->n_prims + (size_t)nu;
+            const size_t pair = (size_t)mu * m + (size_t)nu;
             const aim_4c_pair_product *product = cache ? &cache->products[pair].product : NULL;
+            const double prod_val = pv_mu * prim_val[nu];
             if (radial_cache) {
                 aim_4c_pair_product direct_product;
                 if (!product) {
                     rc = aim_4c_pair_product_build(&d->terms[mu], &d->terms[nu], e, &direct_product);
-                    if (rc != AIM_OK) return rc;
+                    if (rc != AIM_OK) goto fail;
                     product = &direct_product;
                 }
-                const size_t lo = (size_t)(mu <= nu ? mu : nu);
-                const size_t hi = (size_t)(mu <= nu ? nu : mu);
-                const size_t radial_pair = aim_4c_pair_radial_index(lo, hi, m);
-                struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[radial_pair];
-                const size_t radial_c_count = aim_4c_pair_radial_tuv_count(product->lpair + 1);
-                const size_t radial_r_count = aim_4c_pair_radial_tuv_count(product->lpair + 2);
-                const int radial_layout_ok = entry->layout_lpair == product->lpair &&
-                    entry->radial_c_count == radial_c_count && entry->radial_r_count == radial_r_count &&
-                    entry->value_offset <= fields->radial_value_count &&
-                    radial_c_count <= fields->radial_value_count - entry->value_offset &&
-                    radial_r_count <= fields->radial_value_count - entry->value_offset - radial_c_count;
-                if (mu <= nu && radial_layout_ok) {
-                    double *radial_c = fields->radial_values + entry->value_offset;
-                    double *radial_r = radial_c + radial_c_count;
-                    entry->valid = 0;
-                    double T = 0.0;
-                    rc = aim_4c_pair_primitive_radial(product, xyz, radial_c, radial_r, &T);
-                    if (rc == AIM_OK) {
-                        aim_4c_pair_radial_signature_set(entry, product, T);
-                        entry->valid = 1;
-                    }
-                    if (rc == AIM_OK)
+                const int32_t slot = fields->radial_slot_map[pair];
+                if (slot >= 0 && (size_t)slot < fields->radial_pair_count) {
+                    struct aim_4c_pair_radial_entry *entry = &fields->radial_pairs[slot];
+                    const size_t radial_c_count = aim_4c_pair_radial_tuv_count(product->lpair + 1);
+                    const size_t radial_r_count = aim_4c_pair_radial_tuv_count(product->lpair + 2);
+                    const int radial_layout_ok = entry->layout_lpair == product->lpair &&
+                        entry->radial_c_count == radial_c_count && entry->radial_r_count == radial_r_count &&
+                        entry->value_offset <= fields->radial_value_count &&
+                        radial_c_count <= fields->radial_value_count - entry->value_offset &&
+                        radial_r_count <= fields->radial_value_count - entry->value_offset - radial_c_count;
+                    if (radial_layout_ok && !entry->valid) {
+                        double *radial_c = fields->radial_values + entry->value_offset;
+                        double *radial_r = radial_c + radial_c_count;
+                        double T = 0.0;
+                        rc = aim_4c_pair_primitive_radial(product, xyz, radial_c, radial_r, &T);
+                        if (rc == AIM_OK) {
+                            aim_4c_pair_radial_signature_set(entry, product, T);
+                            entry->valid = 1;
+                            rc = aim_4c_pair_primitive_kernel_apply(
+                                product, radial_c, radial_r, prod_val,
+                                pair_has_charge, pair_has_current, &kernel);
+                        }
+                    } else if (radial_layout_ok && aim_4c_pair_radial_signature_matches(entry, product)) {
+                        double *radial_c = fields->radial_values + entry->value_offset;
+                        double *radial_r = radial_c + radial_c_count;
                         rc = aim_4c_pair_primitive_kernel_apply(
-                            &d->terms[mu], &d->terms[nu], xyz, product, radial_c, radial_r, &kernel);
-                } else if (mu > nu && radial_layout_ok &&
-                           aim_4c_pair_radial_signature_matches(entry, product, xyz)) {
-                    double *radial_c = fields->radial_values + entry->value_offset;
-                    double *radial_r = radial_c + radial_c_count;
-                    rc = aim_4c_pair_primitive_kernel_apply(
-                        &d->terms[mu], &d->terms[nu], xyz, product, radial_c, radial_r, &kernel);
+                            product, radial_c, radial_r, prod_val,
+                            pair_has_charge, pair_has_current, &kernel);
+                    } else {
+                        rc = aim_4c_pair_primitive_kernel(
+                            &d->terms[mu], &d->terms[nu], xyz, e, product, prod_val,
+                            pair_has_charge, pair_has_current, &kernel);
+                    }
                 } else {
                     rc = aim_4c_pair_primitive_kernel(
-                        &d->terms[mu], &d->terms[nu], xyz, e, product, &kernel);
+                        &d->terms[mu], &d->terms[nu], xyz, e, product, prod_val,
+                        pair_has_charge, pair_has_current, &kernel);
                 }
             } else {
-                rc = aim_4c_pair_primitive_kernel(&d->terms[mu], &d->terms[nu], xyz, e, product, &kernel);
+                rc = aim_4c_pair_primitive_kernel(
+                    &d->terms[mu], &d->terms[nu], xyz, e, product, prod_val,
+                    pair_has_charge, pair_has_current, &kernel);
             }
-            if (rc != AIM_OK) return rc;
-            for (int32_t p = 0; p < d->n_active_spinors; ++p) {
-                for (int32_t q = 0; q < d->n_active_spinors; ++q) {
-                    const size_t pq = (size_t)p * n + (size_t)q;
-                    aim_4c_pair_weights direct;
-                    if (!cache) aim_4c_pair_weights_build(&coefficient_view, mu, nu, p, q, &direct);
-                    const aim_4c_pair_weights *weights = cache ? &cache->weights[pair * n2 + pq] : &direct;
-                    const aim_4c_pair_complex charge = weights->charge;
-                    const aim_4c_pair_complex *current = weights->current;
+            if (rc != AIM_OK) goto fail;
 
-                    const size_t charge_source = (size_t)AIM_4C_PAIR_TRANSITION_CHARGE_SOURCE * n2 + pq;
-                    const size_t charge_potential = (size_t)AIM_4C_PAIR_TRANSITION_CHARGE_POTENTIAL * n2 + pq;
-                    aim_4c_pair_transition_complex_kahan_add(charge, kernel.product_at_point,
-                        &fields->values[charge_source], &fields->correction[charge_source]);
-                    aim_4c_pair_transition_complex_kahan_add(charge, kernel.coulomb,
-                        &fields->values[charge_potential], &fields->correction[charge_potential]);
-                    for (int32_t axis = 0; axis < 3; ++axis) {
-                        const size_t electric = ((size_t)AIM_4C_PAIR_TRANSITION_ELECTRIC_X + (size_t)axis) * n2 + pq;
-                        aim_4c_pair_transition_complex_kahan_add(charge, -kernel.coulomb_source_derivative[axis],
-                            &fields->values[electric], &fields->correction[electric]);
-                        const size_t current_source = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X +
-                                                       (size_t)axis) * n2 + pq;
-                        const size_t current_potential = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X +
-                                                          (size_t)axis) * n2 + pq;
-                        aim_4c_pair_transition_complex_kahan_add(current[axis], kernel.product_at_point,
-                            &fields->values[current_source], &fields->correction[current_source]);
-                        aim_4c_pair_transition_complex_kahan_add(current[axis], kernel.coulomb,
-                            &fields->values[current_potential], &fields->correction[current_potential]);
-                    }
-                    for (int32_t axis = 0; axis < 3; ++axis) {
-                        const size_t curl = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + (size_t)axis) * n2 + pq;
-                        const aim_4c_pair_complex curl_value = {
-                            current[curl_first_component[axis]].re *
-                                kernel.coulomb_source_derivative[curl_first_derivative[axis]] -
-                                current[curl_second_component[axis]].re *
-                                kernel.coulomb_source_derivative[curl_second_derivative[axis]],
-                            current[curl_first_component[axis]].im *
-                                kernel.coulomb_source_derivative[curl_first_derivative[axis]] -
-                                current[curl_second_component[axis]].im *
-                                kernel.coulomb_source_derivative[curl_second_derivative[axis]]
-                        };
-                        aim_4c_pair_transition_complex_kahan_add(curl_value, 1.0,
-                            &fields->values[curl], &fields->correction[curl]);
-                        const size_t retardation = ((size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X +
-                                                    (size_t)axis) * n2 + pq;
-                        for (int32_t component = 0; component < 3; ++component) {
-                            aim_4c_pair_transition_complex_kahan_add(current[component],
-                                0.5 * kernel.distance_source_hessian[axis][component],
-                                &fields->values[retardation], &fields->correction[retardation]);
+            /* Stage 1: sparse vectorizable T_{mu,k,d,q} = sum_nu K_{mu,nu,k} C_{nu,d,q}. Runs
+             * identically on direct and prepared bases to preserve bitwise matrix parity. */
+            if (pair_has_charge) {
+                const double k_chg[5] = {
+                    kernel.product_at_point,
+                    kernel.coulomb,
+                    -kernel.coulomb_source_derivative[0],
+                    -kernel.coulomb_source_derivative[1],
+                    -kernel.coulomb_source_derivative[2]
+                };
+                if (chg_l) mu_chg_blk[0] = 1;
+                if (chg_s) mu_chg_blk[1] = 1;
+                const int32_t d_lo = chg_l ? 0 : 2;
+                const int32_t d_hi = chg_s ? 4 : 2;
+                for (int32_t comp = d_lo; comp < d_hi; ++comp) {
+                    const size_t ch = (size_t)nu * 4u + (size_t)comp;
+                    const size_t nz_beg = basis->chan_nz_off[ch];
+                    const size_t nz_end = basis->chan_nz_off[ch + 1u];
+                    double *comp_dst = rw_chg + (size_t)comp * n * 10u;
+                    for (size_t idx = nz_beg; idx < nz_end; ++idx) {
+                        const double cr = basis->chan_nz_re[idx];
+                        const double ci = basis->chan_nz_im[idx];
+                        double *dst = comp_dst + (size_t)basis->chan_nz_q[idx] * 10u;
+                        for (size_t k = 0u; k < 5u; ++k) {
+                            dst[k] += cr * k_chg[k];
+                            dst[5u + k] += ci * k_chg[k];
                         }
                     }
-                    const size_t divergence = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE * n2 + pq;
+                }
+            }
+            if (pair_has_current) {
+                const double k_cur[11] = {
+                    kernel.product_at_point,
+                    kernel.coulomb,
+                    kernel.coulomb_source_derivative[0],
+                    kernel.coulomb_source_derivative[1],
+                    kernel.coulomb_source_derivative[2],
+                    0.5 * kernel.distance_source_hessian[0][0],
+                    0.5 * kernel.distance_source_hessian[0][1],
+                    0.5 * kernel.distance_source_hessian[0][2],
+                    0.5 * kernel.distance_source_hessian[1][1],
+                    0.5 * kernel.distance_source_hessian[1][2],
+                    0.5 * kernel.distance_source_hessian[2][2]
+                };
+                if (cur_l) mu_cur_blk[0] = 1;
+                if (cur_s) mu_cur_blk[1] = 1;
+                const int32_t d_lo = cur_l ? 0 : 2;
+                const int32_t d_hi = cur_s ? 4 : 2;
+                for (int32_t comp = d_lo; comp < d_hi; ++comp) {
+                    const size_t ch = (size_t)nu * 4u + (size_t)comp;
+                    const size_t nz_beg = basis->chan_nz_off[ch];
+                    const size_t nz_end = basis->chan_nz_off[ch + 1u];
+                    double *comp_dst = rw_cur + (size_t)comp * n * 22u;
+                    for (size_t idx = nz_beg; idx < nz_end; ++idx) {
+                        const double cr = basis->chan_nz_re[idx];
+                        const double ci = basis->chan_nz_im[idx];
+                        double *dst = comp_dst + (size_t)basis->chan_nz_q[idx] * 22u;
+                        for (size_t k = 0u; k < 11u; ++k) {
+                            dst[k] += cr * k_cur[k];
+                            dst[11u + k] += ci * k_cur[k];
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Stage 2: sparse -conj(C_{mu,c,p}) (and alpha_axis) over upper triangle p <= q. */
+        if (mu_chg_blk[0] || mu_chg_blk[1]) {
+            for (int32_t comp = 0; comp < 4; ++comp) {
+                if (!mu_chg_blk[comp < 2 ? 0 : 1]) continue;
+                const size_t ch = (size_t)mu * 4u + (size_t)comp;
+                const size_t nz_beg = basis->chan_nz_off[ch];
+                const size_t nz_end = basis->chan_nz_off[ch + 1u];
+                const double *comp_src = rw_chg + (size_t)comp * n * 10u;
+                for (size_t idx = nz_beg; idx < nz_end; ++idx) {
+                    const int32_t p = basis->chan_nz_q[idx];
+                    const double lr = -basis->chan_nz_re[idx];
+                    const double li = basis->chan_nz_im[idx];
+                    const size_t prow = (size_t)p * n;
+                    for (int32_t q = p; q < d->n_active_spinors; ++q) {
+                        const double *src = comp_src + (size_t)q * 10u;
+                        const size_t pq = prow + (size_t)q;
+                        for (size_t k = 0u; k < 5u; ++k) {
+                            aim_4c_pair_complex *vk = &fields->values[k * n2 + pq];
+                            vk->re += lr * src[k] - li * src[5u + k];
+                            vk->im += lr * src[5u + k] + li * src[k];
+                        }
+                    }
+                }
+            }
+        }
+        if (mu_cur_blk[0] || mu_cur_blk[1]) {
+            for (int32_t comp = 0; comp < 4; ++comp) {
+                if (!mu_cur_blk[comp < 2 ? 1 : 0]) continue;
+                const size_t ch = (size_t)mu * 4u + (size_t)comp;
+                const size_t nz_beg = basis->chan_nz_off[ch];
+                const size_t nz_end = basis->chan_nz_off[ch + 1u];
+                for (size_t idx = nz_beg; idx < nz_end; ++idx) {
+                    const int32_t p = basis->chan_nz_q[idx];
+                    const double lr = -basis->chan_nz_re[idx];
+                    const double li = basis->chan_nz_im[idx];
+                    const size_t prow = (size_t)p * n;
                     for (int32_t axis = 0; axis < 3; ++axis) {
-                        aim_4c_pair_transition_complex_kahan_add(current[axis],
-                            kernel.coulomb_source_derivative[axis],
-                            &fields->values[divergence], &fields->correction[divergence]);
+                        const int32_t dcomp = alpha_row[axis][comp];
+                        const double ar = (double)alpha_factor_re[axis][comp];
+                        const double ai = (double)alpha_factor_im[axis][comp];
+                        const double acr = lr * ar - li * ai;
+                        const double aci = lr * ai + li * ar;
+                        const double *comp_src = rw_cur + (size_t)dcomp * n * 22u;
+                        const size_t f_src = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X + (size_t)axis) * n2 + prow;
+                        const size_t f_pot = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)axis) * n2 + prow;
+                        const size_t f_div = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE * n2 + prow;
+                        const size_t f_cx  = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X * n2 + prow;
+                        const size_t f_cy  = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + 1u) * n2 + prow;
+                        const size_t f_cz  = ((size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + 2u) * n2 + prow;
+                        const size_t f_r0  = (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X * n2 + prow;
+                        const size_t f_r1  = ((size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + 1u) * n2 + prow;
+                        const size_t f_r2  = ((size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + 2u) * n2 + prow;
+                        const size_t h0 = (size_t)hess_idx[0][axis];
+                        const size_t h1 = (size_t)hess_idx[1][axis];
+                        const size_t h2 = (size_t)hess_idx[2][axis];
+                        for (int32_t q = p; q < d->n_active_spinors; ++q) {
+                            const size_t qi = (size_t)q;
+                            const double *src = comp_src + qi * 22u;
+                            fields->values[f_src + qi].re += acr * src[0] - aci * src[11];
+                            fields->values[f_src + qi].im += acr * src[11] + aci * src[0];
+                            fields->values[f_pot + qi].re += acr * src[1] - aci * src[12];
+                            fields->values[f_pot + qi].im += acr * src[12] + aci * src[1];
+                            const double d0r = acr * src[2] - aci * src[13];
+                            const double d0i = acr * src[13] + aci * src[2];
+                            const double d1r = acr * src[3] - aci * src[14];
+                            const double d1i = acr * src[14] + aci * src[3];
+                            const double d2r = acr * src[4] - aci * src[15];
+                            const double d2i = acr * src[15] + aci * src[4];
+                            if (axis == 0) {
+                                fields->values[f_div + qi].re += d0r;
+                                fields->values[f_div + qi].im += d0i;
+                                fields->values[f_cy + qi].re += d2r;
+                                fields->values[f_cy + qi].im += d2i;
+                                fields->values[f_cz + qi].re -= d1r;
+                                fields->values[f_cz + qi].im -= d1i;
+                            } else if (axis == 1) {
+                                fields->values[f_div + qi].re += d1r;
+                                fields->values[f_div + qi].im += d1i;
+                                fields->values[f_cx + qi].re -= d2r;
+                                fields->values[f_cx + qi].im -= d2i;
+                                fields->values[f_cz + qi].re += d0r;
+                                fields->values[f_cz + qi].im += d0i;
+                            } else {
+                                fields->values[f_div + qi].re += d2r;
+                                fields->values[f_div + qi].im += d2i;
+                                fields->values[f_cx + qi].re += d1r;
+                                fields->values[f_cx + qi].im += d1i;
+                                fields->values[f_cy + qi].re -= d0r;
+                                fields->values[f_cy + qi].im -= d0i;
+                            }
+                            fields->values[f_r0 + qi].re += acr * src[h0] - aci * src[11u + h0];
+                            fields->values[f_r0 + qi].im += acr * src[11u + h0] + aci * src[h0];
+                            fields->values[f_r1 + qi].re += acr * src[h1] - aci * src[11u + h1];
+                            fields->values[f_r1 + qi].im += acr * src[11u + h1] + aci * src[h1];
+                            fields->values[f_r2 + qi].re += acr * src[h2] - aci * src[11u + h2];
+                            fields->values[f_r2 + qi].im += acr * src[11u + h2] + aci * src[h2];
+                        }
                     }
                 }
             }
         }
     }
+    if (prim_val != prim_val_stack) free(prim_val);
     for (size_t field = 0; field < (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT; ++field) {
-        rc = aim_4c_pair_transition_matrix_hermitian(fields->values + field * n2, n);
+        aim_4c_pair_complex *mat = fields->values + field * n2;
+        for (size_t p = 0; p < n; ++p) {
+            for (size_t q = p + 1u; q < n; ++q) {
+                const size_t pq = p * n + q;
+                const size_t qp = q * n + p;
+                mat[qp].re = mat[pq].re;
+                mat[qp].im = -mat[pq].im;
+            }
+        }
+        rc = aim_4c_pair_transition_matrix_hermitian(mat, n);
         if (rc != AIM_OK) return rc;
     }
     fields->density = d;
     return AIM_OK;
+
+fail:
+    if (prim_val != prim_val_stack) free(prim_val);
+    return rc;
 }
 
-static int32_t aim_4c_pair_transition_real_bilinear(
-    const aim_4c_bie_engine *eng, aim_4c_pair_complex *scratch,
-    const aim_4c_pair_complex *left,
-    const aim_4c_pair_complex *right,
-    double *value_out)
+static int32_t aim_4c_pair_contract_fast(
+    const aim_wfx_4c_density *d, const aim_4c_bie_engine *eng,
+    const aim_4c_pair_complex *values, const aim_4c_pair_complex *tilde,
+    const aim_4c_pair_complex *trace, size_t n,
+    size_t fa, size_t fb, int32_t sub_fb, double *value_out)
 {
-    if (!value_out) return AIM_ERR_ARG;
-    aim_4c_pair_complex result;
-    int32_t rc = aim_4c_pair_density_bilinear_work(eng, scratch, left, right, &result);
-    if (rc != AIM_OK) return rc;
-    const double tolerance = 512.0 * DBL_EPSILON * fmax(1.0, fabs(result.re));
+    const size_t n2 = n * n;
+    const aim_4c_pair_complex sum_left = trace[fa];
+    const aim_4c_pair_complex sum_right = (sub_fb >= 0)
+        ? aim_4c_pair_complex_sub(trace[fb], trace[(size_t)sub_fb])
+        : trace[fb];
+    const aim_4c_pair_complex *ta = tilde + fa * n2;
+    const aim_4c_pair_complex *tb = tilde + fb * n2;
+    const aim_4c_pair_complex *ts = (sub_fb >= 0) ? (tilde + (size_t)sub_fb * n2) : NULL;
+    double ex_re = 0.0, ex_im = 0.0;
+    if (ts) {
+        for (size_t s = 0u; s < n; ++s) {
+            const size_t srow = s * n;
+            for (size_t q = 0u; q < n; ++q) {
+                const aim_4c_pair_complex a = ta[srow + q];
+                const size_t qs = q * n + s;
+                const double br = tb[qs].re - ts[qs].re;
+                const double bi = tb[qs].im - ts[qs].im;
+                ex_re += a.re * br - a.im * bi;
+                ex_im += a.re * bi + a.im * br;
+            }
+        }
+    } else {
+        for (size_t s = 0u; s < n; ++s) {
+            const size_t srow = s * n;
+            for (size_t q = 0u; q < n; ++q) {
+                const aim_4c_pair_complex a = ta[srow + q];
+                const aim_4c_pair_complex b = tb[q * n + s];
+                ex_re += a.re * b.re - a.im * b.im;
+                ex_im += a.re * b.im + a.im * b.re;
+            }
+        }
+    }
+    aim_4c_pair_complex cumulant = {0.0, 0.0}, corr_cumulant = {0.0, 0.0};
+    if (eng->n_k2_nz > 0u) {
+        const aim_4c_pair_complex *ma = values + fa * n2;
+        const aim_4c_pair_complex *mb = values + fb * n2;
+        const aim_4c_pair_complex *ms = (sub_fb >= 0) ? (values + (size_t)sub_fb * n2) : NULL;
+        for (size_t nz = 0u; nz < eng->n_k2_nz; ++nz) {
+            const aim_4c_k2_nz *knz = &eng->k2_nz[nz];
+            const size_t p = (size_t)d->k2_act_spinors[knz->u];
+            const size_t q = (size_t)d->k2_act_spinors[knz->v];
+            const size_t r = (size_t)d->k2_act_spinors[knz->x];
+            const size_t s = (size_t)d->k2_act_spinors[knz->y];
+            const size_t rs = r * n + s;
+            const aim_4c_pair_complex rv = ms
+                ? aim_4c_pair_complex_sub(mb[rs], ms[rs])
+                : mb[rs];
+            const aim_4c_pair_complex kappa = {knz->lr, knz->li};
+            aim_4c_pair_bilinear_kahan_add(
+                aim_4c_pair_complex_mul(kappa, aim_4c_pair_complex_mul(ma[p * n + q], rv)),
+                &cumulant, &corr_cumulant);
+        }
+    }
+    const aim_4c_pair_complex exchange = {ex_re, ex_im};
+    const aim_4c_pair_complex result = aim_4c_pair_complex_add(
+        aim_4c_pair_complex_sub(aim_4c_pair_complex_mul(sum_left, sum_right), exchange), cumulant);
     if (!isfinite(result.re) || !isfinite(result.im)) return AIM_ERR_RANGE;
+    const double tolerance = 512.0 * DBL_EPSILON * fmax(1.0, fabs(result.re));
     if (fabs(result.im) > tolerance) return AIM_ERR_PARSE;
     *value_out = result.re;
     return AIM_OK;
 }
 
-static const aim_4c_pair_complex *aim_4c_pair_transition_matrix(
-    const aim_4c_pair_transition_fields *fields, size_t field, size_t n2)
-{
-    return fields->values + field * n2;
-}
-
-/* Apply the same signed C/G/R/B endpoint, field-volume, and Green-flux forms as the bounded
- * ordered-mode reference, but contract each complex transition-matrix product against Gamma
- * directly. The Breit endpoint and flux use w = u - ell directly, and its volume uses -|curl u|^2
- * so cancellation of the longitudinal pieces cannot erase the transverse contribution. */
-AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract(
+/* Apply the same signed C/G/R/B endpoint, field-volume, and optional Green-flux forms as the
+ * bounded ordered-mode reference using pre-contracted T_f = D^T M_f tables. The Breit endpoint
+ * and flux contract w = u - ell via sub_fb to avoid longitudinal cancellation. */
+AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract_ext(
     const aim_4c_bie_engine *eng, const aim_4c_pair_transition_fields *fields,
-    aim_4c_pair_field_result *out)
+    int need_flux, aim_4c_pair_field_result *out)
 {
     if (!eng || !eng->d || !fields || !out) return AIM_ERR_ARG;
     const aim_wfx_4c_density *d = eng->d;
     if (fields->density != d || fields->n_spinors <= 0 || fields->n_spinors != d->n_active_spinors ||
         !fields->values || !fields->correction) return AIM_ERR_ARG;
+    if (d->pair_unavailable || d->xc_tier == AIM_XC_UNAVAILABLE) return AIM_ERR_UNSUPPORTED;
+    if (d->n_active_spinors <= 0 || !isfinite(d->electron_count) || d->electron_count < 0.0 ||
+        !eng->d_dense_re || !eng->d_dense_im) return AIM_ERR_RANGE;
+    if ((d->has_active_2rdm && d->xc_tier != AIM_XC_EXACT_2RDM) ||
+        (!d->has_active_2rdm && d->xc_tier != AIM_XC_NONE && d->xc_tier != AIM_XC_HF_EXCHANGE))
+        return AIM_ERR_UNSUPPORTED;
+    if (!d->has_active_2rdm && d->xc_tier == AIM_XC_NONE && d->electron_count > 1.0 + 1e-12)
+        return AIM_ERR_UNSUPPORTED;
+
     const size_t n = (size_t)fields->n_spinors;
     if (n > SIZE_MAX / n) return AIM_ERR_RANGE;
     const size_t n2 = n * n;
     if (n2 > SIZE_MAX / (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT ||
         n2 * (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT > SIZE_MAX / sizeof(aim_4c_pair_complex))
         return AIM_ERR_RANGE;
-    /* The completed transition values no longer need their summation corrections. Reuse
-     * four of the worker's 18 n-by-n matrices for w = u - ell and D^T A. */
-    aim_4c_pair_complex *transverse = fields->correction;
-    aim_4c_pair_complex *scratch = transverse + 3u * n2;
-    const aim_4c_pair_complex *charge_source = aim_4c_pair_transition_matrix(
-        fields, AIM_4C_PAIR_TRANSITION_CHARGE_SOURCE, n2);
-    const aim_4c_pair_complex *charge_potential = aim_4c_pair_transition_matrix(
-        fields, AIM_4C_PAIR_TRANSITION_CHARGE_POTENTIAL, n2);
-    const aim_4c_pair_complex *electric[3];
-    const aim_4c_pair_complex *current_source[3];
-    const aim_4c_pair_complex *current_potential[3];
-    const aim_4c_pair_complex *current_curl[3];
-    const aim_4c_pair_complex *retardation[3];
-    for (int32_t axis = 0; axis < 3; ++axis) {
-        electric[axis] = aim_4c_pair_transition_matrix(fields,
-            (size_t)AIM_4C_PAIR_TRANSITION_ELECTRIC_X + (size_t)axis, n2);
-        current_source[axis] = aim_4c_pair_transition_matrix(fields,
-            (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X + (size_t)axis, n2);
-        current_potential[axis] = aim_4c_pair_transition_matrix(fields,
-            (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)axis, n2);
-        current_curl[axis] = aim_4c_pair_transition_matrix(fields,
-            (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + (size_t)axis, n2);
-        retardation[axis] = aim_4c_pair_transition_matrix(fields,
-            (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + (size_t)axis, n2);
-        for (size_t pq = 0; pq < n2; ++pq) {
-            transverse[(size_t)axis * n2 + pq].re = current_potential[axis][pq].re - retardation[axis][pq].re;
-            transverse[(size_t)axis * n2 + pq].im = current_potential[axis][pq].im - retardation[axis][pq].im;
+
+    if (d->has_active_2rdm) {
+        if (d->n_k2_act <= 0 || d->n_k2_act > (int32_t)UINT16_MAX + 1 ||
+            !d->k2_act_spinors || !d->k2_cum_re || !d->k2_cum_im ||
+            eng->n_k2_act != d->n_k2_act || (eng->n_k2_nz > 0u && !eng->k2_nz)) return AIM_ERR_PARSE;
+        for (int32_t u = 0; u < d->n_k2_act; ++u) {
+            const int32_t p = d->k2_act_spinors[u];
+            if (p < 0 || p >= d->n_active_spinors) return AIM_ERR_PARSE;
+            for (int32_t v = 0; v < u; ++v) {
+                if (d->k2_act_spinors[v] == p) return AIM_ERR_PARSE;
+            }
+        }
+        for (size_t nz = 0u; nz < eng->n_k2_nz; ++nz) {
+            const aim_4c_k2_nz *knz = &eng->k2_nz[nz];
+            if ((size_t)knz->u >= (size_t)d->n_k2_act || (size_t)knz->v >= (size_t)d->n_k2_act ||
+                (size_t)knz->x >= (size_t)d->n_k2_act || (size_t)knz->y >= (size_t)d->n_k2_act ||
+                !isfinite(knz->lr) || !isfinite(knz->li)) return AIM_ERR_PARSE;
+        }
+    } else if (d->n_k2_act != 0 || d->k2_act_spinors != NULL || d->k2_cum_re != NULL ||
+               d->k2_cum_im != NULL || eng->n_k2_act != 0 || eng->n_k2_nz != 0u || eng->k2_nz != NULL) {
+        return AIM_ERR_PARSE;
+    }
+
+    int d_is_identity = 1;
+    if (eng->d_checked) {
+        d_is_identity = (int)eng->d_is_identity;
+    } else {
+        for (size_t p = 0u; p < n; ++p) {
+            for (size_t q = 0u; q < n; ++q) {
+                const size_t pq = p * n + q;
+                const size_t qp = q * n + p;
+                const double dr = eng->d_dense_re[pq];
+                const double di = eng->d_dense_im[pq];
+                const double tr = eng->d_dense_re[qp];
+                const double ti = eng->d_dense_im[qp];
+                if (!isfinite(dr) || !isfinite(di) || !isfinite(tr) || !isfinite(ti)) return AIM_ERR_RANGE;
+                if (dr != (p == q ? 1.0 : 0.0) || di != 0.0) d_is_identity = 0;
+                const double scale = fmax(1.0, fmax(fmax(fabs(dr), fabs(di)), fmax(fabs(tr), fabs(ti))));
+                if (fabs(dr - tr) > 128.0 * DBL_EPSILON * scale ||
+                    fabs(di + ti) > 128.0 * DBL_EPSILON * scale) return AIM_ERR_PARSE;
+            }
         }
     }
-    const aim_4c_pair_complex *divergence = aim_4c_pair_transition_matrix(
-        fields, AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE, n2);
+    const size_t total_entries = (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT * n2;
+    if (!aim_all_finite((const double *)fields->values, 2u * total_entries)) return AIM_ERR_RANGE;
+
+    if (d->fixed_number_zero_pair || (!d->has_active_2rdm && d->xc_tier == AIM_XC_NONE &&
+                                     fabs(d->electron_count - 1.0) <= 1e-12)) {
+        memset(out, 0, sizeof(*out));
+        return AIM_OK;
+    }
+
+    /* Precompute tilde[f][s, q] = sum_p D[p, s] M_f[p, q] once across all 18 channels. */
+    const aim_4c_pair_complex *tilde;
+    if (d_is_identity) {
+        tilde = fields->values;
+    } else {
+        aim_4c_pair_complex *tilde_mut = fields->correction;
+        memset(tilde_mut, 0, total_entries * sizeof(*tilde_mut));
+        for (size_t p = 0u; p < n; ++p) {
+            const size_t prow = p * n;
+            for (size_t s = 0u; s < n; ++s) {
+                const size_t ps = prow + s;
+                const double dr = eng->d_dense_re[ps];
+                const double di = eng->d_dense_im[ps];
+                if (dr == 0.0 && di == 0.0) continue;
+                const size_t srow = s * n;
+                for (size_t f = 0u; f < (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT; ++f) {
+                    const aim_4c_pair_complex *mf = fields->values + f * n2 + prow;
+                    aim_4c_pair_complex *tf = tilde_mut + f * n2 + srow;
+                    for (size_t q = 0u; q < n; ++q) {
+                        tf[q].re += dr * mf[q].re - di * mf[q].im;
+                        tf[q].im += dr * mf[q].im + di * mf[q].re;
+                    }
+                }
+            }
+        }
+        tilde = tilde_mut;
+    }
+    aim_4c_pair_complex trace[AIM_4C_PAIR_TRANSITION_FIELD_COUNT];
+    for (size_t f = 0u; f < (size_t)AIM_4C_PAIR_TRANSITION_FIELD_COUNT; ++f) {
+        const aim_4c_pair_complex *tf = tilde + f * n2;
+        double tr = 0.0, ti = 0.0;
+        for (size_t s = 0u; s < n; ++s) {
+            tr += tf[s * n + s].re;
+            ti += tf[s * n + s].im;
+        }
+        trace[f].re = tr;
+        trace[f].im = ti;
+    }
+
+    const aim_4c_pair_complex *vals = fields->values;
     double totals[4][5] = {{0.0}};
     double corrections[4][5] = {{0.0}};
     double value = 0.0;
-    int32_t rc = aim_4c_pair_transition_real_bilinear(eng, scratch, charge_source, charge_potential, &value);
-    if (rc != AIM_OK) goto done;
+    int32_t rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n,
+        AIM_4C_PAIR_TRANSITION_CHARGE_SOURCE, AIM_4C_PAIR_TRANSITION_CHARGE_POTENTIAL, -1, &value);
+    if (rc != AIM_OK) goto contract_done;
     aim_4c_pair_mode_kahan_add(0.5 * value, &totals[0][0], &corrections[0][0]);
     for (int32_t axis = 0; axis < 3; ++axis) {
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, electric[axis], electric[axis], &value);
-        if (rc != AIM_OK) goto done;
+        const size_t e_f = (size_t)AIM_4C_PAIR_TRANSITION_ELECTRIC_X + (size_t)axis;
+        rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, e_f, e_f, -1, &value);
+        if (rc != AIM_OK) goto contract_done;
         aim_4c_pair_mode_kahan_add(value / (8.0 * AIM_PI), &totals[0][1], &corrections[0][1]);
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, charge_potential, electric[axis], &value);
-        if (rc != AIM_OK) goto done;
-        aim_4c_pair_mode_kahan_add(value, &totals[0][2 + axis], &corrections[0][2 + axis]);
+        if (need_flux) {
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n,
+                AIM_4C_PAIR_TRANSITION_CHARGE_POTENTIAL, e_f, -1, &value);
+            if (rc != AIM_OK) goto contract_done;
+            aim_4c_pair_mode_kahan_add(value, &totals[0][2 + axis], &corrections[0][2 + axis]);
+        }
     }
 
     double sum_gu = 0.0, corr_gu = 0.0;
@@ -140720,22 +148187,26 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract(
     double sum_sell = 0.0, corr_sell = 0.0;
     double sum_w = 0.0, corr_w = 0.0;
     for (int32_t axis = 0; axis < 3; ++axis) {
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_source[axis], current_potential[axis], &value);
-        if (rc != AIM_OK) goto done;
+        const size_t s_f = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_SOURCE_X + (size_t)axis;
+        const size_t u_f = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)axis;
+        const size_t c_f = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + (size_t)axis;
+        const size_t r_f = (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + (size_t)axis;
+        rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, s_f, u_f, -1, &value);
+        if (rc != AIM_OK) goto contract_done;
         aim_4c_pair_mode_kahan_add(value, &sum_gu, &corr_gu);
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[axis], current_curl[axis], &value);
-        if (rc != AIM_OK) goto done;
+        rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_f, c_f, -1, &value);
+        if (rc != AIM_OK) goto contract_done;
         aim_4c_pair_mode_kahan_add(value, &sum_bb, &corr_bb);
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_source[axis], retardation[axis], &value);
-        if (rc != AIM_OK) goto done;
+        rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, s_f, r_f, -1, &value);
+        if (rc != AIM_OK) goto contract_done;
         aim_4c_pair_mode_kahan_add(value, &sum_sell, &corr_sell);
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_source[axis],
-                                                   transverse + (size_t)axis * n2, &value);
-        if (rc != AIM_OK) goto done;
+        rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, s_f, u_f, (int32_t)r_f, &value);
+        if (rc != AIM_OK) goto contract_done;
         aim_4c_pair_mode_kahan_add(value, &sum_w, &corr_w);
     }
-    rc = aim_4c_pair_transition_real_bilinear(eng, scratch, divergence, divergence, &value);
-    if (rc != AIM_OK) goto done;
+    rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n,
+        AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE, AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE, -1, &value);
+    if (rc != AIM_OK) goto contract_done;
     const double div2 = value;
     aim_4c_pair_mode_kahan_add(-0.5 * sum_gu, &totals[1][0], &corrections[1][0]);
     aim_4c_pair_mode_kahan_add(-(sum_bb + div2) / (8.0 * AIM_PI), &totals[1][1], &corrections[1][1]);
@@ -140744,68 +148215,89 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract(
     aim_4c_pair_mode_kahan_add(-0.5 * sum_w, &totals[3][0], &corrections[3][0]);
     aim_4c_pair_mode_kahan_add(-sum_bb / (8.0 * AIM_PI), &totals[3][1], &corrections[3][1]);
 
-    for (int32_t axis = 0; axis < 3; ++axis) {
-        const int32_t y = (axis + 1) % 3;
-        const int32_t z = (axis + 2) % 3;
-        double g_cross_a = 0.0, g_cross_b = 0.0;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[z], current_potential[y], &g_cross_a);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[y], current_potential[z], &g_cross_b);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, divergence, current_potential[axis], &value);
-        if (rc != AIM_OK) goto done;
-        aim_4c_pair_mode_kahan_add(value + g_cross_a - g_cross_b,
-                                  &totals[1][2 + axis], &corrections[1][2 + axis]);
+    if (need_flux) {
+        const size_t div_f = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_DIVERGENCE;
+        for (int32_t axis = 0; axis < 3; ++axis) {
+            const int32_t y = (axis + 1) % 3;
+            const int32_t z = (axis + 2) % 3;
+            const size_t u_x = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)axis;
+            const size_t u_y = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)y;
+            const size_t u_z = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_POTENTIAL_X + (size_t)z;
+            const size_t r_x = (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + (size_t)axis;
+            const size_t r_y = (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + (size_t)y;
+            const size_t r_z = (size_t)AIM_4C_PAIR_TRANSITION_RETARDATION_X + (size_t)z;
+            const size_t c_y = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + (size_t)y;
+            const size_t c_z = (size_t)AIM_4C_PAIR_TRANSITION_CURRENT_CURL_X + (size_t)z;
+            double g_cross_a = 0.0, g_cross_b = 0.0;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_z, u_y, -1, &g_cross_a);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_y, u_z, -1, &g_cross_b);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, div_f, u_x, -1, &value);
+            if (rc != AIM_OK) goto contract_done;
+            aim_4c_pair_mode_kahan_add(value + g_cross_a - g_cross_b,
+                                      &totals[1][2 + axis], &corrections[1][2 + axis]);
 
-        double r_cross_a = 0.0, r_cross_b = 0.0;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[z], retardation[y], &r_cross_a);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[y], retardation[z], &r_cross_b);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, divergence, retardation[axis], &value);
-        if (rc != AIM_OK) goto done;
-        aim_4c_pair_mode_kahan_add(-value - r_cross_a + r_cross_b,
-                                  &totals[2][2 + axis], &corrections[2][2 + axis]);
+            double r_cross_a = 0.0, r_cross_b = 0.0;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_z, r_y, -1, &r_cross_a);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_y, r_z, -1, &r_cross_b);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, div_f, r_x, -1, &value);
+            if (rc != AIM_OK) goto contract_done;
+            aim_4c_pair_mode_kahan_add(-value - r_cross_a + r_cross_b,
+                                      &totals[2][2 + axis], &corrections[2][2 + axis]);
 
-        double b_cross_a = 0.0, b_cross_b = 0.0;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[z], transverse + (size_t)y * n2, &b_cross_a);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, current_curl[y], transverse + (size_t)z * n2, &b_cross_b);
-        if (rc != AIM_OK) goto done;
-        rc = aim_4c_pair_transition_real_bilinear(eng, scratch, divergence, transverse + (size_t)axis * n2, &value);
-        if (rc != AIM_OK) goto done;
-        aim_4c_pair_mode_kahan_add(value + b_cross_a - b_cross_b,
-                                  &totals[3][2 + axis], &corrections[3][2 + axis]);
+            double b_cross_a = 0.0, b_cross_b = 0.0;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_z, u_y, (int32_t)r_y, &b_cross_a);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, c_y, u_z, (int32_t)r_z, &b_cross_b);
+            if (rc != AIM_OK) goto contract_done;
+            rc = aim_4c_pair_contract_fast(d, eng, vals, tilde, trace, n, div_f, u_x, (int32_t)r_x, &value);
+            if (rc != AIM_OK) goto contract_done;
+            aim_4c_pair_mode_kahan_add(value + b_cross_a - b_cross_b,
+                                      &totals[3][2 + axis], &corrections[3][2 + axis]);
+        }
     }
 
     for (int32_t channel = 0; channel < 4; ++channel) {
         for (int32_t component = 0; component < 5; ++component) {
-            if (!isfinite(totals[channel][component])) { rc = AIM_ERR_RANGE; goto done; }
+            if (!isfinite(totals[channel][component])) {
+                rc = AIM_ERR_RANGE;
+                goto contract_done;
+            }
         }
     }
-    {
-        aim_4c_pair_field_result result;
-        memset(&result, 0, sizeof(result));
-        result.coulomb.endpoint = totals[0][0];
-        result.coulomb.volume = totals[0][1];
-        result.gaunt.endpoint = totals[1][0];
-        result.gaunt.volume = totals[1][1];
-        result.retardation.endpoint = totals[2][0];
-        result.retardation.volume = totals[2][1];
-        result.breit.endpoint = totals[3][0];
-        result.breit.volume = totals[3][1];
-        for (int32_t axis = 0; axis < 3; ++axis) {
-            result.coulomb.flux[axis] = totals[0][2 + axis];
-            result.gaunt.flux[axis] = totals[1][2 + axis];
-            result.retardation.flux[axis] = totals[2][2 + axis];
-            result.breit.flux[axis] = totals[3][2 + axis];
-        }
-        *out = result;
+    aim_4c_pair_field_result result;
+    memset(&result, 0, sizeof(result));
+    result.coulomb.endpoint = totals[0][0];
+    result.coulomb.volume = totals[0][1];
+    result.gaunt.endpoint = totals[1][0];
+    result.gaunt.volume = totals[1][1];
+    result.retardation.endpoint = totals[2][0];
+    result.retardation.volume = totals[2][1];
+    result.breit.endpoint = totals[3][0];
+    result.breit.volume = totals[3][1];
+    for (int32_t axis = 0; axis < 3; ++axis) {
+        result.coulomb.flux[axis] = totals[0][2 + axis];
+        result.gaunt.flux[axis] = totals[1][2 + axis];
+        result.retardation.flux[axis] = totals[2][2 + axis];
+        result.breit.flux[axis] = totals[3][2 + axis];
     }
+    *out = result;
     rc = AIM_OK;
 
-done:
+contract_done:
+    if (!d_is_identity)
+        memset(fields->correction, 0, total_entries * sizeof(*fields->correction));
     return rc;
+}
+
+AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_4c_pair_transition_field_contract(
+    const aim_4c_bie_engine *eng, const aim_4c_pair_transition_fields *fields,
+    aim_4c_pair_field_result *out)
+{
+    return aim_4c_pair_transition_field_contract_ext(eng, fields, 1, out);
 }
 
 /* ==================== END src/aim_wfx_4c_pair_modes.c ==================== */
@@ -140970,14 +148462,27 @@ static int32_t aim_4c_allspace_onebody_expectation(
     const size_t n = (size_t)plan->density->n_active_spinors;
     if (n == 0u || n > SIZE_MAX / n) return AIM_ERR_RANGE;
     double real = 0.0, real_c = 0.0, imag = 0.0, imag_c = 0.0;
-    for (size_t pq = 0; pq < n * n; ++pq) {
-        const double dr = plan->engine.d_dense_re[pq];
-        const double di = plan->engine.d_dense_im[pq];
-        const double mr = matrix[pq].re;
-        const double mi = matrix[pq].im;
-        if (!isfinite(dr) || !isfinite(di) || !isfinite(mr) || !isfinite(mi)) return AIM_ERR_RANGE;
-        aim_4c_allspace_kahan_add(dr * mr - di * mi, &real, &real_c);
-        aim_4c_allspace_kahan_add(dr * mi + di * mr, &imag, &imag_c);
+    if (plan->engine.d_checked && plan->engine.d_is_identity) {
+        for (size_t p = 0u; p < n; ++p) {
+            const size_t pp = p * n + p;
+            const double mr = matrix[pp].re;
+            const double mi = matrix[pp].im;
+            if (!isfinite(mr) || !isfinite(mi)) return AIM_ERR_RANGE;
+            aim_4c_allspace_kahan_add(mr, &real, &real_c);
+            aim_4c_allspace_kahan_add(mi, &imag, &imag_c);
+        }
+    } else {
+        for (size_t pq = 0; pq < n * n; ++pq) {
+            const double dr = plan->engine.d_dense_re[pq];
+            const double di = plan->engine.d_dense_im[pq];
+            if (!isfinite(dr) || !isfinite(di)) return AIM_ERR_RANGE;
+            if (dr == 0.0 && di == 0.0) continue;
+            const double mr = matrix[pq].re;
+            const double mi = matrix[pq].im;
+            if (!isfinite(mr) || !isfinite(mi)) return AIM_ERR_RANGE;
+            aim_4c_allspace_kahan_add(dr * mr - di * mi, &real, &real_c);
+            aim_4c_allspace_kahan_add(dr * mi + di * mr, &imag, &imag_c);
+        }
     }
     if (!isfinite(real) || !isfinite(imag)) return AIM_ERR_RANGE;
     if (fabs(imag) > 512.0 * DBL_EPSILON * fmax(1.0, fabs(real))) return AIM_ERR_PARSE;
@@ -140992,14 +148497,19 @@ AIM_INTERNAL int32_t aim_4c_field_point(
     if (!plan || !plan->density || !work || work->plan != plan || !xyz || !values) return AIM_ERR_ARG;
     const aim_wfx_4c_density *density = plan->density;
     double rho = NAN, kinetic = NAN, kinetic_unused = NAN;
-    int32_t rc = plan->source.eval(plan->source.user, xyz, 0, work->source_scratch, &rho, NULL, NULL);
-    if (rc != AIM_OK) return rc;
-    rc = plan->kinetic_eval((void *)density, xyz, work->kinetic_scratch, &kinetic, &kinetic_unused);
+    int32_t rc = AIM_OK;
+    if (!aim_wfx_4c_try_eval_with_kinetic(&plan->source, plan->kinetic_eval, (void *)density,
+                                          xyz, 0, work->kinetic_scratch,
+                                          &rho, NULL, NULL, &kinetic, &kinetic_unused, &rc)) {
+        rc = plan->source.eval(plan->source.user, xyz, 0, work->source_scratch, &rho, NULL, NULL);
+        if (rc == AIM_OK)
+            rc = plan->kinetic_eval((void *)density, xyz, work->kinetic_scratch, &kinetic, &kinetic_unused);
+    }
     if (rc != AIM_OK) return rc;
     rc = aim_4c_pair_transition_fields_at(density, &plan->basis, xyz, &work->fields);
     if (rc != AIM_OK) return rc;
     aim_4c_pair_field_result pair;
-    rc = aim_4c_pair_transition_field_contract(&plan->engine, &work->fields, &pair);
+    rc = aim_4c_pair_transition_field_contract_ext(&plan->engine, &work->fields, 0, &pair);
     if (rc != AIM_OK) return rc;
 
     const size_t n = (size_t)density->n_active_spinors;
@@ -141942,7 +149452,8 @@ static void aim_4c_regional_field_params(aim_ctx *ctx, aim_basin_field *field)
 /* Physical coordinates, fitted capture balls, and the completed topology.  No
  * minimum/maximum of a model fit is substituted for a listed J0 attractor. */
 static int32_t aim_4c_regional_attractors(
-    const aim_cp *cps, const aim_cp_search_report *search, double *xyz, double *cap)
+    const aim_wfx_4c_density *density, const aim_cp *cps, const aim_cp_search_report *search,
+    double *xyz, double *cap)
 {
     int32_t n = 0;
     for (int32_t k = 0; k < search->n_written; ++k) {
@@ -141968,7 +149479,47 @@ static int32_t aim_4c_regional_attractors(
             if (!(r2 > 1e-12) || !isfinite(r2)) return AIM_ERR_CONVERGE;
             nearest = fmin(nearest, sqrt(r2));
         }
-        cap[a] = fmin(0.04, 0.12 * nearest);
+        cap[a] = fmin(0.28, 0.25 * nearest);
+        if (density && density->atom_xyz) {
+            int32_t own_atom = -1;
+            double best_own = 0.35 * 0.35;
+            for (int32_t c = 0; c < density->n_atoms; ++c) {
+                double r2 = 0.0;
+                for (int32_t q = 0; q < 3; ++q) {
+                    const double x = xyz[3u * (size_t)a + (size_t)q] -
+                                     density->atom_xyz[3u * (size_t)c + (size_t)q];
+                    r2 += x * x;
+                }
+                if (!isfinite(r2)) return AIM_ERR_CONVERGE;
+                if (r2 > best_own) continue;
+                int closest_attr = 1;
+                for (int32_t b = 0; b < n; ++b) {
+                    if (b == a) continue;
+                    double b2 = 0.0;
+                    for (int32_t q = 0; q < 3; ++q) {
+                        const double x = xyz[3u * (size_t)b + (size_t)q] -
+                                         density->atom_xyz[3u * (size_t)c + (size_t)q];
+                        b2 += x * x;
+                    }
+                    if (!(r2 < b2)) { closest_attr = 0; break; }
+                }
+                if (closest_attr) {
+                    best_own = r2;
+                    own_atom = c;
+                }
+            }
+            for (int32_t c = 0; c < density->n_atoms; ++c) {
+                if (c == own_atom) continue;
+                double r2 = 0.0;
+                for (int32_t q = 0; q < 3; ++q) {
+                    const double x = xyz[3u * (size_t)a + (size_t)q] -
+                                     density->atom_xyz[3u * (size_t)c + (size_t)q];
+                    r2 += x * x;
+                }
+                if (!isfinite(r2)) return AIM_ERR_CONVERGE;
+                if (r2 > 1e-6) cap[a] = fmin(cap[a], 0.18 * sqrt(r2));
+            }
+        }
         /* Keep the trial ball away from the listed non-attractor critical
          * points as well, particularly the saddle of a close pitchfork. */
         for (int32_t b = 0; b < search->n_written; ++b) {
@@ -141980,7 +149531,7 @@ static int32_t aim_4c_regional_attractors(
                 r2 += x * x;
             }
             if (!(r2 > 0.0) || !isfinite(r2)) return AIM_ERR_CONVERGE;
-            cap[a] = fmin(cap[a], 0.1 * sqrt(r2));
+            cap[a] = fmin(cap[a], 0.38 * sqrt(r2));
         }
         if (!(cap[a] > 0.0) || !isfinite(cap[a])) return AIM_ERR_CONVERGE;
     }
@@ -142010,7 +149561,7 @@ static double aim_4c_regional_length_unit(const aim_basin_field *field)
 static int32_t aim_4c_regional_fit_capture(const aim_basin_field *field, double *cap, double unit)
 {
     for (int32_t k = 0; k < field->n_attr; ++k) {
-        cap[k] = fmin(cap[k], 0.04 * unit);
+        cap[k] = fmin(cap[k], 0.28 * unit);
         if (!(cap[k] >= 1e-5 * unit)) return AIM_ERR_CONVERGE;
     }
     if (unit >= 1.0) return aim_basin_fit_capture(field, cap);
@@ -142223,6 +149774,57 @@ static int32_t aim_4c_regional_prepare_fold_mode(
         aim_sym_site_wedge_free(&wedge);
         return 1;
     }
+    if (allow_mirror && wedge.n_fold_phi == 1 && !wedge.mirror_phi && wedge.mirror_z) {
+        double n_mir[3] = {wedge.frame[6], wedge.frame[7], wedge.frame[8]};
+        const double n_norm = aim_hypot3(n_mir[0], n_mir[1], n_mir[2]);
+        if (n_norm > 0.5) {
+            for (int q = 0; q < 3; ++q) n_mir[q] /= n_norm;
+            double best_d2 = DBL_MAX;
+            double v[3] = {0.0, 0.0, 0.0};
+            for (int32_t b = 0; b < field->n_attr; ++b) {
+                if (b == field->target) continue;
+                const double dx = field->attr_xyz[3 * b + 0] - origin->center[0];
+                const double dy = field->attr_xyz[3 * b + 1] - origin->center[1];
+                const double dz = field->attr_xyz[3 * b + 2] - origin->center[2];
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > 1e-12 && d2 < best_d2) {
+                    const double dot = dx * n_mir[0] + dy * n_mir[1] + dz * n_mir[2];
+                    const double px = dx - dot * n_mir[0];
+                    const double py = dy - dot * n_mir[1];
+                    const double pz = dz - dot * n_mir[2];
+                    if (aim_hypot3(px, py, pz) > 1e-6) {
+                        best_d2 = d2;
+                        v[0] = px; v[1] = py; v[2] = pz;
+                    }
+                }
+            }
+            if (best_d2 == DBL_MAX) {
+                const double dot = wedge.frame[0] * n_mir[0] + wedge.frame[1] * n_mir[1] +
+                                   wedge.frame[2] * n_mir[2];
+                v[0] = wedge.frame[0] - dot * n_mir[0];
+                v[1] = wedge.frame[1] - dot * n_mir[1];
+                v[2] = wedge.frame[2] - dot * n_mir[2];
+            }
+            const double p_norm = aim_hypot3(v[0], v[1], v[2]);
+            if (p_norm > 1e-6) {
+                const double pole_cs[3] = {v[0] / p_norm, v[1] / p_norm, v[2] / p_norm};
+                const double e2_cs[3] = {n_mir[0], n_mir[1], n_mir[2]};
+                const double e1_cs[3] = {
+                    e2_cs[1] * pole_cs[2] - e2_cs[2] * pole_cs[1],
+                    e2_cs[2] * pole_cs[0] - e2_cs[0] * pole_cs[2],
+                    e2_cs[0] * pole_cs[1] - e2_cs[1] * pole_cs[0]
+                };
+                memcpy(&wedge.frame[0], e1_cs, sizeof(e1_cs));
+                memcpy(&wedge.frame[3], e2_cs, sizeof(e2_cs));
+                memcpy(&wedge.frame[6], pole_cs, sizeof(pole_cs));
+                wedge.mirror_phi = 1;
+                wedge.mirror_z = 0;
+                wedge.has_wedge_sector = 1;
+                wedge.phi_min = 0.0;
+                wedge.phi_max = AIM_PI;
+            }
+        }
+    }
     const double *e1 = &wedge.frame[0], *e2 = &wedge.frame[3], *pole = &wedge.frame[6];
     const int32_t use_phi_mirror = allow_mirror && wedge.mirror_phi;
     if (use_phi_mirror) {
@@ -142350,6 +149952,72 @@ static int32_t aim_4c_regional_prepare_fold(
     return aim_4c_regional_prepare_fold_mode(group, field, sampler, channels, 0);
 }
 
+static int32_t aim_4c_regional_extract_mirrors(
+    const aim_sym_group *group, double normals_out[32][3])
+{
+    if (!group || group->n_ops < 2 || !group->ops || !normals_out) return 0;
+    int32_t n_mirror = 0;
+    for (int32_t k = 0; k < group->n_ops && n_mirror < 32; ++k) {
+        const aim_sym_op *op = &group->ops[k];
+        if (!(op->det < 0.0)) continue;
+        const double t2 = op->t[0] * op->t[0] + op->t[1] * op->t[1] + op->t[2] * op->t[2];
+        if (!isfinite(t2) || t2 > 1e-20) continue;
+        const double *R = op->R;
+        int sym_ok = 1;
+        for (int i = 0; i < 3 && sym_ok; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                if (!isfinite(R[3 * i + j]) || fabs(R[3 * i + j] - R[3 * j + i]) > 1e-8) {
+                    sym_ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!sym_ok) continue;
+        const double trace = R[0] + R[4] + R[8];
+        if (fabs(trace - 1.0) > 1e-7) continue;
+        double P[9];
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                P[3 * i + j] = 0.5 * ((i == j ? 1.0 : 0.0) - R[3 * i + j]);
+            }
+        }
+        double proj_err = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double sq = 0.0;
+                for (int q = 0; q < 3; ++q) sq += P[3 * i + q] * P[3 * q + j];
+                proj_err += (sq - P[3 * i + j]) * (sq - P[3 * i + j]);
+            }
+        }
+        if (!isfinite(proj_err) || sqrt(proj_err) > 1e-7) continue;
+        int best_col = 0;
+        double best_n2 = 0.0;
+        for (int j = 0; j < 3; ++j) {
+            const double n2 = P[j] * P[j] + P[3 + j] * P[3 + j] + P[6 + j] * P[6 + j];
+            if (n2 > best_n2) { best_n2 = n2; best_col = j; }
+        }
+        if (!(best_n2 > 1e-12)) continue;
+        const double inv_n = 1.0 / sqrt(best_n2);
+        const double n[3] = {
+            P[best_col] * inv_n,
+            P[3 + best_col] * inv_n,
+            P[6 + best_col] * inv_n
+        };
+        int dup = 0;
+        for (int32_t m = 0; m < n_mirror; ++m) {
+            const double dot = n[0] * normals_out[m][0] + n[1] * normals_out[m][1] + n[2] * normals_out[m][2];
+            if (fabs(dot) > 1.0 - 1e-8) { dup = 1; break; }
+        }
+        if (!dup) {
+            normals_out[n_mirror][0] = n[0];
+            normals_out[n_mirror][1] = n[1];
+            normals_out[n_mirror][2] = n[2];
+            ++n_mirror;
+        }
+    }
+    return n_mirror;
+}
+
 static void aim_4c_regional_set_atom(
     aim_atom_result *atom, const aim_h5_4c_field_region *field)
 {
@@ -142466,6 +150134,8 @@ static int32_t aim_4c_regional_integrate_one(
         const aim_atom_result *ray_origin = &result->atoms[origins[i]];
         memcpy(field.origin, ray_origin->center, sizeof(field.origin));
         field.origin_Z = ray_origin->atom_index >= 0 ? plan->density->atomic_Z[ray_origin->atom_index] : 0.0;
+        field.origin_zeta = (ray_origin->atom_index >= 0 && plan->density->nuclear_zeta)
+            ? plan->density->nuclear_zeta[ray_origin->atom_index] : 0.0;
         aim_4c_regional_profile_stage(profile_enabled, profile_started_ns, &profile_stage_ns,
                                       "origin-fold-begin", AIM_OK, row, target, origins[i]);
         const int32_t fold = aim_4c_regional_prepare_fold(group, &field, &sampler, &channels);
@@ -142672,6 +150342,50 @@ static int32_t aim_4c_regional_sum(
     return AIM_OK;
 }
 
+typedef struct aim_4c_guide_user {
+    const aim_density_source *src;
+} aim_4c_guide_user;
+
+static void aim_4c_guide_log_density(
+    const void *user, const double x[3], double *scratch, double *ln_rho, double g[3])
+{
+    const aim_4c_guide_user *u = (const aim_4c_guide_user *)user;
+    aim_basin_stats_add(AIM_STAT_GUIDE_CALLS, 1);
+    double rho = 0.0, grad[3] = {0.0, 0.0, 0.0};
+    const int32_t st = u->src->eval(u->src->user, x, 1, scratch, &rho, grad, NULL);
+    if (st != AIM_OK || !(rho > 0.0) || !isfinite(rho) || !aim_all_finite(grad, 3)) {
+        *ln_rho = -1e300;
+        g[0] = g[1] = g[2] = 0.0;
+        return;
+    }
+    *ln_rho = log(rho);
+    for (int q = 0; q < 3; ++q) g[q] = grad[q] / rho;
+}
+
+static int32_t aim_4c_guide_log_hessian(
+    const void *user, const double x[3], double *scratch, double H[9])
+{
+    const aim_4c_guide_user *u = (const aim_4c_guide_user *)user;
+    aim_basin_stats_add(AIM_STAT_GUIDE_CALLS, 1);
+    double rho = 0.0, grad[3], hess[9];
+    const int32_t rc = u->src->eval(u->src->user, x, 2, scratch, &rho, grad, hess);
+    if (rc != AIM_OK) return rc;
+    if (!(rho > 1e-300) || !isfinite(rho) || !aim_all_finite(grad, 3) || !aim_all_finite(hess, 9))
+        return AIM_ERR_RANGE;
+    for (int i = 0; i < 3; ++i) {
+        const double gi = grad[i] / rho;
+        for (int j = 0; j < 3; ++j) H[3 * i + j] = hess[3 * i + j] / rho - gi * (grad[j] / rho);
+    }
+    return aim_all_finite(H, 9) ? AIM_OK : AIM_ERR_RANGE;
+}
+
+static double aim_4c_guide_density(const void *user, const double x[3], double *scratch)
+{
+    const aim_4c_guide_user *u = (const aim_4c_guide_user *)user;
+    double rho = 0.0;
+    return u->src->eval(u->src->user, x, 0, scratch, &rho, NULL, NULL) == AIM_OK && isfinite(rho) ? rho : 0.0;
+}
+
 AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_wfx_4c_bie_regional_field(
     aim_ctx *ctx, const aim_wfx_4c_density *density, const aim_cp *cps,
     const aim_cp_search_report *search, uint32_t operator_flag,
@@ -142701,6 +150415,10 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_wfx_4c_bie_regional_field(
     aim_sym_group group = {0};
     aim_sym_orbits orbits = {0};
     double *attr_xyz = NULL, *cap = NULL;
+    double *guide_att_xyz = NULL, *guide_att_cap = NULL;
+    aim_4c_guide_user guide_user = {0};
+    aim_basin_field guide_field = {0};
+    double mirror_normals[32][3];
     int32_t *rows = NULL, *rep = NULL, *operations = NULL;
     int32_t rc = aim_4c_field_plan_init(&plan, density);
     aim_4c_regional_profile_stage(profile_enabled, profile_started_ns, &profile_stage_ns,
@@ -142717,7 +150435,7 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_wfx_4c_bie_regional_field(
         rc = AIM_ERR_NOMEM;
         goto done;
     }
-    rc = aim_4c_regional_attractors(cps, search, attr_xyz, cap);
+    rc = aim_4c_regional_attractors(density, cps, search, attr_xyz, cap);
     aim_4c_regional_profile_stage(profile_enabled, profile_started_ns, &profile_stage_ns,
                                   "attractors-ready", rc, -1, -1, -1);
     if (rc != AIM_OK) goto done;
@@ -142797,6 +150515,14 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_wfx_4c_bie_regional_field(
                 aim_sym_state_note_text(ctx, "4c canonical adaptive fields",
                     "Independent basin cubature for origins or operator fields failing the partner sentinel");
         }
+        if (group.n_ops > 1) {
+            const int32_t n_mirror = aim_4c_regional_extract_mirrors(&group, mirror_normals);
+            if (n_mirror > 0) {
+                field.n_mirror = n_mirror;
+                field.mirror_normals = &mirror_normals[0][0];
+                field.mirror_point = group.com;
+            }
+        }
     } else if (aim_sym_mode(ctx) == AIM_SYM_MODE_AUTO && state && state->kind == AIM_SYM_KIND_4C &&
                state->object == density && state->used.n_ops > 1) {
         aim_sym_state_note_text(ctx, "4c canonical adaptive fields",
@@ -142804,6 +150530,91 @@ AIM_INTERNAL AIM_MAYBE_UNUSED int32_t aim_wfx_4c_bie_regional_field(
     }
     aim_4c_regional_profile_stage(profile_enabled, profile_started_ns, &profile_stage_ns,
                                   "symmetry-ready", AIM_OK, -1, -1, -1);
+    if (ctx->has_guide && nattr > 0) {
+        guide_user.src = &ctx->guide;
+        if (ctx->guide.n_scratch > field.n_scratch) field.n_scratch = ctx->guide.n_scratch;
+        guide_field = field;
+        guide_field.guide = NULL;
+        guide_field.phi_fold = 0;
+        guide_field.symmetry_certified = 0;
+        guide_field.user = &guide_user;
+        guide_field.log_density = aim_4c_guide_log_density;
+        guide_field.log_hessian = aim_4c_guide_log_hessian;
+        guide_field.density = aim_4c_guide_density;
+        guide_field.sample = NULL;
+        int guide_ok = 1;
+        guide_att_xyz = (double *)malloc(3u * (size_t)nattr * sizeof(double));
+        guide_att_cap = (double *)malloc((size_t)nattr * sizeof(double));
+        double *g_scr = (double *)malloc((size_t)(ctx->guide.n_scratch > 0 ? ctx->guide.n_scratch : 1) * sizeof(double));
+        if (!guide_att_xyz || !guide_att_cap || !g_scr) {
+            guide_ok = 0;
+        } else {
+            const double leash = 0.15 * unit;
+            for (int32_t a = 0; a < nattr && guide_ok; ++a) {
+                const double *orig_a = &attr_xyz[3 * a];
+                const double rho_check = aim_4c_guide_density(&guide_user, orig_a, g_scr);
+                if (!(rho_check > 0.0) || !isfinite(rho_check)) {
+                    guide_ok = 0;
+                    break;
+                }
+                double cur[3] = {orig_a[0], orig_a[1], orig_a[2]};
+                double ln0 = -1e300, gg[3] = {0.0, 0.0, 0.0};
+                aim_4c_guide_log_density(&guide_user, cur, g_scr, &ln0, gg);
+                double step_h = 0.25 * leash;
+                if (step_h > 0.015 * unit) step_h = 0.015 * unit;
+                for (int it = 0; it < 30; ++it) {
+                    const double gn = aim_hypot3(gg[0], gg[1], gg[2]);
+                    if (!(gn > 1e-12) || step_h < 1e-5 * unit) break;
+                    const double cand[3] = {
+                        cur[0] + step_h * (gg[0] / gn),
+                        cur[1] + step_h * (gg[1] / gn),
+                        cur[2] + step_h * (gg[2] / gn)
+                    };
+                    const double sx = cand[0] - orig_a[0];
+                    const double sy = cand[1] - orig_a[1];
+                    const double sz = cand[2] - orig_a[2];
+                    if (sx * sx + sy * sy + sz * sz > leash * leash) {
+                        step_h *= 0.5;
+                        continue;
+                    }
+                    double lnc = -1e300, gc[3] = {0.0, 0.0, 0.0};
+                    aim_4c_guide_log_density(&guide_user, cand, g_scr, &lnc, gc);
+                    if (isfinite(lnc) && lnc > ln0) {
+                        cur[0] = cand[0]; cur[1] = cand[1]; cur[2] = cand[2];
+                        ln0 = lnc;
+                        gg[0] = gc[0]; gg[1] = gc[1]; gg[2] = gc[2];
+                    } else {
+                        step_h *= 0.5;
+                    }
+                }
+                guide_att_xyz[3 * a + 0] = cur[0];
+                guide_att_xyz[3 * a + 1] = cur[1];
+                guide_att_xyz[3 * a + 2] = cur[2];
+            }
+            if (guide_ok) {
+                for (int32_t a = 0; a < nattr; ++a) {
+                    double min_nn = 1e30;
+                    for (int32_t b = 0; b < nattr; ++b) {
+                        if (b == a) continue;
+                        const double dx = guide_att_xyz[3 * a + 0] - guide_att_xyz[3 * b + 0];
+                        const double dy = guide_att_xyz[3 * a + 1] - guide_att_xyz[3 * b + 1];
+                        const double dz = guide_att_xyz[3 * a + 2] - guide_att_xyz[3 * b + 2];
+                        const double d = sqrt(dx * dx + dy * dy + dz * dz);
+                        if (d < min_nn) min_nn = d;
+                    }
+                    double r_cap = (nattr > 1) ? (0.12 * min_nn) : (0.04 * unit);
+                    if (r_cap > 0.04 * unit) r_cap = 0.04 * unit;
+                    if (r_cap < 0.008 * unit) r_cap = 0.008 * unit;
+                    if (cap[a] > 0.0 && cap[a] < r_cap) r_cap = cap[a];
+                    guide_att_cap[a] = r_cap;
+                }
+                guide_field.attr_xyz = guide_att_xyz;
+                guide_field.attr_cap = guide_att_cap;
+                field.guide = &guide_field;
+            }
+        }
+        free(g_scr);
+    }
     /* Budget all physical regions, including correlated symmetry copies. */
     for (int32_t k = 0; k < nattr; ++k) {
         if (rep[k] != k) continue;
@@ -142843,6 +150654,8 @@ done:
     aim_4c_field_workspace_free(&symmetry_workspace);
     aim_sym_orbits_free(&orbits);
     aim_sym_group_free(&group);
+    free(guide_att_xyz);
+    free(guide_att_cap);
     free(attr_xyz);
     free(cap);
     free(rows);
