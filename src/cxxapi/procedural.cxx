@@ -562,7 +562,9 @@ namespace ChronusQ {
               realtimeSCF->initialize(0);
               realtimeSCF->run(emPert);
 #if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
-              aim::autoExportSingleSlater(*ss, emPert, inFileName, true, tdSCFOptions.tMax,
+              // The frame after the last step is the density propagated to tMax, in the field of that time.
+              EMPerturbation finalFramePert = tdPert->getPert(tdSCFOptions.tMax);
+              aim::autoExportSingleSlater(*ss, finalFramePert, inFileName, true, tdSCFOptions.tMax,
                                           static_cast<int32_t>(tdSCFOptions.maxSteps));
 #endif
             }

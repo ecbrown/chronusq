@@ -749,6 +749,29 @@ static int write_two_electron_approximations(hid_t g_sys, const cq_aimh5_data *d
          h5_put_str_arr(g, "method", count, METHOD_WIDTH, methods) &&
          h5_put_str_arr(g, "auxiliary_basis", count, AUXILIARY_BASIS_WIDTH, auxiliaryBases) &&
          h5_put_i32_arr(g, "robust", 1, dn, d->two_electron_approximation_robust);
+    /* AUX_KIND, AUX_COUNT and THRESHOLD of each record, when the exporter knows them */
+    if (ok && (d->two_electron_approximation_auxiliary_kinds ||
+               d->two_electron_approximation_auxiliary_counts || d->two_electron_approximation_thresholds)) {
+        enum { AUXILIARY_KIND_WIDTH = 32 };
+        char *kinds = count <= SIZE_MAX / AUXILIARY_KIND_WIDTH ? (char *)calloc(count, AUXILIARY_KIND_WIDTH) : NULL;
+        int32_t *counts = (int32_t *)malloc(count * sizeof(int32_t));
+        double *thresholds = (double *)malloc(count * sizeof(double));
+        ok = kinds && counts && thresholds;
+        for (int32_t k = 0; ok && k < n; ++k) {
+            const size_t i = (size_t)k;
+            counts[i] = d->two_electron_approximation_auxiliary_counts ? d->two_electron_approximation_auxiliary_counts[k] : -1;
+            thresholds[i] = d->two_electron_approximation_thresholds ? d->two_electron_approximation_thresholds[k] : -1.0;
+            ok = counts[i] >= -1 && isfinite(thresholds[i]) &&
+                 copy_approximation_field(kinds + i * AUXILIARY_KIND_WIDTH, AUXILIARY_KIND_WIDTH,
+                     d->two_electron_approximation_auxiliary_kinds ? d->two_electron_approximation_auxiliary_kinds[k] : NULL);
+        }
+        ok = ok && h5_put_str_arr(g, "aux_kind", count, AUXILIARY_KIND_WIDTH, kinds) &&
+             h5_put_i32_arr(g, "aux_count", 1, dn, counts) &&
+             h5_put_f64_arr(g, "threshold", 1, dn, thresholds);
+        free(kinds);
+        free(counts);
+        free(thresholds);
+    }
     H5Gclose(g);
     free(components);
     free(methods);
@@ -921,6 +944,8 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
         if (ok && d->native_4c_operator_metadata && d->native_4c_operator_metadata[0])
             ok = h5_put_str_scalar(g_sys, "native_4c_operator_metadata",
                                    d->native_4c_operator_metadata);
+        if (ok && d->one_electron_operator && d->one_electron_operator[0])
+            ok = h5_put_str_scalar(g_sys, "one_electron_operator", d->one_electron_operator);
         if (ok)
             ok = h5_put_str_scalar(g_sys, "aim_extended_wfx_version", "AIM-WFX-3.0  ChronusQ");
         if (ok && d->is_spinor)

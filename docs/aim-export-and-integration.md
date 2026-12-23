@@ -156,12 +156,53 @@ or one-body integration does not make the pair density exact.
   ExchCXX builtin backend that have no libxc number (the screened and
   long-range-corrected exchange kernels of CAM-B3LYP, HSE06, LC-wPBE, LRC-wPBE)
   are written with number 0 and their ExchCXX name.
-  RI/Cholesky states record their runtime two-electron approximation in
-  `<AIM Two-Electron Approximation>`. A Hartree-Fock RI/Cholesky state withholds its
-  exact native energy manifest. A Kohn-Sham RI/Cholesky state exports its manifest and
-  its functional record: `two_electron` (Coulomb plus exact exchange) is evaluated with
-  the approximated integrals, and the declared approximation keeps that term unresolved
-  in the audit instead of failing it.
+  A Kohn-Sham RI/Cholesky state exports its manifest and its functional record:
+  `two_electron` (Coulomb plus exact exchange) is evaluated with the approximated
+  integrals, and the declared approximation keeps that term unresolved in the audit
+  instead of failing it. A Hartree-Fock RI/Cholesky state is described in the next
+  bullet.
+- **RI/Cholesky and density-fitted states (one and two components, Hartree-Fock
+  and Kohn-Sham):** The export carries the native energy manifest of the energy
+  the approximated integrals gave, and the declaration of the approximation:
+  the method (`DF`, or the Cholesky algorithm, `CD_DYNAMIC_ALL`, ...), the
+  auxiliary basis (`NONE` for Cholesky), `AUX_KIND` (`PAIR_PRODUCTS` for the pivot pair
+  functions of a Cholesky decomposition, `SHELLS` for an auxiliary basis),
+  `AUX_COUNT` (the auxiliary functions kept) and, for a Cholesky decomposition,
+  its `THRESHOLD`. The manifest holds the terms ChronusQ added up
+  (`nuclear_repulsion`, `one_electron`, `two_electron`, `exchange_correlation`
+  and the field terms); the `two_electron` term is not re-evaluated with exact
+  integrals, which would be the energy of another Hamiltonian. The exact-minus-
+  approximated difference is measured by AIM, with its own exact integrals and
+  the exported density, and stays one unpartitioned molecular line. The
+  four-component integral lists (`(LL|SS)`, `(SS|SS)` with RI) of a
+  Hartree-Fock state keep the manifest withheld, as do the roots of a
+  correlated calculation on an RI/Cholesky reference.
+- **X2C one-electron operator (two components):** `X2CTYPE=ONEE` is exported
+  with its operator named in `<AIM One-Electron Operator>` (`DECOUPLING` `FULL`,
+  `ALH`, `ALU`, `DLH` or `DLU`; `GLOBAL_PICTURE_CHANGE`; the `SPIN_ORBIT_SCREENING`
+  of SNSO; the nuclear charge model; the speed of light), because the `2C-X2C`
+  label covers operators that differ, and the native energy manifest is
+  written. AIM does not evaluate this one-electron operator: it names the
+  variant, leaves `one_electron` unresolved and compares the repulsion of the
+  nuclei. The mean-field `X2CTYPE=FOCK`, a spin-free operator, and the X2C
+  operator of a one-component reference are not declared and keep the manifest
+  withheld, with the reason on standard error.
+- **Real-time frames (one component):** A frame is exported with the energy of
+  its own density: the exporter re-forms the Fock matrix of the density it
+  writes and evaluates the energy with the field of the frame's time (the
+  single-slater object otherwise carries the energy of its last Fock build,
+  which is the previous step's for the frame after the last step), and, when
+  the export is active (`CHRONUSQ_AIM_EXPORT_DIR` is set), the driver puts the
+  density of the step back before a Magnus2 step's trial density is read as
+  the frame's. The propagation itself is not changed: the energies and dipoles
+  of a run are bit-identical with and without the export. A restricted frame is written as the natural
+  orbitals of its complex density (the imaginary part, the induced current,
+  is in their complex coefficients), with the occupations of that density; a
+  frame whose occupied natural orbitals are not at 2 is not a determinant and
+  carries no pair density. The manifest of a frame has the state `TD_FRAME_<step>`
+  and the terms of the energy of that density, including the field terms. The
+  energy cannot be recomputed under MPI, where the manifest and the state
+  energy of a frame are withheld.
 
 ## Optional in-process AIM route
 

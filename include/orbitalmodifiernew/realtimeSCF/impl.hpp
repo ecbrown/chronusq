@@ -39,6 +39,7 @@
 #include <util/timer.hpp>
 #include <unsupported/Eigen/MatrixFunctions>
 #include <algorithm>
+#include <cstdlib>
 
 
 namespace ChronusQ {
@@ -215,6 +216,16 @@ void RealTimeSCF<singleSlaterT,MatsT,IntsT>::run(EMPerturbation &perturbation) {
     if( printLevel > 0 and (MPIRank(this->mpiComm) == 0) ) printIteration();
 
     doPropagation(onePDMSquareOrthoSave, startMMUTStep, finalMMUTStep);
+
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+    // The frame exported below is the density of this step's time. A propagation that forms a Fock matrix
+    // from a trial density (Magnus2 at the ends of an MMUT run, RK4) leaves that density in the single-slater
+    // object: put the density of this step, which onePDMSquareOrtho holds, back before the frame is read.
+    if (std::getenv("CHRONUSQ_AIM_EXPORT_DIR")) {
+      this->ortho2aoDen(this->onePDMSquareOrtho);
+      this->singleSlaterSystem.setOnePDMAO(this->onePDMSquareAO.data());
+    }
+#endif
 
     this->saveState(currentPerturbation); // Save the current energy, dipole, and propagated density every iSave steps
     this->saveCube(); // Output Cube

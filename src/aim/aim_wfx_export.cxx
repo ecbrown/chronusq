@@ -1490,22 +1490,41 @@ void populateTwoCompChargeNaturalOrbitals(
  * SingleSlater::computeEnergy (one-body, many-body and nuclear-repulsion energies), the
  * Kohn-Sham exchange-correlation energy, the applied-field dipole term of QuantumBase::computeEnergy
  * and, when built in, the D3 dispersion energy. The manifest is withheld unless these terms add up
- * to the total energy ChronusQ reports. A Hartree-Fock state with RI/Cholesky integrals is withheld: an
- * exact-integral evaluation cannot reproduce its energy. A Kohn-Sham state with RI/Cholesky integrals
- * (kohnSham) keeps its manifest, because <AIM Two-Electron Approximation> declares the approximation, which
- * leaves the two-electron term unresolved in the audit instead of failing it. */
+ * to the total energy ChronusQ reports. A state with RI/Cholesky integrals keeps its manifest when it is an SCF
+ * state of one or two components (scfApproximationDeclared, set by scfEnergyManifest) or a Kohn-Sham state
+ * (kohnSham), because <AIM Two-Electron Approximation> declares the approximation, which leaves the
+ * two-electron term unresolved in the audit instead of failing it. It is withheld for a four-component
+ * Hartree-Fock state (the (LL|SS) and (SS|SS) classes are approximated separately) and for the root of a
+ * correlated calculation (its callers): an exact-integral evaluation cannot reproduce their energy. A
+ * time-dependent frame has the instantaneous energy of its density (frameEnergyReason). */
 template <typename MatsT, typename IntsT>
 std::string nativeEnergyWithholdReason(
     const SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta,
-    bool kohnSham = false) {
-  if (meta.isTDFrame) return "time-dependent frame: the energy is not stationary";
+    bool kohnSham = false, const std::string &frameEnergyReason = {}, bool scfApproximationDeclared = false) {
+  /* A time-dependent frame has the instantaneous energy of its density, which is well defined without
+   * being stationary: it is described when it was recomputed at the exported density, whose natural
+   * orbitals (complex: the imaginary part of the density is the induced current) the one-component
+   * export carries exactly. */
+  if (meta.isTDFrame) {
+    if (!frameEnergyReason.empty()) return "time-dependent frame: " + frameEnergyReason;
+    if (ss.nC != 1)
+      return "time-dependent frame of a two- or four-component state: its spinor orbitals do not carry the complex density of the frame";
+  }
   if (!meta.sourceCalculationCompleted) return "source calculation was not asserted complete";
-  if (!kohnSham && ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI))
+  /* One tensor serves the Coulomb and the exchange contraction of an RI/Cholesky SCF state, and the declaration
+   * says so: AIM then compares the terms it evaluates and names the approximated one. */
+  if (!kohnSham && ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI) &&
+      (ss.nC == 4 || !scfApproximationDeclared))
     return "RI/Cholesky two-electron integrals: an exact-integral evaluation cannot reproduce the energy";
   if (ss.fockBuilder) {
     const auto &hamiltonian = ss.fockBuilder->hamiltonianOptions_;
-    const std::string oneElectron = nonStandardOneElectronOperator(hamiltonian);
-    if (!oneElectron.empty()) return oneElectron + ": not a kinetic plus nuclear-attraction operator";
+    const std::string oneElectron = nonStandardOneElectronOperator(hamiltonian, snap.oneElectronOperator.present);
+    if (!oneElectron.empty()) {
+      std::string why = oneElectron + ": not a kinetic plus nuclear-attraction operator";
+      if (hamiltonian.x2cType != X2C_TYPE::OFF && !snap.oneElectronOperator.withheldReason.empty())
+        why += " (" + snap.oneElectronOperator.withheldReason + ")";
+      return why;
+    }
     /* X2CTYPE=SPINFREE of a four-component reference leaves x2cType at OFF (the parser resets it
      * for every four-component reference), so only the one-electron flags show the spin-free
      * operator. Its one-electron energy is not that of the Dirac operator a consumer evaluates. */
@@ -1521,11 +1540,13 @@ std::string nativeEnergyWithholdReason(
 
 template <typename MatsT, typename IntsT>
 NativeEnergyManifest scfEnergyManifest(
-    SingleSlater<MatsT, IntsT> &ss, WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+    SingleSlater<MatsT, IntsT> &ss, WavefunctionSnapshot &snap, const ExportMetadata &meta,
+    const std::string &frameEnergyReason = {}) {
   recordTwoElectronApproximationProvenance<IntsT>(
       snap, ss.aoints_ ? ss.aoints_->TPI : nullptr);
   NativeEnergyManifest m;
-  m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta, dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss) != nullptr);
+  m.withheldReason = nativeEnergyWithholdReason(
+      ss, snap, meta, dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss) != nullptr, frameEnergyReason, true);
   if (!m.withheldReason.empty()) return m;
   double xc = 0.0;
   if (auto *ks = dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss)) xc = ks->XCEnergy;
@@ -1541,7 +1562,36 @@ NativeEnergyManifest scfEnergyManifest(
 #ifdef CQ_HAS_D3
   if (ss.d3Utils) parts.push_back({"dispersion_d3", ss.d3Utils->result().energy});
 #endif
-  return makeNativeEnergyManifest("SCF", parts, ss.getTotalEnergy());
+  return makeNativeEnergyManifest(
+      meta.isTDFrame ? "TD_FRAME_" + std::to_string(meta.timeStepIndex) : std::string("SCF"),
+      parts, ss.getTotalEnergy());
+}
+
+/* The energy a time-dependent frame is exported with is the energy of the density it is exported with.
+ * The single-slater object carries the energy of its last Fock build, which is not that density's: the
+ * frame written after the last step has the density propagated to the end of it and the energy of the
+ * step before. Re-form the Fock matrix of the density the object holds and evaluate the energy as the
+ * real-time driver does at a step (the same Fock build and the same field of the frame's time).
+ * Returns why the energy was not recomputed, or an empty string. */
+template <typename MatsT, typename IntsT>
+std::string recomputeFrameEnergy(SingleSlater<MatsT, IntsT> &ss, const EMPerturbation &pert) {
+  if (MPISize(ss.comm) > 1)
+    return "the energy cannot be recomputed at the exported density in an MPI run";
+  if (!ss.onePDM || !ss.fockBuilder || !ss.coreH || !ss.aoints_)
+    return "the density, the Fock builder or the core Hamiltonian needed to recompute the energy is not available";
+  try {
+    EMPerturbation frameField = pert;
+    ss.formFock(frameField, false);
+    ss.computeEnergy(frameField);
+#ifdef CQ_HAS_D3
+    if (ss.d3Utils) ss.totalEnergy += ss.d3Utils->result().energy;
+#endif
+  } catch (...) {
+    return "the energy at the exported density could not be evaluated";
+  }
+  if (!std::isfinite(ss.getTotalEnergy()) || !std::isfinite(ss.OBEnergy) || !std::isfinite(ss.MBEnergy))
+    return "the energy at the exported density is not finite";
+  return {};
 }
 
 /* The exchange-correlation functional of a converged Kohn-Sham state (<AIM Exchange-Correlation Functional
@@ -1830,6 +1880,8 @@ void fillSpinorComponents(
 constexpr double kDensityOnlyScalarElectronTolerance = 1.0e-3;  // |sum(occupations) - N|, scalar layout
 constexpr double kDensityOnlySpinorElectronTolerance = 1.0e-8;  // relative, spinor layout (1-RDM trace)
 constexpr double kDensityOnlyOccupationFloor = 1.0e-12;
+constexpr double kFrameElectronTolerance = 1.0e-8;     // relative, electrons held by the density of a time-dependent frame
+constexpr double kFrameOccupationTolerance = 1.0e-8;   // |occupation - 2|, an occupied natural orbital of a determinant
 
 template <typename MatsT, typename IntsT>
 inline MatsT densityScalar(const IntsT &x) {
@@ -2109,6 +2161,24 @@ void populateSingleSlaterTyped(
 
   fillGeometryAndFields(snap, ss, pert, finiteNuc, meta);
 
+  /* The X2C one-electron operator, named by what the SCF used (a label cannot tell the variants apart). */
+  if (hopts.x2cType != X2C_TYPE::OFF)
+    snap.oneElectronOperator =
+        describeX2COneElectronOperator(hopts, static_cast<int>(ss.nC), snap.nuclearChargeModel, snap.speedOfLightAU);
+
+  /* The electronic subsystem of a multicomponent state is exported through this function too, and its frame is not the
+   * state's: its Fock matrix needs the other species, and the manifest of the state is withheld (below). Its frames
+   * are exported as they were, and so are the frames of a two- or four-component state, whose spinor orbitals are not
+   * the natural orbitals of the density of the frame. */
+  const bool neoSubsystem = ss.fockBuilder && dynamic_cast<NEOFockBase<MatsT, IntsT> *>(ss.fockBuilder.get()) != nullptr;
+  const bool exactFrame = meta.isTDFrame && !neoSubsystem && ss.nC == 1;
+
+  /* A time-dependent frame is described by the energy of the density it is exported with. */
+  std::string frameEnergyReason;
+  if (exactFrame) frameEnergyReason = recomputeFrameEnergy(ss, pert);
+  const double stateEnergy = frameEnergyReason.empty() ? ss.getTotalEnergy()
+                                                       : std::numeric_limits<double>::quiet_NaN();
+
   const UnfoldedBasisData ubasis = unfoldBasis(ss.molecule(), ss.basisSet(), ss.nC == 4);
   snap.largePrims = ubasis.largePrims;
   snap.smallPrims = ubasis.smallPrims;
@@ -2160,7 +2230,65 @@ void populateSingleSlaterTyped(
       }
     };
 
-    if (ss.iCS) {
+    if (ss.iCS && exactFrame) {
+      /* The density of a frame is complex Hermitian: the induced current is its imaginary part, and it enters
+       * the exchange energy. The orbitals of the frame are therefore the natural orbitals of that density,
+       * complex, with its occupations: they carry the whole of it (a determinant that the propagation keeps has
+       * its occupied natural orbitals at 2), where the orbitals of the initial state with the diagonal of the
+       * density in them carry only a part of it. */
+      auto withholdFrame = [&snap](const std::string &why) {
+        snap.basisExportValid = false;
+        std::fprintf(stderr, "[AIM] time-dependent frame not exported (natural orbitals unavailable): %s\n",
+                     why.c_str());
+      };
+      std::vector<MatsT> metric;
+      std::string why;
+      if (!ubasis.valid || NB == 0u || nPrimL <= 0 || !ss.onePDM || ss.onePDM->S().dimension() != NB ||
+          !buildOrbitalMetric(ss, metric)) {
+        withholdFrame("the unrolled basis, the AO density or the orbital metric is not available");
+      } else {
+        const auto &Ds = ss.onePDM->S();
+        std::vector<MatsT> total(NB * NB);
+        for (size_t nu = 0; nu < NB; ++nu)
+          for (size_t mu = 0; mu < NB; ++mu) total[mu + nu * NB] = Ds(mu, nu);
+        DensityNaturalOrbitals<MatsT> no;
+        if (!makeDensityNaturalOrbitals<MatsT>(NB, metric, total, 2.0, no, &why)) {
+          withholdFrame(why);
+        } else if (std::abs(no.trace - static_cast<double>(snap.nElectrons)) >
+                   kFrameElectronTolerance * std::max(1.0, static_cast<double>(snap.nElectrons))) {
+          char text[192];
+          std::snprintf(text, sizeof(text), "the density holds %.12f electrons and the molecule has %d",
+                        no.trace, static_cast<int>(snap.nElectrons));
+          withholdFrame(text);
+        } else {
+          size_t keep = 0;
+          while (keep < no.occupations.size() && no.occupations[keep] > kDensityOnlyOccupationFloor) ++keep;
+          if (keep == 0u) {
+            withholdFrame("the density holds no occupied natural orbital");
+          } else {
+            snap.nMO = static_cast<int32_t>(keep);
+            snap.nExtMO = static_cast<int32_t>(NB);
+            snap.moOcc.assign(no.occupations.begin(), no.occupations.begin() + static_cast<std::ptrdiff_t>(keep));
+            snap.moEnergies.clear();
+            snap.moSpin.assign(keep, "Alpha and Beta");
+            snap.moPrimRe.assign(keep * static_cast<size_t>(nPrimL), 0.0);
+            snap.moPrimIm.clear();
+            if (snap.isComplex) snap.moPrimIm.assign(keep * static_cast<size_t>(nPrimL), 0.0);
+            for (size_t k = 0; k < keep; ++k)
+              for (const auto &map : ubasis.aoToLarge) {
+                const MatsT c = no.coefficients[static_cast<size_t>(map.aoIdx) + k * NB];
+                snap.moPrimRe[k * static_cast<size_t>(nPrimL) + map.primIdx] += reVal(c) * map.weight;
+                if (snap.isComplex)
+                  snap.moPrimIm[k * static_cast<size_t>(nPrimL) + map.primIdx] += imVal(c) * map.weight;
+              }
+            /* A determinant has every occupation 0 or 2. The propagation of a determinant keeps it one, and
+             * a density that has stopped being one is no determinant: its pair density is not established. */
+            for (size_t k = 0; k < keep; ++k)
+              if (std::abs(no.occupations[k] - 2.0) > kFrameOccupationTolerance) snap.pairUnavailable = true;
+          }
+        }
+      }
+    } else if (ss.iCS) {
       appendMOBlock(0, ss.mo[0], ss.eps1, useMO, 2.0, "Alpha and Beta");
       bool fullRHFOrbitalMapValid = rhfDeterminant && ubasis.valid && NB > 0u && nPrimL > 0 &&
           NB <= std::numeric_limits<size_t>::max() / static_cast<size_t>(nPrimL);
@@ -2297,8 +2425,8 @@ void populateSingleSlaterTyped(
       appendMOBlock(nA, ss.mo[1], ss.eps2, nB, 1.0, "Beta");
     }
     clearIfZero(snap.moPrimIm);
-    appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
-    snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
+    appendPrimaryStateIdentity(snap, meta, stateEnergy);
+    snap.nativeEnergy = scfEnergyManifest(ss, snap, meta, frameEnergyReason);
     auto primaryState = std::find_if(
         snap.stateIdentities.begin(), snap.stateIdentities.end(),
         [](const StateIdentityRecord &entry) { return entry.stateId == 0; });
@@ -2533,8 +2661,8 @@ void populateSingleSlaterTyped(
   snap.oneRDMs.push_back(std::move(rdm1));
   if (!meta.isTDFrame && (!meta.sourceCalculationCompleted || !meta.sourceCalculationConverged))
     snap.pairUnavailable = true;
-  appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
-  snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
+  appendPrimaryStateIdentity(snap, meta, stateEnergy);
+  snap.nativeEnergy = scfEnergyManifest(ss, snap, meta, frameEnergyReason);
   if (projectCharge && ss.nC == 2) populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis);
 }
 

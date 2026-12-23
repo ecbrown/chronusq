@@ -626,9 +626,12 @@ TEST(AIM_EXPORT_STATE_CATALOG, bounds_state_text_to_the_aim_field_capacity_in_ai
 namespace {
 
 using ChronusQ::APPROXIMATION_TYPE_4C;
+using ChronusQ::ATOMIC_X2C_TYPE;
 using ChronusQ::DKS_TYPE;
 using ChronusQ::HamiltonianOptions;
+using ChronusQ::SNSO_TYPE;
 using ChronusQ::TYPE_4C;
+using ChronusQ::X2C_TYPE;
 
 // The options the input parser builds. Like the parser, derive SpinFree: it is true when no
 // two-electron term beyond the bare Coulomb one is active.
@@ -956,6 +959,135 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_no_total_energy_for_multicomponent_or_en
   multicomponent.quantumSpecies.resize(1);
   EXPECT_FALSE(exportedStateEnergy(multicomponent, energy));
 }
+
+/* The terms of deck 05b (H2O RHF/6-31G(d), dynamic-all Cholesky RI at 1e-4, 88 pivot pair functions): the host solved
+ * with approximated integrals, and the manifest describes that energy. An exact re-evaluation of the two-electron
+ * term is not among them: the terms add up to the total the SCF reached. */
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, a_cholesky_state_exports_its_terms_and_what_defines_its_operator) {
+  const NativeEnergyManifest manifest = makeNativeEnergyManifest(
+      "SCF",
+      {{"nuclear_repulsion", 9.189533769101832}, {"one_electron", -123.05580301772773},
+       {"two_electron", 37.856939707575812}, {"exchange_correlation", 0.0}},
+      -76.009329541050093);
+  ASSERT_TRUE(manifest.present) << manifest.withheldReason;
+  double sum = 0.0;
+  for (size_t i = 1; i < manifest.terms.size(); ++i) sum += manifest.terms[i].value;
+  EXPECT_LE(std::abs(sum - manifest.terms[0].value), 1.0e-10);
+
+  auto snap = makeSparseStateSnapshot();
+  snap.nativeEnergy = manifest;
+  snap.twoElectronApproximations.push_back({"", "CD_DYNAMIC_ALL", "NONE", -1, "PAIR_PRODUCTS", 88, 1.0e-4});
+  const std::string wfx = formatWfxString(snap);
+  ASSERT_EQ(countTag(wfx, "<AIM Native Energy Terms>"), 1u);
+  EXPECT_EQ(between(wfx, "<AIM Two-Electron Approximation>\n", "</AIM Two-Electron Approximation>"),
+            " METHOD CD_DYNAMIC_ALL\n AUXILIARY_BASIS NONE\n AUX_KIND PAIR_PRODUCTS\n AUX_COUNT 88\n"
+            " THRESHOLD 1.00000000000000005e-04\n");
+  const std::string terms = between(wfx, "<AIM Native Energy Terms>\n", "</AIM Native Energy Terms>");
+  EXPECT_NE(terms.find(" two_electron 3.7856939707575812e+01\n"), std::string::npos) << terms;
+
+  // a threshold that was not read, a count of nothing and an empty kind are not written
+  snap.twoElectronApproximations = {{"", "DF", "def2-universal-jkfit", 1, "", 0, -1.0}};
+  const std::string plain = formatWfxString(snap);
+  EXPECT_EQ(between(plain, "<AIM Two-Electron Approximation>\n", "</AIM Two-Electron Approximation>"),
+            " METHOD DF\n AUXILIARY_BASIS def2-universal-jkfit\n ROBUST 1\n");
+}
+
+/* The X2C one-electron operator is named by what the SCF used: the label of the export says X2C for every variant. */
+TEST(AIM_EXPORT_NATIVE_OPERATOR, names_the_x2c_one_electron_operator_the_scf_used) {
+  HamiltonianOptions h;
+  h.x2cType = X2C_TYPE::ONEE;
+  h.OneEScalarRelativity = true;
+  h.OneESpinOrbit = true;
+  h.SNSO = true;
+  h.snsoType = SNSO_TYPE::BOETTGER;
+  h.AtomicX2C = true;
+  h.AtomicX2CType = {true, true};
+
+  // the deck of 05c: atomic-local decoupling, Boettger screening, finite Gaussian nuclei
+  OneElectronOperatorRecord alh = describeX2COneElectronOperator(h, 2, "GAUSSIAN", 137.0359990740);
+  ASSERT_TRUE(alh.present) << alh.withheldReason;
+  EXPECT_EQ(alh.body,
+            "VERSION 1\nKIND X2C_ONE_ELECTRON\nDECOUPLING ALH\nGLOBAL_PICTURE_CHANGE 0\n"
+            "SPIN_ORBIT_SCREENING SNSO_BOETTGER\nNUCLEAR_MODEL GAUSSIAN\nC_AU 1.37035999073999989e+02\n"
+            "REST_MASS_SUBTRACTED 1\nTWO_ELECTRON_OPERATOR NONRELATIVISTIC_COULOMB\n"
+            "TWO_ELECTRON_PICTURE_CHANGE NONE\nOPERATOR_MATCH HOST_DECLARED\nCOMPLETE 1");
+  // a declared operator is no reason to withhold the manifest; an undeclared one is, and the others still are
+  EXPECT_TRUE(nonStandardOneElectronOperator(h, true).empty());
+  EXPECT_FALSE(nonStandardOneElectronOperator(h).empty());
+  HamiltonianOptions perturbative = h;
+  perturbative.x2cType = X2C_TYPE::OFF;
+  perturbative.PerturbativeSpinOrbit = true;
+  EXPECT_FALSE(nonStandardOneElectronOperator(perturbative, true).empty());
+
+  // the variants of one label are different operators
+  const auto declared = [&](const HamiltonianOptions &o, const char *model = "POINT") {
+    return describeX2COneElectronOperator(o, 2, model, 137.035999074);
+  };
+  const auto has = [](const OneElectronOperatorRecord &r, const std::string &line) {
+    return ("\n" + r.body + "\n").find("\n" + line + "\n") != std::string::npos;
+  };
+  HamiltonianOptions unscreenedGlobal = h;
+  unscreenedGlobal.AtomicX2C = false;
+  unscreenedGlobal.SNSO = false;
+  const OneElectronOperatorRecord global = declared(unscreenedGlobal);
+  ASSERT_TRUE(global.present) << global.withheldReason;
+  EXPECT_TRUE(has(global, "DECOUPLING FULL"));
+  EXPECT_TRUE(has(global, "GLOBAL_PICTURE_CHANGE 1")) << "one global pair of picture-change matrices reproduces it";
+  EXPECT_TRUE(has(global, "SPIN_ORBIT_SCREENING NONE"));
+  EXPECT_TRUE(has(global, "NUCLEAR_MODEL POINT"));
+  HamiltonianOptions screenedGlobal = unscreenedGlobal;
+  screenedGlobal.SNSO = true;
+  screenedGlobal.snsoType = SNSO_TYPE::DCB;
+  const OneElectronOperatorRecord scaled = declared(screenedGlobal);
+  ASSERT_TRUE(scaled.present) << scaled.withheldReason;
+  EXPECT_TRUE(has(scaled, "DECOUPLING FULL"));
+  EXPECT_TRUE(has(scaled, "GLOBAL_PICTURE_CHANGE 0")) << "an SNSO scaling is applied after the decoupling";
+  EXPECT_TRUE(has(scaled, "SPIN_ORBIT_SCREENING SNSO_DCB"));
+  for (const auto &type : {ATOMIC_X2C_TYPE{true, false}, ATOMIC_X2C_TYPE{false, true}, ATOMIC_X2C_TYPE{false, false}}) {
+    HamiltonianOptions atomic = h;
+    atomic.AtomicX2CType = type;
+    const OneElectronOperatorRecord record = declared(atomic);
+    ASSERT_TRUE(record.present) << record.withheldReason;
+    EXPECT_TRUE(has(record, "DECOUPLING " + type.toString()));
+    EXPECT_TRUE(has(record, "GLOBAL_PICTURE_CHANGE 0"));
+  }
+  HamiltonianOptions rowDependent = h;
+  rowDependent.snsoType = SNSO_TYPE::ROW_DEP_DCB;
+  EXPECT_TRUE(has(declared(rowDependent), "SPIN_ORBIT_SCREENING SNSO_ROW_DEP_DCB"));
+
+  // what the declaration cannot state is not declared, with the reason
+  const auto withheld = [&](const HamiltonianOptions &o, int nC, const char *model, double c, const char *what) {
+    const OneElectronOperatorRecord r = describeX2COneElectronOperator(o, nC, model, c);
+    EXPECT_FALSE(r.present) << what;
+    EXPECT_TRUE(r.body.empty()) << what;
+    EXPECT_FALSE(r.withheldReason.empty()) << what;
+  };
+  HamiltonianOptions fock = h;
+  fock.x2cType = X2C_TYPE::FOCK;
+  withheld(fock, 2, "POINT", 137.0, "the mean-field X2C of X2CTYPE=FOCK");
+  HamiltonianOptions spinFree = h;
+  spinFree.OneESpinOrbit = false;
+  withheld(spinFree, 2, "POINT", 137.0, "a spin-free X2C operator has no spin-orbit term to screen or keep");
+  withheld(h, 1, "POINT", 137.0, "the X2C operator of a one-component reference");
+  HamiltonianOptions meanField = h;
+  meanField.AtomicMeanField = true;
+  withheld(meanField, 2, "POINT", 137.0, "an atomic mean-field spin-orbit scaling");
+  withheld(h, 2, "SMEARED", 137.0, "a nuclear charge model that is neither of the two");
+  withheld(h, 2, "POINT", std::nan(""), "a speed of light that is not a number");
+  HamiltonianOptions off;
+  EXPECT_TRUE(describeX2COneElectronOperator(off, 2, "POINT", 137.0).withheldReason.empty())
+      << "no X2C operator, nothing to declare or to explain";
+  EXPECT_FALSE(describeX2COneElectronOperator(off, 2, "POINT", 137.0).present);
+
+  // the record is written once at top level, and is absent when nothing is declared
+  auto snap = makeSparseStateSnapshot();
+  snap.oneElectronOperator = alh;
+  const std::string wfx = formatWfxString(snap);
+  ASSERT_EQ(countTag(wfx, "<AIM One-Electron Operator>"), 1u);
+  EXPECT_EQ(between(wfx, "<AIM One-Electron Operator>\n", "</AIM One-Electron Operator>"), alh.body + "\n");
+  snap.oneElectronOperator = OneElectronOperatorRecord{};
+  EXPECT_EQ(formatWfxString(snap).find("<AIM One-Electron Operator>"), std::string::npos);
+}
 #endif
 
 TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_facts) {
@@ -970,6 +1102,9 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_fac
   EXPECT_EQ(dfRecord[0].method, "DF");
   EXPECT_EQ(dfRecord[0].auxiliaryBasis, "cc-pVDZ-RIFIT");
   EXPECT_EQ(dfRecord[0].robust, 1);
+  EXPECT_EQ(dfRecord[0].auxiliaryKind, "SHELLS");
+  EXPECT_EQ(dfRecord[0].auxiliaryCount, -1) << "no auxiliary function is counted on an object that built none";
+  EXPECT_LT(dfRecord[0].threshold, 0.0) << "density fitting has no decomposition threshold";
 
   auto cd = std::make_shared<ChronusQ::InCoreCholeskyRIERI<double>>(
       1, 1.0e-4, ChronusQ::CHOLESKY_ALG::SPAN_FACTOR_REUSE);
@@ -981,6 +1116,9 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, classifies_only_runtime_integral_fac
   EXPECT_EQ(cdRecord[0].method, "CD_SPAN_FACTOR_REUSE");
   EXPECT_EQ(cdRecord[0].auxiliaryBasis, "NONE");
   EXPECT_EQ(cdRecord[0].robust, -1);
+  EXPECT_EQ(cdRecord[0].auxiliaryKind, "PAIR_PRODUCTS");
+  EXPECT_DOUBLE_EQ(cdRecord[0].threshold, 1.0e-4) << "the decomposition threshold of the object";
+  EXPECT_EQ(cdRecord[0].auxiliaryCount, -1) << "no pivot is counted on an object that decomposed nothing";
 
   // This exporter-only test does not pass through the normal input path that
   // initializes CQMemManager before constructing in-core integrals.
@@ -1158,6 +1296,96 @@ TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, writes_matching_runtime_declaration_
   EXPECT_EQ(auxiliaryBases[0], "cc-pVDZ-RIFIT");
   EXPECT_EQ(robust[0], 1);
   EXPECT_EQ(H5Lexists(system.id, "native_energy_terms", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION, writes_what_defines_a_cholesky_operator_to_aimh5) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_cholesky_operator.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.nativeEnergy = makeNativeEnergyManifest(
+      "SCF",
+      {{"nuclear_repulsion", 9.189533769101832}, {"one_electron", -123.05580301772773},
+       {"two_electron", 37.856939707575812}, {"exchange_correlation", 0.0}},
+      -76.009329541050093);
+  ASSERT_TRUE(snap.nativeEnergy.present) << snap.nativeEnergy.withheldReason;
+  snap.twoElectronApproximations.push_back({"", "CD_DYNAMIC_ALL", "NONE", -1, "PAIR_PRODUCTS", 88, 1.0e-4});
+  ASSERT_TRUE(writeH5File(path, snap));
+
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(system.id, 0);
+  H5Handle approximation(H5Gopen2(system.id, "two_electron_approximation", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(approximation.id, 0);
+  std::vector<std::string> methods, kinds;
+  std::vector<int32_t> counts, robust;
+  std::vector<double> thresholds;
+  ASSERT_TRUE(readH5Strings(approximation.id, "method", methods));
+  ASSERT_TRUE(readH5Strings(approximation.id, "aux_kind", kinds));
+  ASSERT_TRUE(readH5Ints(approximation.id, "aux_count", counts));
+  ASSERT_TRUE(readH5Ints(approximation.id, "robust", robust));
+  ASSERT_TRUE(readH5Doubles(approximation.id, "threshold", thresholds));
+  ASSERT_EQ(methods.size(), 1u);
+  EXPECT_EQ(methods[0], "CD_DYNAMIC_ALL");
+  EXPECT_EQ(kinds, (std::vector<std::string>{"PAIR_PRODUCTS"}));
+  EXPECT_EQ(counts, (std::vector<int32_t>{88}));
+  EXPECT_EQ(robust, (std::vector<int32_t>{-1}));
+  ASSERT_EQ(thresholds.size(), 1u);
+  EXPECT_DOUBLE_EQ(thresholds[0], 1.0e-4);
+
+  // the manifest describes the energy the approximated operator gave
+  H5Handle manifest(H5Gopen2(system.id, "native_energy_terms", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(manifest.id, 0);
+  std::vector<double> values;
+  ASSERT_TRUE(readH5Doubles(manifest.id, "values_hartree", values));
+  ASSERT_EQ(values.size(), 5u);
+  EXPECT_DOUBLE_EQ(values[0], -76.009329541050093);
+  EXPECT_LE(std::abs(values[1] + values[2] + values[3] + values[4] - values[0]), 1.0e-10);
+
+  // a record whose facts are unknown writes none of the three datasets
+  std::filesystem::remove(path, removeError);
+  snap.twoElectronApproximations = {{"", "DF", "def2-universal-jkfit", 1}};
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle again(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(again.id, 0);
+  EXPECT_EQ(H5Lexists(again.id, "/system/two_electron_approximation/aux_kind", H5P_DEFAULT), 0);
+  EXPECT_EQ(H5Lexists(again.id, "/system/two_electron_approximation/threshold", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, writes_the_one_electron_operator_record_to_aimh5) {
+  const std::string path =
+      (std::filesystem::current_path() / "aim_export_one_electron_operator.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.oneElectronOperator.present = true;
+  snap.oneElectronOperator.body =
+      "VERSION 1\nKIND X2C_ONE_ELECTRON\nDECOUPLING FULL\nGLOBAL_PICTURE_CHANGE 1\nSPIN_ORBIT_SCREENING NONE\n"
+      "NUCLEAR_MODEL POINT\nC_AU 1.37035999074000000e+02\nREST_MASS_SUBTRACTED 1\n"
+      "TWO_ELECTRON_OPERATOR NONRELATIVISTIC_COULOMB\nTWO_ELECTRON_PICTURE_CHANGE NONE\n"
+      "OPERATOR_MATCH HOST_DECLARED\nCOMPLETE 1";
+  ASSERT_TRUE(writeH5File(path, snap));
+  {
+    H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+    ASSERT_GE(file.id, 0);
+    H5Handle system(H5Gopen2(file.id, "/system", H5P_DEFAULT), H5Gclose);
+    ASSERT_GE(system.id, 0);
+    std::string body;
+    ASSERT_TRUE(readH5String(system.id, "one_electron_operator", body));
+    EXPECT_EQ(body, snap.oneElectronOperator.body);
+  }
+  std::filesystem::remove(path, removeError);
+  snap.oneElectronOperator = OneElectronOperatorRecord{};
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle plain(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(plain.id, 0);
+  EXPECT_EQ(H5Lexists(plain.id, "/system/one_electron_operator", H5P_DEFAULT), 0);
 }
 
 TEST(AIM_EXPORT_TWO_ELECTRON_APPROXIMATION,
@@ -1909,6 +2137,130 @@ TEST(AIM_EXPORT_SPINOR_PAIR,
   if (w1) { EXPECT_NEAR(aim_wfn_nelec(w1), 3.0, 1.0e-8); aim_wfn_destroy(w1); }
   if (wf) { EXPECT_NEAR(aim_wfn_nelec(wf), 3.0, 1.0e-8); aim_wfn_destroy(wf); }
   if (wh) { EXPECT_NEAR(aim_wfn_nelec(wh), 3.0, 1.0e-8); aim_wfn_destroy(wh); }
+}
+
+/* A restricted frame of a real-time run: its density is complex Hermitian and, kept by a unitary propagation, that of
+ * a determinant. Its natural orbitals are complex with the occupations 2 and 0, and they are what a frame is exported
+ * as (the orbitals of the initial state with the diagonal of the density in them are not the density of the frame). */
+TEST(AIM_EXPORT_SPINOR_PAIR, closed_shell_complex_td_natural_orbitals_load_as_a_determinant_in_aim) {
+  constexpr size_t nAO = 3;
+  const double alpha = 1.0;
+  const double pi = std::acos(-1.0);
+  const double normS = std::pow(2.0 * alpha / pi, 0.75);
+  const std::array<std::array<double, 3>, nAO> centers = {{
+      {{0.0, 0.0, -1.0}}, {{0.0, 0.0, 1.0}}, {{0.0, 0.0, 0.0}},
+  }};
+  std::vector<dcomplex> overlapAO(nAO * nAO, 0.0);
+  for (size_t i = 0; i < nAO; ++i)
+    for (size_t j = 0; j < nAO; ++j) {
+      const double dx = centers[i][0] - centers[j][0], dy = centers[i][1] - centers[j][1],
+                   dz = centers[i][2] - centers[j][2];
+      overlapAO[i + j * nAO] = std::exp(-0.5 * alpha * (dx * dx + dy * dy + dz * dz));
+    }
+  std::vector<dcomplex> sMat = overlapAO;
+  std::vector<double> sEig(nAO, 0.0);
+  ASSERT_EQ(ChronusQ::HermitianEigen('V', 'U', static_cast<int>(nAO), sMat.data(),
+                                     static_cast<int>(nAO), sEig.data()), 0);
+  std::vector<dcomplex> sInvHalf(nAO * nAO, 0.0);
+  for (size_t k = 0; k < nAO; ++k) {
+    const double inv = 1.0 / std::sqrt(sEig[k]);
+    for (size_t i = 0; i < nAO; ++i)
+      for (size_t j = 0; j < nAO; ++j)
+        sInvHalf[i + j * nAO] += inv * sMat[i + k * nAO] * std::conj(sMat[j + k * nAO]);
+  }
+  // two orthonormal complex vectors, each holding two electrons: the density P = 2 sum_i c_i c_i^H of a determinant
+  const double invSqrt2 = 1.0 / std::sqrt(2.0), invSqrt3 = 1.0 / std::sqrt(3.0);
+  const std::vector<dcomplex> u = {
+      dcomplex(invSqrt2, 0.0), dcomplex(0.0, invSqrt2), dcomplex(0.0, 0.0),
+      dcomplex(0.0, invSqrt3), dcomplex(invSqrt3, 0.0), dcomplex(invSqrt3, 0.0),
+  };
+  std::vector<dcomplex> cAO(nAO * 2u, 0.0), pAO(nAO * nAO, 0.0);
+  for (size_t m = 0; m < 2u; ++m)
+    for (size_t mu = 0; mu < nAO; ++mu)
+      for (size_t k = 0; k < nAO; ++k) cAO[mu + m * nAO] += sInvHalf[mu + k * nAO] * u[k + m * nAO];
+  for (size_t mu = 0; mu < nAO; ++mu)
+    for (size_t nu = 0; nu < nAO; ++nu)
+      for (size_t m = 0; m < 2u; ++m) pAO[mu + nu * nAO] += 2.0 * cAO[mu + m * nAO] * std::conj(cAO[nu + m * nAO]);
+
+  DensityNaturalOrbitals<dcomplex> no;
+  std::string why;
+  ASSERT_TRUE(makeDensityNaturalOrbitals<dcomplex>(nAO, overlapAO, pAO, 2.0, no, &why)) << why;
+  EXPECT_NEAR(no.occupations[0], 2.0, 1.0e-12);
+  EXPECT_NEAR(no.occupations[1], 2.0, 1.0e-12);
+  EXPECT_NEAR(no.occupations[2], 0.0, 1.0e-12);
+  EXPECT_NEAR(no.trace, 4.0, 1.0e-12);
+  EXPECT_LT(no.maxDensityResidual, 1.0e-12);
+
+  WavefunctionSnapshot td;
+  td.basisExportValid = true;
+  td.isTDFrame = true;
+  td.hasExtFieldFrame = true;
+  td.isComplex = true;
+  td.timeStepIndex = 3;
+  td.timeAU = 0.15;
+  td.nAtoms = static_cast<int32_t>(nAO);
+  td.nC = 1;
+  td.netCharge = -1;
+  td.nElectrons = 4;
+  td.nAlpha = 2;
+  td.nBeta = 2;
+  td.multiplicity = 1;
+  td.nMO = 2;
+  td.nuclearCharges = {1.0, 1.0, 1.0};
+  td.coordsBohr = {0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  td.nuclearNames = {"H1", "H2", "H3"};
+  td.atomicNumbers = {1, 1, 1};
+  td.nuclearChargeModel = "POINT";
+  td.largePrims.nPrimitives = static_cast<int32_t>(nAO);
+  td.largePrims.centerIndex0 = {0, 1, 2};
+  td.largePrims.lxyz = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  td.largePrims.keithType = {1, 1, 1};
+  td.largePrims.exponents = {alpha, alpha, alpha};
+  td.moOcc = {no.occupations[0], no.occupations[1]};
+  td.moSpin = {"Alpha and Beta", "Alpha and Beta"};
+  td.moPrimRe.assign(2u * nAO, 0.0);
+  td.moPrimIm.assign(2u * nAO, 0.0);
+  double maxImag = 0.0;
+  for (size_t m = 0; m < 2u; ++m)
+    for (size_t p = 0; p < nAO; ++p) {
+      const dcomplex value = no.coefficients[p + m * nAO] * normS;
+      td.moPrimRe[m * nAO + p] = std::real(value);
+      td.moPrimIm[m * nAO + p] = std::imag(value);
+      maxImag = std::max(maxImag, std::abs(std::imag(value)));
+    }
+  EXPECT_GT(maxImag, 1.0e-3) << "the imaginary part of the density is in the orbitals";
+  td.selectedStateId = 0;
+  StateIdentityRecord st;
+  st.stateId = 0;
+  st.method = "C-RHF";
+  st.densityKind = "TD";
+  st.symmetry = "UNKNOWN";
+  st.spinSector = "closed_shell";
+  st.solved = true;
+  st.converged = false;
+  st.selected = true;
+  st.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
+  td.stateIdentities.push_back(st);
+  td.rdmBasisRoots.push_back({"chronusq_electron_orbitals", static_cast<int32_t>(nAO)});
+
+  const std::string tdWfx =
+      (std::filesystem::current_path() / "aim_export_restricted_td_no.wfx").string();
+  std::error_code ignored;
+  std::filesystem::remove(tdWfx, ignored);
+  RemoveAtExit cleanup{tdWfx};
+  ASSERT_TRUE(writeWfxFile(tdWfx, td));
+  int32_t status = AIM_OK;
+  aim_wfx_frame_meta meta{};
+  aim_wfn *w = aim_wfx_load_frame(tdWfx.c_str(), 0, &meta, &status);
+  ASSERT_NE(w, nullptr) << "status " << status << ": " << aim_last_error_detail();
+  EXPECT_EQ(status, AIM_OK);
+  EXPECT_NEAR(aim_wfn_nelec(w), 4.0, 1.0e-8);
+  char reason[64] = "";
+  EXPECT_EQ(aim_wfn_pair_density_unavailable(w, reason, sizeof(reason)), 0)
+      << "occupations 2 and 0: a determinant, with the pair density it has (" << reason << ")";
+  EXPECT_EQ(meta.time_step_index, 3);
+  EXPECT_NEAR(meta.time_au, 0.15, 1.0e-12);
+  aim_wfn_destroy(w);
 }
 #endif
 

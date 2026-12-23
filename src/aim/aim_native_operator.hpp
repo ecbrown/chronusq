@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -179,6 +180,11 @@ inline void appendTwoElectronApproximation(
   if (const auto cd = std::dynamic_pointer_cast<InCoreCholeskyRIERI<double>>(tpi)) {
     record.method = choleskyApproximationMethod(cd->algorithm());
     record.auxiliaryBasis = "NONE";
+    /* The decomposition threshold (RI/THRESHOLD) and the pivot pair functions it kept are what
+     * define this operator; both are facts of the object. */
+    record.auxiliaryKind = "PAIR_PRODUCTS";
+    if (std::isfinite(cd->tau()) && cd->tau() > 0.0) record.threshold = cd->tau();
+    if (cd->nRIBasis() > 0u) record.auxiliaryCount = static_cast<int64_t>(cd->nRIBasis());
     seen.push_back(tpi.get());
     records.push_back(std::move(record));
     return;
@@ -191,6 +197,8 @@ inline void appendTwoElectronApproximation(
       if (name.size() < 96u && name.find_first_of("\r\n") == std::string::npos)
         record.auxiliaryBasis = name;
     }
+    record.auxiliaryKind = "SHELLS";
+    if (df->nRIBasis() > 0u) record.auxiliaryCount = static_cast<int64_t>(df->nRIBasis());
     seen.push_back(tpi.get());
     records.push_back(std::move(record));
     return;
@@ -202,8 +210,9 @@ inline void appendTwoElectronApproximation(
   }
 }
 
-/* Describe only runtime facts carried by the concrete integral object. The AIM record has no
- * Coulomb/exchange split for an ERI object, and no threshold field; leave those claims absent. */
+/* Describe only runtime facts carried by the concrete integral object: the method, the auxiliary
+ * basis, the auxiliary functions kept and the decomposition threshold. The one tensor serves the
+ * Coulomb and the exchange contraction, so there is one record and no Coulomb/exchange split. */
 template <typename IntsT>
 std::vector<TwoElectronApproximationRecord> describeTwoElectronApproximations(
     const std::shared_ptr<TwoPInts<IntsT>> &tpi) {
@@ -248,12 +257,75 @@ void withholdCorrelatedEnergyManifest(
 }
 
 /* Why the one-electron operator of this SCF is not kinetic energy plus nuclear attraction (what a
- * consumer evaluating the one-electron energy assumes), or an empty string when it is. */
-inline std::string nonStandardOneElectronOperator(const HamiltonianOptions &h) {
-  if (h.x2cType != X2C_TYPE::OFF) return "X2C one-electron operator";
+ * consumer evaluating the one-electron energy assumes), or an empty string when it is. An X2C operator
+ * that the export names (<AIM One-Electron Operator>) is not a reason to withhold the manifest: the
+ * consumer reads the operator and leaves the one-electron term it cannot evaluate unresolved by name. */
+inline std::string nonStandardOneElectronOperator(const HamiltonianOptions &h, bool x2cDeclared = false) {
+  if (h.x2cType != X2C_TYPE::OFF && !x2cDeclared) return "X2C one-electron operator";
   if (h.PerturbativeScalarRelativity) return "perturbative scalar-relativistic one-electron correction";
   if (h.PerturbativeSpinOrbit) return "perturbative spin-orbit one-electron correction";
   return {};
+}
+
+inline const char *snsoDeclarationToken(SNSO_TYPE type) {
+  switch (type) {
+    case SNSO_TYPE::BOETTGER: return "SNSO_BOETTGER";
+    case SNSO_TYPE::DC: return "SNSO_DC";
+    case SNSO_TYPE::DCB: return "SNSO_DCB";
+    case SNSO_TYPE::ROW_DEP_DCB: return "SNSO_ROW_DEP_DCB";
+  }
+  return nullptr;
+}
+
+/* <AIM One-Electron Operator> (CONVENTIONS 4.11.15): the X2C one-electron operator of a two-component
+ * SCF, named by what the SCF used. X2CTYPE=ONEE decouples the one-electron Dirac matrix (no
+ * two-electron picture change: the two-electron operator is the bare Coulomb operator over the
+ * large-component AO basis) and the rest mass is subtracted (X2C::computeOneEX2C removes 2 m c^2
+ * from the small-small block). The decoupling is one global picture change (FULL) or atom-local
+ * corrections added to the nonrelativistic molecular Hamiltonian (ALH, ALU, DLH, DLU), which have no
+ * global picture-change matrix. The spin-orbit part is screened by SNSO (an empirical, non-unitary
+ * scaling of its matrix elements) or kept in full. GLOBAL_PICTURE_CHANGE is 1 only when one global
+ * pair of picture-change matrices reproduces the operator: neither an atom-local scheme nor an SNSO
+ * scaling does.
+ *
+ * Variants this declaration cannot state completely are not declared, with the reason: the
+ * mean-field X2C of X2CTYPE=FOCK, a spin-free operator (no spin-orbit term to screen or keep), and
+ * the X2C operator of a one-component reference, whose export carries no Hamiltonian label for a
+ * reader to find the operator by. */
+inline OneElectronOperatorRecord describeX2COneElectronOperator(
+    const HamiltonianOptions &h, int nC, const std::string &nuclearChargeModel, double speedOfLight) {
+  OneElectronOperatorRecord record;
+  auto withhold = [&record](const std::string &why) {
+    record.present = false;
+    record.body.clear();
+    record.withheldReason = why;
+    return record;
+  };
+  if (h.x2cType == X2C_TYPE::OFF) return record;
+  if (nC != 2)
+    return withhold("X2C one-electron operator of a one-component reference: no declaration a reader can find");
+  if (h.x2cType != X2C_TYPE::ONEE)
+    return withhold("X2C variant other than the one-electron decoupling (X2CTYPE=FOCK): not declared");
+  if (!h.OneEScalarRelativity || !h.OneESpinOrbit)
+    return withhold("spin-free X2C one-electron operator: not declared");
+  if (h.AtomicMeanField) return withhold("atomic mean-field spin-orbit scaling: not declared");
+  if (nuclearChargeModel != "POINT" && nuclearChargeModel != "GAUSSIAN")
+    return withhold("nuclear charge model not established");
+  if (!std::isfinite(speedOfLight) || !(speedOfLight > 0.0)) return withhold("speed of light not established");
+  const char *screening = h.SNSO ? snsoDeclarationToken(h.snsoType) : "NONE";
+  if (!screening) return withhold("spin-orbit screening not established");
+
+  const std::string decoupling = h.AtomicX2C ? h.AtomicX2CType.toString() : "FULL";
+  const bool globalPictureChange = !h.AtomicX2C && !h.SNSO;
+  char c[64];
+  std::snprintf(c, sizeof(c), "%.17e", speedOfLight);
+  record.present = true;
+  record.body = "VERSION 1\nKIND X2C_ONE_ELECTRON\nDECOUPLING " + decoupling +
+      "\nGLOBAL_PICTURE_CHANGE " + (globalPictureChange ? "1" : "0") +
+      "\nSPIN_ORBIT_SCREENING " + screening + "\nNUCLEAR_MODEL " + nuclearChargeModel +
+      "\nC_AU " + c + "\nREST_MASS_SUBTRACTED 1\nTWO_ELECTRON_OPERATOR NONRELATIVISTIC_COULOMB"
+      "\nTWO_ELECTRON_PICTURE_CHANGE NONE\nOPERATOR_MATCH HOST_DECLARED\nCOMPLETE 1";
+  return record;
 }
 
 /* Why the one-electron energy of a four-component state cannot be checked against the Dirac one-electron

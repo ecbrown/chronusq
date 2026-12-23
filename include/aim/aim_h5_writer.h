@@ -320,6 +320,14 @@ typedef struct cq_aimh5_data {
     const int32_t *xc_definition_component_libxc_id;     /* [n_xc_definition_components] */
     const double *xc_definition_component_coefficient;   /* [n_xc_definition_components] */
     const char *const *xc_definition_component_name;     /* [n_xc_definition_components] */
+
+    /* optional raw body of <AIM One-Electron Operator> for /system/one_electron_operator */
+    const char *one_electron_operator;
+    /* Optional runtime facts of each record (AUX_KIND, AUX_COUNT, THRESHOLD of the declaration): the
+     * three arrays are written together when any is given; "" , -1 and a negative number are unknown. */
+    const char *const *two_electron_approximation_auxiliary_kinds;
+    const int32_t *two_electron_approximation_auxiliary_counts;
+    const double *two_electron_approximation_thresholds;
 } cq_aimh5_data;
 
 /* Returns 0 on success, non-zero on HDF5 or argument error. */

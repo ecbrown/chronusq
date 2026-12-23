@@ -203,6 +203,23 @@ namespace ChronusQ {
       std::string method;
       std::string auxiliaryBasis;
       int32_t robust = -1;
+      /* Runtime facts of the approximation, each written only when known (AUX_KIND, AUX_COUNT and
+       * THRESHOLD of the declaration): PAIR_PRODUCTS for the pivot pair functions of a Cholesky
+       * decomposition, SHELLS for an auxiliary basis; the number of auxiliary functions; the
+       * decomposition threshold. An unknown fact is the empty string, -1 and a negative number. */
+      std::string auxiliaryKind;
+      int64_t auxiliaryCount = -1;
+      double threshold = -1.0;
+    };
+
+    /* The one-electron operator of an SCF that is not the nonrelativistic kinetic energy plus nuclear
+     * attraction, in the vocabulary of <AIM One-Electron Operator>: KEY value lines of the host's own
+     * settings, separated by newlines and not ended by one. Present only when every key is established from the
+     * Hamiltonian the SCF used; withheldReason says what is not (not written). */
+    struct OneElectronOperatorRecord {
+      bool present = false;
+      std::string body;
+      std::string withheldReason;
     };
 
     struct WavefunctionSnapshot {
@@ -294,6 +311,7 @@ namespace ChronusQ {
       NativeOperatorRecord nativeOperator;
       NativeEnergyManifest nativeEnergy;
       std::vector<TwoElectronApproximationRecord> twoElectronApproximations;
+      OneElectronOperatorRecord oneElectronOperator;
       std::string native4cOperatorMetadata; // exact v1 WFX metadata body, when state-bound and complete or explicitly incomplete
 
       // GAS metadata

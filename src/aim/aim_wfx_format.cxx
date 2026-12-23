@@ -483,8 +483,23 @@ void writeTwoElectronApproximations(std::ostringstream &os, const WavefunctionSn
       os << " AUXILIARY_BASIS " << record.auxiliaryBasis << "\n";
     if (record.robust == 0 || record.robust == 1)
       os << " ROBUST " << record.robust << "\n";
+    if (isSingleLineApproximationText(record.auxiliaryKind, 32u))
+      os << " AUX_KIND " << record.auxiliaryKind << "\n";
+    if (record.auxiliaryCount > 0)
+      os << " AUX_COUNT " << record.auxiliaryCount << "\n";
+    if (std::isfinite(record.threshold) && record.threshold > 0.0) {
+      char value[64];
+      std::snprintf(value, sizeof(value), "%.17e", record.threshold);
+      os << " THRESHOLD " << value << "\n";
+    }
     os << "</AIM Two-Electron Approximation>\n";
   }
+}
+
+/* <AIM One-Electron Operator>: the one-electron operator of the SCF when it is not T + V_ne. */
+void writeOneElectronOperator(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  if (!snap.oneElectronOperator.present || snap.oneElectronOperator.body.empty()) return;
+  os << "<AIM One-Electron Operator>\n" << snap.oneElectronOperator.body << "\n</AIM One-Electron Operator>\n";
 }
 
 void writeNative4cOperatorMetadata(std::ostringstream &os, const WavefunctionSnapshot &snap) {
@@ -639,6 +654,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     os << "<AIM SCF Density Convergence>\n " << value << "\n</AIM SCF Density Convergence>\n";
   }
   writeNative4cOperatorMetadata(os, snap);
+  writeOneElectronOperator(os, snap);
   if (snap.isSpinor) {
     os << "<Relativistic 4c and X2C Spinor Blocks>\n</Relativistic 4c and X2C Spinor Blocks>\n";
     os << "<Relativistic Hamiltonian>\n " << snap.relHamiltonian << "\n</Relativistic Hamiltonian>\n";
