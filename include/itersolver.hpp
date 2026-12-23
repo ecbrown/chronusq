@@ -305,6 +305,10 @@ namespace ChronusQ {
 
   public:
 
+    // Norm of the latest residual of each root that run() examined (index: root, -1: not examined), for a
+    // caller that reports how far the solve had converged when it stopped.
+    std::vector<double> lastResidualNorms;
+
     using VecsGen_t = typename IterSolver<_F>::VecsGen_t;
     using LinearTrans_t = typename IterSolver<_F>::LinearTrans_t;
     using Shift_t       = typename IterSolver<_F>::Shift_t;

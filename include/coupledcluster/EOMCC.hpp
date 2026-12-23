@@ -410,6 +410,43 @@ namespace ChronusQ{
 
   }
 
+  /**
+   *  \brief Densities of the ground state and of the EOM roots for the AIM export.
+   *
+   *  Called once the right and left vectors are solved and bi-orthonormalized. A state whose density
+   *  this EOM-CC variant does not form is recorded with its energy and the reason.
+   */
+  template <typename MatsT>
+  void EOMCCBase<MatsT>::exportAIMStates(const dcomplex *excitationEnergies, size_t nRoots) {
+    const bool df = ccSettings_.cctype == CC_TYPE::DFCCSD;
+    aim::CoupledClusterStateExport ground;
+    ground.method = df ? "DF-CCSD" : "CCSD";
+    ground.nativeRoot = -1;
+    ground.hasEnergy = true;
+    ground.energyHartree = intermediates_.E_cc;
+    if (not aimGroundStateDensity(ground)) {
+      ground.gamma.clear();
+      ground.hasNativeDipole = false;
+      ground.densityUnavailableReason = aimUnavailableReason();
+    }
+    intermediates_.aimStates.push_back(std::move(ground));
+
+    for (size_t i = 0; i < nRoots; ++i) {
+      aim::CoupledClusterStateExport root;
+      root.method = df ? "EOM-DF-CCSD" : "EOM-CCSD";
+      root.nativeRoot = static_cast<int64_t>(i);
+      root.hasEnergy = true;
+      root.energyHartree = intermediates_.E_cc + std::real(excitationEnergies[i]);
+      root.energyImagHartree = std::imag(excitationEnergies[i]);
+      if (not aimExcitedStateDensity(i, root)) {
+        root.gamma.clear();
+        root.hasNativeDipole = false;
+        root.densityUnavailableReason = aimUnavailableReason();
+      }
+      intermediates_.aimStates.push_back(std::move(root));
+    }
+  }
+
   template <typename MatsT>
   EOMCCBase<MatsT>::~EOMCCBase() {
 
@@ -570,6 +607,7 @@ namespace ChronusQ{
       if (not davidson_r->hasConverged()) {
         CErr("EOMCC right Davidson iteration failed to converge!");
       }
+      intermediates_.aimConvergence.rightResidual = davidson_r->lastResidualNorms;
 
       setR(davidson_r->VR());
 
@@ -759,6 +797,7 @@ namespace ChronusQ{
         }
 
         davidson_l->run();
+        intermediates_.aimConvergence.leftResidual = davidson_l->lastResidualNorms;
         if (not davidson_l->hasConverged()) {
           CErr("EOMCC left Davidson iteration failed to converge!");
         }
@@ -980,6 +1019,10 @@ namespace ChronusQ{
         }
 
         TA::get_default_world().gop.fence();
+
+        // The ground-state Lambda and the left and right vectors are at hand: the state densities
+        if (intermediates_.aimExportRequested) exportAIMStates(theta, eomSettings.nroots);
+
         // Write data to bin file
         if (savFile_.exists()) {
           savFile_.safeWriteData("/CC/EXCITATION_ENERGIES",excitation_energies.data(), {eomSettings.nroots});

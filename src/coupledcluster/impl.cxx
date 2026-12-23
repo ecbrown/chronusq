@@ -1883,7 +1883,8 @@ namespace ChronusQ {
   template<typename MatsT, typename IntsT>
   void runCoupledCluster(JobType jobType, Molecule &mol, std::shared_ptr<SingleSlater<MatsT,IntsT>> ccref,
                          std::shared_ptr<IntegralsBase> aoints,
-                         SafeFile &rstFile, CQInputFile &input, std::ostream &output) {
+                         SafeFile &rstFile, CQInputFile &input, std::ostream &output,
+                         aim::CoupledClusterExport *aimExport) {
     int rank = MPIRank();
 
     if (not TA::initialized()) {
@@ -2011,6 +2012,22 @@ namespace ChronusQ {
     }
 
 
+    // The orbitals the CC code works in (reordered by initializeIntegrals), for the AIM export
+    if (aimExport != nullptr) {
+      const size_t nOrb = rhfRef ? nAO : nMO;
+      *aimExport = aim::CoupledClusterExport{};
+      aimExport->restricted = rhfRef;
+      aimExport->nMO = nOrb;
+      aimExport->nRows = nOrb;
+      aimExport->nFrozenCore = ccSettings.frozen_occupied.size();
+      aimExport->nFrozenVirtual = ccSettings.frozen_virtual.size();
+      aimExport->sourceSkippedScf = ccSettings.skipSCF;
+      aimExport->electronShift = static_cast<int64_t>(ccSettings.nEvariation);
+      aimExport->moCoefficients.resize(nOrb * nOrb);
+      for (size_t i = 0; i < nOrb * nOrb; ++i) aimExport->moCoefficients[i] = dcomplex(mo1->pointer()[i]);
+      intermediates.aimExportRequested = true;
+    }
+
     // Create CC object
     std::shared_ptr<CCBase<MatsT>> cc = nullptr;
     cc = intermediates.build_cc(rank == 0 ? rstFile : SafeFile(),
@@ -2031,8 +2048,20 @@ namespace ChronusQ {
     }
     cc->run();
 
+    if (aimExport != nullptr) {
+      aimExport->hasReferenceEnergy = true;
+      aimExport->referenceEnergyHartree = intermediates.E_ref;
+      aimExport->hasCorrelationEnergy = true;
+      aimExport->correlationEnergyHartree = std::real(cc->CorrE);
+    }
+
+    // The Lambda density of the CCSD ground state is formed for the AIM export (the same Lambda
+    // equations as for the dipole or CR-CC(2,3)); an EOM job forms it with its left vectors
+    const bool aimGroundState = aimExport != nullptr and jobType == JobType::CC and
+                                ccSettings.cctype == CC_TYPE::CCSD;
+
     // CRCC job
-    if(ccSettings.crcc or ccSettings.computeDipole){
+    if(ccSettings.crcc or ccSettings.computeDipole or aimGroundState){
       // Exit out if asking EOMCCSDT
       if (ccSettings.cctype != CC_TYPE::CCSD){
         if (ccSettings.crcc)
@@ -2054,16 +2083,19 @@ namespace ChronusQ {
       // Build CC intermediates
       cc->buildIntermediates();
       
-      // Create EOMCCSD object
+      // Create EOMCCSD object. Its constructor drops the Lambda denominators unless the job asks for
+      // the dipole, CR-CC(2,3) or oscillator strengths; the Lambda equations of the AIM export need them.
+      CoupledClusterSettings ccSettingsLambda = ccSettings;
+      if (aimGroundState) ccSettingsLambda.computeDipole = true;
       std::shared_ptr<EOMCCBase<MatsT>> eomcc = nullptr;
       if (rhfRef)
         eomcc = build_EOMRCCSD(
                   rank == 0 ? rstFile : SafeFile(),
-                  intermediates, eomSettings, ccSettings);
+                  intermediates, eomSettings, ccSettingsLambda);
       else
         eomcc = build_EOMCCSD(
                   rank == 0 ? rstFile : SafeFile(),
-                  intermediates, eomSettings, ccSettings);
+                  intermediates, eomSettings, ccSettingsLambda);
 
       eomcc->initializeGroundStateLambda();
 
@@ -2099,6 +2131,20 @@ namespace ChronusQ {
         // Write data to bin file
         if (rank == 0)
           rstFile.safeWriteData("/CC/GROUND_STATE_DIPOLE", mu.data(), {3});
+      }
+
+      if (aimGroundState) {
+        aim::CoupledClusterStateExport ground;
+        ground.method = "CCSD";
+        ground.nativeRoot = -1;
+        ground.hasEnergy = true;
+        ground.energyHartree = intermediates.E_cc;
+        if (not eomcc->aimGroundStateDensity(ground)) {
+          ground.gamma.clear();
+          ground.hasNativeDipole = false;
+          ground.densityUnavailableReason = eomcc->aimUnavailableReason();
+        }
+        intermediates.aimStates.push_back(std::move(ground));
       }
 
     }
@@ -2206,6 +2252,47 @@ namespace ChronusQ {
       std::cout << BannerEnd << std::endl;
     }
 
+    // Hand the states of the job to the AIM exporter; a state without a density says why
+    if (aimExport != nullptr) {
+      aimExport->method = ccSettings.cctype == CC_TYPE::DFCCSD ? "DF-CCSD"
+                        : ccSettings.cctype == CC_TYPE::CCSDT  ? "CCSDT" : "CCSD";
+      if (jobType == JobType::EOMCC) {
+        switch (eomSettings.eom_type) {
+          case EOM_TYPE::EE:  aimExport->eomType = eomSettings.eom_implementation == EOM_IMPLEMENTATION::CVSEOMCCSD ? "EE-CVS" : "EE"; break;
+          case EOM_TYPE::IP:  aimExport->eomType = "IP"; break;
+          case EOM_TYPE::EA:  aimExport->eomType = "EA"; break;
+          case EOM_TYPE::DIP: aimExport->eomType = "DIP"; break;
+        }
+      }
+      if (ccSettings.pertT3 or ccSettings.crcc)
+        aimExport->note = "The (T) and CR-CC(2,3) energy corrections are not contained in this CCSD density.";
+      aimExport->convergence = intermediates.aimConvergence;
+      aimExport->convergence.energyCriterion = ccSettings.eConv;
+      aimExport->convergence.amplitudeCriterion = ccSettings.tConv;
+      aimExport->convergence.davidsonCriterion = eomSettings.davidson_residual_conv;
+      aimExport->states = std::move(intermediates.aimStates);
+      if (aimExport->states.empty()) {
+        aim::CoupledClusterStateExport ground;
+        ground.method = aimExport->method;
+        ground.nativeRoot = -1;
+        ground.hasEnergy = true;
+        ground.energyHartree = intermediates.E_cc;
+        if (jobType == JobType::EOMCC and eomSettings.eom_type != EOM_TYPE::EE)
+          ground.densityUnavailableReason = std::string("EOM-") + aimExport->eomType +
+              "-CC states are ions of N-1, N+1 or N-2 electrons, and ChronusQ forms no density for them: "
+              "the IP and EA density routines are empty and the DIP one forms only transition densities";
+        else if (jobType == JobType::EOMCC and not eomSettings.oscillator_strength)
+          ground.densityUnavailableReason =
+              "the left EOM vectors and the ground-state Lambda equations were not solved (OSCILLATORSTRENGTH is off), "
+              "so no state density is formed";
+        else if (jobType == JobType::EOMCC)
+          ground.densityUnavailableReason = "ChronusQ forms no state density for this EOM-CC variant";
+        else
+          ground.densityUnavailableReason = std::string(aimExport->method) +
+              ": ChronusQ solves no Lambda equations beyond CCSD, so no one-particle density is formed";
+        aimExport->states.push_back(std::move(ground));
+      }
+    }
 
     // Reset LAThreads
     SetLAThreads(GetNumThreads());
@@ -2215,11 +2302,13 @@ namespace ChronusQ {
   template
   void runCoupledCluster(JobType jobType, Molecule &mol, std::shared_ptr<SingleSlater<dcomplex,double>> ccref,
                          std::shared_ptr<IntegralsBase> aoints,
-                         SafeFile &rstFile, CQInputFile &input, std::ostream &output);
+                         SafeFile &rstFile, CQInputFile &input, std::ostream &output,
+                         aim::CoupledClusterExport *aimExport);
   template
   void runCoupledCluster(JobType jobType, Molecule &mol, std::shared_ptr<SingleSlater<double,double>> ccref,
                          std::shared_ptr<IntegralsBase> aoints,
-                         SafeFile &rstFile, CQInputFile &input, std::ostream &output);
+                         SafeFile &rstFile, CQInputFile &input, std::ostream &output,
+                         aim::CoupledClusterExport *aimExport);
 
   template <typename MatsT>
   CCIntermediates<MatsT>::~CCIntermediates() {

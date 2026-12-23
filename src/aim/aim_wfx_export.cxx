@@ -799,6 +799,13 @@ void rebuildCorrelatedStateCatalog(
     for (auto &state : snap.stateIdentities) state.selected = false;
 }
 
+/* The coverage the producer stated itself for (state, rank), if any. */
+const RDMCoverage *findPresetCoverage(const WavefunctionSnapshot &snap, int64_t stateId, uint64_t rank) {
+  const auto it = std::find_if(snap.presetCoverage.begin(), snap.presetCoverage.end(),
+      [stateId, rank](const RDMCoverage &entry) { return entry.stateId == stateId && entry.rank == rank; });
+  return it == snap.presetCoverage.end() ? nullptr : &*it;
+}
+
 void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   snap.pairNotApplicable = snap.nElectrons == 1 && !snap.isKSDFT && snap.quantumSpecies.empty();
   if (snap.pairNotApplicable) snap.twoRDMs.clear();
@@ -937,6 +944,8 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.reason = block.kind == "HF_DETERMINANT"
         ? "native restricted-HF one-RDM passed full-basis, spin, occupation, trace, Hermiticity, idempotency, and orbital-map checks"
         : "state-specific one-RDM exported by ChronusQ";
+    if (const RDMCoverage *preset = findPresetCoverage(snap, block.stateId, 1u))
+      if (!preset->reason.empty()) coverage.reason = preset->reason;
     snap.rdmCoverage.push_back(std::move(coverage));
   }
   for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
@@ -988,11 +997,14 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     const bool hasSupportedOne = std::any_of(state.links.begin(), state.links.end(),
         [](const RDMBlockLink &link) {
           return link.rank == 1u && link.storage == "RDM_BLOCK" &&
-              (link.densityKind == "CI_UNRELAXED" || link.densityKind == "ZVEC_RELAXED");
+              (link.densityKind == "CI_UNRELAXED" || link.densityKind == "ZVEC_RELAXED" ||
+               link.densityKind == "CC_LAMBDA_UNRELAXED" || link.densityKind == "EOM_CC_UNRELAXED");
         });
     if (state.selected && !hasSupportedOne) {
       state.links.push_back({-1, 1u, 1, "PRIMARY_ORBITALS", "PRIMARY_ORBITALS"});
-      if (state.hasNativeRoot)
+      if (state.primaryPayloadIsStateDensity)
+        appendDataStatus(state, "primary orbitals: natural orbitals of this state's Hermitian 1-RDM");
+      else if (state.hasNativeRoot)
         appendDataStatus(state, "selected root lacks an AIM-selectable state-specific 1-RDM; the primary orbital payload is the reference state");
     }
   }
@@ -1001,7 +1013,7 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     for (const auto &block : snap.oneRDMs) {
       const auto state = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
           [&block](const StateIdentityRecord &entry) { return entry.stateId == block.stateId; });
-      if (state != snap.stateIdentities.end())
+      if (state != snap.stateIdentities.end() && !state->primaryPayloadIsStateDensity)
         appendDataStatus(*state,
             "WFX orbital-basis binding unresolved; generic 1-RDM remains archived but cannot supply an exact selected WFX density");
     }
@@ -1012,18 +1024,29 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
         [&state](const RDM1Block &block) { return block.stateId == state.stateId; });
     const bool hasTwo = std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(),
         [&state](const RDM2Block &block) { return block.stateId == state.stateId; });
-    if (!hasOne) snap.rdmCoverage.push_back({state.stateId, 1, {"electron"}, state.densityKind, "NOT_EXPORTED",
-        !snap.rhfDeterminant1RdmUnavailableReason.empty()
-            ? snap.rhfDeterminant1RdmUnavailableReason
-            : "ChronusQ did not provide a state-specific one-RDM for this root"});
+    if (!hasOne) {
+      if (const RDMCoverage *preset = findPresetCoverage(snap, state.stateId, 1u))
+        snap.rdmCoverage.push_back({state.stateId, 1, {"electron"}, state.densityKind,
+                                    preset->status, preset->reason});
+      else
+        snap.rdmCoverage.push_back({state.stateId, 1, {"electron"}, state.densityKind, "NOT_EXPORTED",
+            !snap.rhfDeterminant1RdmUnavailableReason.empty()
+                ? snap.rhfDeterminant1RdmUnavailableReason
+                : "ChronusQ did not provide a state-specific one-RDM for this root"});
+    }
     if (!hasTwo && snap.pairNotApplicable)
       snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_APPLICABLE",
           "one-electron system: there is no electron pair density"});
-    else if (!hasTwo)
-      snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
-          !snap.rhfDeterminant2RdmUnavailableReason.empty()
-              ? snap.rhfDeterminant2RdmUnavailableReason
-              : "ChronusQ did not provide a matching state-specific 2-RDM for this root"});
+    else if (!hasTwo) {
+      if (const RDMCoverage *preset = findPresetCoverage(snap, state.stateId, 2u))
+        snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind,
+                                    preset->status, preset->reason});
+      else
+        snap.rdmCoverage.push_back({state.stateId, 2, {"electron", "electron"}, state.densityKind, "NOT_EXPORTED",
+            !snap.rhfDeterminant2RdmUnavailableReason.empty()
+                ? snap.rhfDeterminant2RdmUnavailableReason
+                : "ChronusQ did not provide a matching state-specific 2-RDM for this root"});
+    }
   }
 
   const auto selectedPair = std::find_if(
@@ -2993,6 +3016,827 @@ void populatePostHFTyped(
   }
 }
 
+/* ============================================================================================
+ * Coupled cluster: CCSD and EOM-CCSD
+ *
+ * ChronusQ's coupled-cluster code forms the one-particle blocks oo, ov, vo and vv of
+ *   gamma_pq = <L| exp(-T) a_p^+ a_q exp(T) |R>
+ * (EOMCCSDDensity.hpp, EOMRCCSD.hpp): the left state is the ground-state Lambda or the EOM
+ * left vector, the right state the reference with T or the EOM right vector. gamma is not
+ * Hermitian: the exported density is its Hermitian part (gamma + gamma^+)/2, whose natural
+ * orbitals and occupations are written as they come out. No two-particle density exists in
+ * that code, so no rank-2 record is written and the pair density is declared unavailable.
+ * ============================================================================================ */
+
+constexpr double kCcOccTol = 1.0e-10;
+
+struct CcDensityStats {
+  double traceRe = 0.0, traceIm = 0.0;
+  double antiHermitianMax = 0.0;  // max |g_pq - conj(g_qp)| / 2, the part that is dropped
+  double antiHermitianFro = 0.0;  // Frobenius norm of the part that is dropped
+  double occMin = 0.0, occMax = 0.0;  // eigenvalues of the Hermitian part in the basis of the density
+  size_t nBelowZero = 0, nAboveLimit = 0;
+};
+
+/* The Hermitian part h = (g + g^+)/2 of g[p*n+q] = <a_p^+ a_q>, what the split drops, and the
+ * eigenvalues of h in its own basis (the occupations of its natural spin orbitals, or of its
+ * spin-summed natural orbitals when `limit` is 2). */
+bool ccHermitianPart(const std::vector<dcomplex> &g, size_t n, double limit,
+                     std::vector<dcomplex> &h, CcDensityStats &st) {
+  st = CcDensityStats{};
+  if (n == 0 || n > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n > std::numeric_limits<size_t>::max() / n || g.size() != n * n) return false;
+  h.assign(n * n, dcomplex(0.0, 0.0));
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) {
+      const dcomplex a = g[p * n + q];
+      const dcomplex b = std::conj(g[q * n + p]);
+      if (!std::isfinite(a.real()) || !std::isfinite(a.imag())) return false;
+      h[p * n + q] = 0.5 * (a + b);
+      const double d = 0.5 * std::abs(a - b);
+      st.antiHermitianMax = std::max(st.antiHermitianMax, d);
+      st.antiHermitianFro += d * d;
+    }
+  st.antiHermitianFro = std::sqrt(st.antiHermitianFro);
+  for (size_t p = 0; p < n; ++p) {
+    st.traceRe += std::real(g[p * n + p]);
+    st.traceIm += std::imag(g[p * n + p]);
+  }
+  std::vector<dcomplex> a(n * n);
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) a[p + q * n] = h[p * n + q];
+  std::vector<double> w(n, 0.0);
+  if (HermitianEigen('N', 'U', static_cast<int>(n), a.data(), static_cast<int>(n), w.data()) != 0)
+    return false;
+  st.occMin = w.front();
+  st.occMax = w.back();
+  for (double x : w) {
+    if (!(x >= -kCcOccTol)) ++st.nBelowZero;
+    if (!(x <= limit + kCcOccTol)) ++st.nAboveLimit;
+  }
+  return std::isfinite(st.occMin) && std::isfinite(st.occMax);
+}
+
+/* The spin-summed AO charge density M[mu + nu*NB] (real, symmetric) of the Hermitian density
+ * gammaH over the orbitals C[row + p*nRows]. With Gamma_pq = <a_p^+ a_q> the AO density matrix
+ * is P = C Gamma^T C^+ (the expectation value of an operator O is Tr(O P)); for a spinor basis the
+ * charge density is the sum of the two diagonal spin blocks. The antisymmetric and imaginary
+ * parts of the AO matrix cancel in the density of real basis functions and are dropped. */
+bool ccAoChargeDensity(const std::vector<dcomplex> &gammaH, size_t n, const std::vector<dcomplex> &C,
+                       size_t nRows, bool twoComponent, size_t NB, std::vector<double> &M) {
+  if (n == 0 || nRows == 0 || NB == 0 || gammaH.size() != n * n || C.size() != nRows * n ||
+      nRows != (twoComponent ? 2u * NB : NB) || n > nRows) return false;
+  std::vector<dcomplex> dmo(n * n), tmp(nRows * n), P(nRows * nRows);
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) dmo[p + q * n] = gammaH[q * n + p];
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, nRows, n, n,
+             dcomplex(1.0, 0.0), C.data(), nRows, dmo.data(), n, dcomplex(0.0, 0.0), tmp.data(), nRows);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans, nRows, nRows, n,
+             dcomplex(1.0, 0.0), tmp.data(), nRows, C.data(), nRows, dcomplex(0.0, 0.0), P.data(), nRows);
+  M.assign(NB * NB, 0.0);
+  for (size_t mu = 0; mu < NB; ++mu)
+    for (size_t nu = 0; nu < NB; ++nu) {
+      auto charge = [&](size_t a, size_t b) {
+        double x = std::real(P[a + b * nRows]);
+        if (twoComponent) x += std::real(P[(NB + a) + (NB + b) * nRows]);
+        return x;
+      };
+      M[mu + nu * NB] = 0.5 * (charge(mu, nu) + charge(nu, mu));
+    }
+  return std::all_of(M.begin(), M.end(), [](double x) { return std::isfinite(x); });
+}
+
+/* Natural orbitals of the charge density M in the metric S: diagonalize S^1/2 M S^1/2, C = S^-1/2 V.
+ * The occupations are the eigenvalues, in descending order, with no clipping and no bound test;
+ * c[ao + k*NB] is natural orbital k. */
+bool ccChargeNaturalOrbitals(const std::vector<double> &M, const std::vector<double> &Sraw, size_t NB,
+                             std::vector<double> &occ, std::vector<double> &c) {
+  if (NB == 0 || NB > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      M.size() != NB * NB || Sraw.size() != NB * NB) return false;
+  std::vector<double> sMat(NB * NB), sEig(NB, 0.0);
+  for (size_t mu = 0; mu < NB; ++mu)
+    for (size_t nu = 0; nu < NB; ++nu) sMat[mu + nu * NB] = 0.5 * (Sraw[mu + nu * NB] + Sraw[nu + mu * NB]);
+  if (HermitianEigen('V', 'U', static_cast<int>(NB), sMat.data(), static_cast<int>(NB), sEig.data()) != 0)
+    return false;
+  const double cutoff = std::numeric_limits<double>::epsilon() * static_cast<double>(NB) * sEig.back();
+  if (!(sEig.front() > cutoff) || !std::isfinite(sEig.back())) return false;
+  std::vector<double> sHalf(NB * NB, 0.0), sInvHalf(NB * NB, 0.0);
+  for (size_t k = 0; k < NB; ++k) {
+    const double sq = std::sqrt(sEig[k]);
+    const double inv = 1.0 / sq;
+    for (size_t i = 0; i < NB; ++i) {
+      const double vi = sMat[i + k * NB];
+      for (size_t j = 0; j < NB; ++j) {
+        const double vj = sMat[j + k * NB];
+        sHalf[i + j * NB] += sq * vi * vj;
+        sInvHalf[i + j * NB] += inv * vi * vj;
+      }
+    }
+  }
+  std::vector<double> mTmp(NB * NB, 0.0), mOrth(NB * NB, 0.0), mEig(NB, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, NB, NB, NB, 1.0,
+             sHalf.data(), NB, M.data(), NB, 0.0, mTmp.data(), NB);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, NB, NB, NB, 1.0,
+             mTmp.data(), NB, sHalf.data(), NB, 0.0, mOrth.data(), NB);
+  if (HermitianEigen('V', 'U', static_cast<int>(NB), mOrth.data(), static_cast<int>(NB), mEig.data()) != 0)
+    return false;
+  std::vector<double> cAll(NB * NB, 0.0);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, NB, NB, NB, 1.0,
+             sInvHalf.data(), NB, mOrth.data(), NB, 0.0, cAll.data(), NB);
+  occ.assign(NB, 0.0);
+  c.assign(NB * NB, 0.0);
+  for (size_t idx = 0; idx < NB; ++idx) {
+    const size_t k = NB - 1u - idx;
+    occ[idx] = mEig[k];
+    std::copy_n(&cAll[k * NB], NB, &c[idx * NB]);
+  }
+  return std::all_of(occ.begin(), occ.end(), [](double x) { return std::isfinite(x); }) &&
+         std::all_of(c.begin(), c.end(), [](double x) { return std::isfinite(x); });
+}
+
+/* The three AO dipole matrices of the calculation, real parts, each [mu + nu*NB]. */
+template <typename IntsT>
+bool ccAoDipoles(const Integrals<IntsT> &ints, size_t NB, std::array<std::vector<double>, 3> &d) {
+  if (!ints.lenElectric) return false;
+  static const char *names[3] = {"X", "Y", "Z"};
+  for (size_t j = 0; j < 3; ++j) {
+    const auto &op = (*ints.lenElectric)[std::string(names[j])];
+    if (!op || op->matrix().dimension() != NB) return false;
+    d[j].assign(NB * NB, 0.0);
+    for (size_t mu = 0; mu < NB; ++mu)
+      for (size_t nu = 0; nu < NB; ++nu) d[j][mu + nu * NB] = std::real(op->matrix()(mu, nu));
+  }
+  return true;
+}
+
+/* A core Hamiltonian that is a spin-free scalar operator has vanishing Z, Y and X Pauli components
+ * (a two-component reference stores them even then). */
+template <typename MatsT>
+bool ccPauliComponentsVanish(const cqmatrix::PauliSpinorMatrices<MatsT> &h) {
+  auto vanishes = [](const cqmatrix::Matrix<MatsT> &m) {
+    const size_t n = m.dimension();
+    for (size_t i = 0; i < n; ++i)
+      for (size_t j = 0; j < n; ++j)
+        if (!(std::abs(m(i, j)) <= 1.0e-12)) return false;
+    return true;
+  };
+  if (h.hasZ() && !vanishes(h.Z())) return false;
+  if (h.hasXY() && (!vanishes(h.Y()) || !vanishes(h.X()))) return false;
+  return true;
+}
+
+/* Tr(O M) for a real AO matrix O and a symmetric charge density M. */
+inline double ccTraceProduct(const std::vector<double> &O, const std::vector<double> &M, size_t NB) {
+  double sum = 0.0;
+  for (size_t mu = 0; mu < NB; ++mu)
+    for (size_t nu = 0; nu < NB; ++nu) sum += O[mu + nu * NB] * M[nu + mu * NB];
+  return sum;
+}
+
+inline std::string ccFormat(double x, int precision = 3) {
+  std::ostringstream os;
+  os << std::scientific << std::setprecision(precision) << x;
+  return os.str();
+}
+
+/* The density kind of a coupled-cluster state: an EOM root or the ground state (AIM CONVENTIONS.md 4.9). */
+inline std::string ccDensityKind(int64_t nativeRoot) {
+  return nativeRoot >= 0 ? "EOM_CC_UNRELAXED" : "CC_LAMBDA_UNRELAXED";
+}
+
+inline std::string ccFixed(double x, int precision = 4) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(precision) << x;
+  return os.str();
+}
+
+/* The thresholds ChronusQ applies when a job sets none (CoupledClusterSettings::eConv and tConv,
+ * EOMSettings::davidson_residual_conv). A job may set looser ones, up to values that no iteration can
+ * fail (ETOL = 1e+2), and the solver then reports success after one step. A state is exported as
+ * converged only when the last iteration of every solve behind it reached these bounds. */
+constexpr double kCcEnergyBound = 1.0e-8;
+constexpr double kCcAmplitudeBound = 1.0e-6;
+constexpr double kCcResidualBound = 1.0e-5;
+
+struct CcConvergenceVerdict {
+  bool established = false;
+  std::string brief;    // for the 127-byte state status; empty when established
+  std::string summary;  // the numbers of the solves behind the state, for the coverage text
+};
+
+/* Whether the solves behind a state had converged, from what the solvers measured in their last
+ * iteration: the T amplitudes for every state, the Lambda amplitudes for a ground-state density, and
+ * the right (and left) Davidson residuals of a root. */
+inline CcConvergenceVerdict ccConvergenceVerdict(
+    const CoupledClusterConvergence &c, int64_t nativeRoot, bool hasDensity) {
+  CcConvergenceVerdict v;
+  std::string failure;
+  auto fail = [&](const std::string &brief, const std::string &why) {
+    if (v.brief.empty()) v.brief = brief;
+    if (!failure.empty()) failure += "; ";
+    failure += why;
+  };
+  std::string numbers;
+  auto addNumbers = [&](const std::string &text) {
+    if (!numbers.empty()) numbers += "; ";
+    numbers += text;
+  };
+
+  if (c.tIterations < 0) {
+    fail("T amplitudes read, not iterated",
+         "T amplitudes read from a restart file, not iterated");
+    addNumbers("T not iterated");
+  } else {
+    addNumbers("T " + std::to_string(c.tIterations) + " dE " + ccFormat(c.tEnergyChange, 1) +
+               " dT " + ccFormat(c.tAmplitudeChange, 1));
+    if (!(c.tEnergyChange <= kCcEnergyBound) || !(c.tAmplitudeChange <= kCcAmplitudeBound))
+      fail("T solve dT " + ccFormat(c.tAmplitudeChange, 1), "T changes above the bounds");
+  }
+  if (nativeRoot < 0) {
+    if (hasDensity) {
+      if (c.lambdaIterations < 0) {
+        fail("Lambda not iterated", "Lambda not iterated");
+        addNumbers("Lambda not iterated");
+      } else {
+        addNumbers("Lambda " + std::to_string(c.lambdaIterations) + " dPE " +
+                   ccFormat(c.lambdaEnergyChange, 1) + " dL " + ccFormat(c.lambdaAmplitudeChange, 1));
+        if (!(c.lambdaEnergyChange <= kCcEnergyBound) || !(c.lambdaAmplitudeChange <= kCcAmplitudeBound))
+          fail("Lambda dL " + ccFormat(c.lambdaAmplitudeChange, 1),
+               "Lambda changes above the bounds");
+      }
+    }
+  } else {
+    const size_t root = static_cast<size_t>(nativeRoot);
+    const bool haveRight = root < c.rightResidual.size() && c.rightResidual[root] >= 0.0;
+    const bool haveLeft = root < c.leftResidual.size() && c.leftResidual[root] >= 0.0;
+    if (!haveRight) {
+      fail("right residual unknown", "right EOM residual not recorded");
+      addNumbers("right residual unknown");
+    } else {
+      addNumbers("right residual " + ccFormat(c.rightResidual[root], 1));
+      if (!(c.rightResidual[root] <= kCcResidualBound))
+        fail("right residual " + ccFormat(c.rightResidual[root], 1),
+             "right EOM residual above the bound");
+    }
+    if (haveLeft) {
+      addNumbers("left residual " + ccFormat(c.leftResidual[root], 1));
+      if (!(c.leftResidual[root] <= kCcResidualBound))
+        fail("left residual " + ccFormat(c.leftResidual[root], 1),
+             "left EOM residual above the bound");
+    } else if (hasDensity) {
+      fail("left residual unknown", "left EOM residual not recorded");
+      addNumbers("left residual unknown");
+    }
+  }
+  v.established = failure.empty();
+  const std::string bounds = "bounds " + ccFormat(kCcEnergyBound, 0) + ", " + ccFormat(kCcAmplitudeBound, 0) +
+      " (residuals " + ccFormat(kCcResidualBound, 0) + "), the ChronusQ defaults; criteria of the run " +
+      ccFormat(c.energyCriterion, 0) + ", " + ccFormat(c.amplitudeCriterion, 0) + ", " +
+      ccFormat(c.davidsonCriterion, 0);
+  v.summary = v.established
+      ? "Converged. Last iteration: " + numbers + "; " + bounds + "."
+      : "NOT CONVERGED: " + failure + ". Last iteration: " + numbers + "; " + bounds +
+        ". The density is that of an unfinished iteration.";
+  return v;
+}
+
+/* The state status line from items in order of priority: an item that does not fit is left out, and
+ * the shorter ones after it may still fit. (appendDataStatus replaces the whole line when one item
+ * overflows; a convergence failure and the occupations must not be lost that way.) */
+inline std::string ccComposeStatus(const std::vector<std::string> &items, size_t cap) {
+  std::string out;
+  for (const auto &item : items) {
+    if (item.empty()) continue;
+    const size_t add = item.size() + (out.empty() ? 0u : 2u);
+    if (out.size() + add > cap) continue;
+    if (!out.empty()) out += "; ";
+    out += item;
+  }
+  return out;
+}
+
+/* Joins text parts into one string of at most `cap` bytes. Droppable parts (explanations) are removed
+ * from the end until the rest fits; the others carry numbers and facts and are never removed. */
+inline std::string ccFitText(const std::vector<std::pair<std::string, bool>> &parts, size_t cap) {
+  std::vector<bool> keep(parts.size(), true);
+  auto joined = [&]() {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (!keep[i] || parts[i].first.empty()) continue;
+      if (!out.empty()) out += ' ';
+      out += parts[i].first;
+    }
+    return out;
+  };
+  std::string out = joined();
+  for (size_t i = parts.size(); i-- > 0 && out.size() > cap;) {
+    if (!parts[i].second) continue;
+    keep[i] = false;
+    out = joined();
+  }
+  if (out.size() > cap) {  // not reachable with the parts in use; the file must stay loadable
+    out.resize(cap - 3);
+    out += "...";
+  }
+  return out;
+}
+
+template <typename MatsT, typename IntsT>
+void populateCoupledClusterTyped(
+    WavefunctionSnapshot &snap, SingleSlater<MatsT, IntsT> &ref, const EMPerturbation &pert,
+    const ExportMetadata &meta, const CoupledClusterExport &cc) {
+  const bool restricted = cc.restricted;
+  const bool anyDensity = std::any_of(cc.states.begin(), cc.states.end(),
+      [](const CoupledClusterStateExport &s) { return !s.gamma.empty(); });
+  ExportMetadata refMeta = meta;
+  if (anyDensity) {
+    refMeta.methodName = cc.method.empty() ? std::string("CC") : cc.method;
+  } else {
+    /* No coupled-cluster density: the selected state is the reference determinant and keeps the label
+     * of the reference method; the coupled-cluster states follow as records without a density. */
+    refMeta.methodName.clear();
+    refMeta.title = meta.title + " (reference determinant only: this job forms no density)";
+  }
+  refMeta.densityKind.clear();
+  refMeta.selectedRoot = 0;
+  refMeta.sourceCalculationCompleted = true;
+  refMeta.sourceCalculationConverged = singleSlaterExportConverged(true, meta.sourceCalculationSkipped);
+  populateSingleSlaterTyped(snap, ref, pert, refMeta, false);
+  snap.isKSDFT = false;
+
+  const std::string noPairReason =
+      "the ChronusQ coupled-cluster code forms no two-particle density: the Lambda and EOM density routines "
+      "build only the one-particle blocks oo, ov, vo and vv, so there is no pair density from which "
+      "basin interaction energies could be formed";
+
+  /* States of the run that carry no density: records with a stated reason, never selected. */
+  auto addStateWithoutDensity = [&](int64_t id, const CoupledClusterStateExport &st) {
+    StateIdentityRecord record;
+    record.stateId = id;
+    record.producer = "ChronusQ";
+    record.method = st.method.empty() ? cc.method : st.method;
+    record.densityKind = ccDensityKind(st.nativeRoot);
+    record.hasNativeRoot = st.nativeRoot >= 0;
+    record.nativeRoot = st.nativeRoot;
+    record.nativeRootIndexBase = st.nativeRoot >= 0 ? 0 : -1;
+    record.nativeRootResolved = st.nativeRoot >= 0;
+    record.symmetry = "A";
+    record.spinSector = stateSpinSector(snap);
+    record.label = st.nativeRoot >= 0 ? "ChronusQ " + record.method + " root " + std::to_string(st.nativeRoot)
+                                      : "ChronusQ " + record.method + " ground state";
+    record.hasEnergy = st.hasEnergy && std::isfinite(st.energyHartree) && cc.electronShift == 0;
+    record.energyHartree = record.hasEnergy ? st.energyHartree : 0.0;
+    record.solved = true;
+    const CcConvergenceVerdict verdict = ccConvergenceVerdict(cc.convergence, st.nativeRoot, false);
+    record.converged = verdict.established;
+    record.selected = false;
+    std::vector<std::string> status;
+    if (!verdict.established) status.push_back("NOT CONVERGED: " + verdict.brief);
+    if (cc.electronShift != 0) status.push_back("N+shift electrons, no energy for the N-electron file");
+    status.push_back("no one-particle density formed by ChronusQ for this state");
+    status.push_back("no point-group symmetry used: irrep A of C1");
+    record.dataStatus = ccComposeStatus(status, kStateTextMax);
+    appendStateIdentity(snap, std::move(record));
+    const std::string why = st.densityUnavailableReason.empty()
+        ? std::string("the ChronusQ coupled-cluster code forms no one-particle density for this method")
+        : st.densityUnavailableReason;
+    snap.presetCoverage.push_back({id, 1, {"electron"}, record.densityKind, "UNAVAILABLE", why});
+    snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, record.densityKind, "UNAVAILABLE", noPairReason});
+  };
+
+  if (!anyDensity) {
+    if (cc.sourceSkippedScf) {
+      /* A restart that skips the SCF leaves the reference object without its orbitals: the reference
+       * state of this file would be made of uninitialized memory. There is nothing sound to write. */
+      std::fprintf(stderr, "[AIM] coupled-cluster export refused: the SCF was skipped, so the reference "
+                           "orbitals are not in the reference object, and the job forms no density\n");
+      snap.basisExportValid = false;
+      return;
+    }
+    int64_t nextId = static_cast<int64_t>(snap.stateIdentities.size());
+    for (const auto &st : cc.states) addStateWithoutDensity(nextId++, st);
+    return;
+  }
+
+  // Validate the data against the reference before anything is derived from it.
+  const size_t NB = ref.nAlphaOrbital();
+  const size_t nMO = cc.nMO;
+  const bool shapeOk = restricted ? (ref.nC == 1 && ref.iCS) : (ref.nC == 2);
+  const size_t nRows = NB * static_cast<size_t>(ref.nC);
+  if (!shapeOk || NB == 0 || nMO == 0 || cc.nRows != nRows || nMO > nRows ||
+      cc.moCoefficients.size() != nRows * nMO || !ref.aoints_ || !ref.aoints_->overlap ||
+      ref.aoints_->overlap->matrix().dimension() != NB || !snap.basisExportValid ||
+      !std::all_of(cc.moCoefficients.begin(), cc.moCoefficients.end(),
+                   [](const dcomplex &x) { return std::isfinite(x.real()) && std::isfinite(x.imag()); })) {
+    std::fprintf(stderr, "[AIM] coupled-cluster export refused: the density, orbital and reference "
+                         "dimensions do not agree\n");
+    snap.basisExportValid = false;
+    return;
+  }
+  const UnfoldedBasisData ubasis = unfoldBasis(ref.molecule(), ref.basisSet(), false);
+  const int32_t nPrimL = snap.largePrims.nPrimitives;
+  if (!ubasis.valid || nPrimL <= 0) {
+    snap.basisExportValid = false;
+    return;
+  }
+  std::vector<double> sAO(NB * NB);
+  for (size_t mu = 0; mu < NB; ++mu)
+    for (size_t nu = 0; nu < NB; ++nu)
+      sAO[mu + nu * NB] = reVal(ref.aoints_->overlap->matrix()(mu, nu));
+  std::array<std::vector<double>, 3> dipoleAO;
+  const bool haveDipoleInts = ccAoDipoles(*ref.aoints_, NB, dipoleAO);
+
+  // The reference determinant's own AO charge density, to calibrate the one-electron energy evaluator:
+  // its occupied orbitals are the first columns of the orbitals of the calculation.
+  std::vector<double> mRef(NB * NB, 0.0);
+  {
+    const size_t nOcc = restricted ? static_cast<size_t>(ref.nOA) : static_cast<size_t>(ref.nO);
+    for (size_t i = 0; i < nOcc && i < nMO; ++i)
+      for (size_t mu = 0; mu < NB; ++mu)
+        for (size_t nu = 0; nu < NB; ++nu) {
+          const dcomplex a = cc.moCoefficients[mu + i * nRows];
+          const dcomplex b = cc.moCoefficients[nu + i * nRows];
+          double x = std::real(a * std::conj(b));
+          if (restricted) x *= 2.0;
+          else x += std::real(cc.moCoefficients[(NB + mu) + i * nRows] *
+                              std::conj(cc.moCoefficients[(NB + nu) + i * nRows]));
+          mRef[mu + nu * NB] += x;
+        }
+  }
+
+  // Replace the reference state by the coupled-cluster states.
+  snap.oneRDMs.clear();
+  snap.twoRDMs.clear();
+  snap.stateIdentities.clear();
+  snap.presetCoverage.clear();
+  snap.rhfDeterminant1RdmUnavailableReason.clear();
+  snap.rhfDeterminant2RdmUnavailableReason.clear();
+  snap.nActive = 0;
+  snap.activeIndices0.clear();
+  snap.nFixedInactiveOrbitals = -1;
+  snap.gasSpaces.clear();
+  snap.pairUnavailable = true;
+  snap.nRoots = static_cast<int32_t>(cc.states.size());
+  snap.stateAverage = false;
+  snap.saWeights.clear();
+
+  /* NEVARIATION: the coupled-cluster calculation occupies more spinors than the reference has electrons, so
+   * its densities describe the system with one electron more (a neutral atom built on cation orbitals). The
+   * file then describes that system: its charge and electron count follow the density. The multiplicity
+   * is the lowest one the electron parity allows; the spin state of the changed determinant is not known. */
+  if (cc.electronShift != 0) {
+    if (cc.electronShift != 1 || restricted) {
+      std::fprintf(stderr, "[AIM] coupled-cluster export refused: the calculation changes the electron number by %lld "
+                           "(NEVARIATION); only +1 on a two-component reference is exported, because the spin state "
+                           "of the changed determinant is not known\n",
+                   static_cast<long long>(cc.electronShift));
+      snap.basisExportValid = false;
+      return;
+    }
+    snap.nElectrons += static_cast<int32_t>(cc.electronShift);
+    snap.netCharge -= static_cast<int32_t>(cc.electronShift);
+    snap.multiplicity = (snap.nElectrons % 2 == 0) ? 1 : 2;
+  }
+
+  const double occLimit = restricted ? 2.0 : 1.0;
+  const double dipoleTol = 1.0e-7;
+  struct Prepared {
+    bool ok = false;
+    std::vector<dcomplex> gammaH;
+    CcDensityStats stats;
+    std::vector<double> chargeM;
+    std::vector<double> noOcc, noC;
+    double noOccMin = 0.0, noOccMax = 0.0;
+    size_t noBelow = 0, noAbove = 0;
+    double traceM = 0.0;
+    bool dipoleChecked = false;
+    double dipoleErr = 0.0, dipoleNoErr = 0.0, dipoleImagNative = 0.0;
+    std::string refusal;
+  };
+  std::vector<Prepared> prepared(cc.states.size());
+  for (size_t s = 0; s < cc.states.size(); ++s) {
+    const auto &st = cc.states[s];
+    Prepared &pr = prepared[s];
+    if (st.gamma.empty()) continue;
+    if (st.gamma.size() != nMO * nMO ||
+        !ccHermitianPart(st.gamma, nMO, occLimit, pr.gammaH, pr.stats)) {
+      pr.refusal = "the density could not be symmetrized";
+      continue;
+    }
+    if (!(std::abs(pr.stats.traceRe - static_cast<double>(snap.nElectrons)) <= 1.0e-6 * (1.0 + snap.nElectrons)) ||
+        !(std::abs(pr.stats.traceIm) <= 1.0e-6)) {
+      pr.refusal = "the trace of the density (" + ccFixed(pr.stats.traceRe, 8) + ") is not the electron count (" +
+                   std::to_string(snap.nElectrons) + ")";
+      continue;
+    }
+    if (!ccAoChargeDensity(pr.gammaH, nMO, cc.moCoefficients, nRows, !restricted, NB, pr.chargeM) ||
+        !ccChargeNaturalOrbitals(pr.chargeM, sAO, NB, pr.noOcc, pr.noC)) {
+      pr.refusal = "the natural orbitals could not be formed";
+      continue;
+    }
+    pr.noOccMin = pr.noOcc.back();
+    pr.noOccMax = pr.noOcc.front();
+    for (double x : pr.noOcc) {
+      if (!(x >= -kCcOccTol)) ++pr.noBelow;
+      if (!(x <= 2.0 + kCcOccTol)) ++pr.noAbove;
+    }
+    for (size_t mu = 0; mu < NB; ++mu)
+      for (size_t nu = 0; nu < NB; ++nu) pr.traceM += pr.chargeM[mu + nu * NB] * sAO[nu + mu * NB];
+    // The payload must reproduce the density it stands for (AO matrices and natural orbitals).
+    double maxM = 0.0, maxResidual = 0.0;
+    for (size_t mu = 0; mu < NB; ++mu)
+      for (size_t nu = 0; nu < NB; ++nu) {
+        double rec = 0.0;
+        for (size_t k = 0; k < NB; ++k) rec += pr.noOcc[k] * pr.noC[mu + k * NB] * pr.noC[nu + k * NB];
+        maxM = std::max(maxM, std::abs(pr.chargeM[mu + nu * NB]));
+        maxResidual = std::max(maxResidual, std::abs(rec - pr.chargeM[mu + nu * NB]));
+      }
+    if (maxResidual > 1.0e-9 * (1.0 + maxM)) {
+      pr.refusal = "the natural orbitals do not reproduce the AO density (" + ccFormat(maxResidual) + ")";
+      continue;
+    }
+    // The native check: the coupled-cluster code's own dipole contraction against the exported density.
+    if (st.hasNativeDipole && haveDipoleInts) {
+      pr.dipoleChecked = true;
+      std::vector<double> mNo(NB * NB, 0.0);
+      for (size_t k = 0; k < NB; ++k)
+        for (size_t mu = 0; mu < NB; ++mu)
+          for (size_t nu = 0; nu < NB; ++nu) mNo[mu + nu * NB] += pr.noOcc[k] * pr.noC[mu + k * NB] * pr.noC[nu + k * NB];
+      for (size_t j = 0; j < 3; ++j) {
+        const double fromGamma = ccTraceProduct(dipoleAO[j], pr.chargeM, NB);
+        const double fromNo = ccTraceProduct(dipoleAO[j], mNo, NB);
+        pr.dipoleErr = std::max(pr.dipoleErr, std::abs(fromGamma - st.nativeDipoleAU[j]));
+        pr.dipoleNoErr = std::max(pr.dipoleNoErr, std::abs(fromNo - st.nativeDipoleAU[j]));
+        pr.dipoleImagNative = std::max(pr.dipoleImagNative, std::abs(st.nativeDipoleImagAU[j]));
+      }
+      if (pr.dipoleErr > dipoleTol || pr.dipoleNoErr > dipoleTol) {
+        pr.refusal = "the native dipole check failed (density " + ccFormat(pr.dipoleErr) +
+                     ", natural orbitals " + ccFormat(pr.dipoleNoErr) + ")";
+        continue;
+      }
+    }
+    pr.ok = true;
+  }
+
+  // The selected state: the requested one, else the first with a usable density.
+  int64_t selected = -1;
+  if (meta.selectedRoot >= 0 && static_cast<size_t>(meta.selectedRoot) < prepared.size() &&
+      prepared[static_cast<size_t>(meta.selectedRoot)].ok) selected = meta.selectedRoot;
+  for (size_t s = 0; selected < 0 && s < prepared.size(); ++s)
+    if (prepared[s].ok) selected = static_cast<int64_t>(s);
+  if (selected < 0) {
+    for (size_t s = 0; s < prepared.size(); ++s)
+      if (!prepared[s].refusal.empty())
+        std::fprintf(stderr, "[AIM] coupled-cluster state %zu not exported: %s\n", s, prepared[s].refusal.c_str());
+    snap.basisExportValid = false;
+    return;
+  }
+  snap.selectedStateId = selected;
+
+  // Reference orbitals in the order of the density, as extended orbitals (spatial references only).
+  if (restricted) {
+    snap.nExtMO = static_cast<int32_t>(nMO);
+    snap.extMoPrimRe.assign(nMO * static_cast<size_t>(nPrimL), 0.0);
+    snap.extMoPrimIm.clear();
+    for (size_t m = 0; m < nMO; ++m)
+      for (const auto &map : ubasis.aoToLarge) {
+        snap.extMoPrimRe[m * static_cast<size_t>(nPrimL) + static_cast<size_t>(map.primIdx)] +=
+            std::real(cc.moCoefficients[static_cast<size_t>(map.aoIdx) + m * nRows]) * map.weight;
+      }
+  }
+
+  if (!restricted) {
+    /* The spinors of the file are the orbitals of the calculation, in the order of the density (the
+     * reference object holds them only after an SCF; a restart that skips the SCF reads them). */
+    if (snap.nSpinors != static_cast<int32_t>(nMO) ||
+        snap.largeAlphaBetaReIm.size() != nMO * static_cast<size_t>(nPrimL) * 4u) {
+      std::fprintf(stderr, "[AIM] coupled-cluster export refused: the spinor list does not match the density\n");
+      snap.basisExportValid = false;
+      return;
+    }
+    if (cc.sourceSkippedScf)  // the orbital energies of an SCF that did not run are not known
+      std::fill(snap.spinorEnergies.begin(), snap.spinorEnergies.end(), 0.0);
+    snap.largeAlphaBetaReIm.assign(nMO * static_cast<size_t>(nPrimL) * 4u, 0.0);
+    for (size_t p = 0; p < nMO; ++p)
+      for (const auto &map : ubasis.aoToLarge) {
+        const dcomplex ca = cc.moCoefficients[static_cast<size_t>(map.aoIdx) + p * nRows];
+        const dcomplex cb = cc.moCoefficients[(NB + static_cast<size_t>(map.aoIdx)) + p * nRows];
+        double *dst = &snap.largeAlphaBetaReIm[(p * static_cast<size_t>(nPrimL) + static_cast<size_t>(map.primIdx)) * 4u];
+        dst[0] += ca.real() * map.weight;
+        dst[1] += ca.imag() * map.weight;
+        dst[2] += cb.real() * map.weight;
+        dst[3] += cb.imag() * map.weight;
+      }
+  }
+
+  // The primary payload: natural orbitals of the selected state, occupations unclipped.
+  {
+    const Prepared &pr = prepared[static_cast<size_t>(selected)];
+    size_t nKeep = 0;
+    for (double x : pr.noOcc) if (std::abs(x) > 1.0e-12) ++nKeep;
+    snap.nMO = static_cast<int32_t>(nKeep);
+    snap.moOcc.assign(nKeep, 0.0);
+    snap.moEnergies.clear();
+    snap.moSpin.assign(nKeep, "Alpha and Beta");
+    snap.moPrimRe.assign(nKeep * static_cast<size_t>(nPrimL), 0.0);
+    snap.moPrimIm.clear();
+    size_t kept = 0;
+    for (size_t k = 0; k < NB && kept < nKeep; ++k) {
+      if (!(std::abs(pr.noOcc[k]) > 1.0e-12)) continue;
+      snap.moOcc[kept] = pr.noOcc[k];
+      for (const auto &map : ubasis.aoToLarge)
+        snap.moPrimRe[kept * static_cast<size_t>(nPrimL) + static_cast<size_t>(map.primIdx)] +=
+            pr.noC[static_cast<size_t>(map.aoIdx) + k * NB] * map.weight;
+      ++kept;
+    }
+    if (!restricted) {
+      // Two-component files carry all charge natural orbitals as the extended set.
+      snap.nExtMO = static_cast<int32_t>(NB);
+      snap.extMoPrimRe.assign(NB * static_cast<size_t>(nPrimL), 0.0);
+      snap.extMoPrimIm.clear();
+      for (size_t k = 0; k < NB; ++k)
+        for (const auto &map : ubasis.aoToLarge)
+          snap.extMoPrimRe[k * static_cast<size_t>(nPrimL) + static_cast<size_t>(map.primIdx)] +=
+              pr.noC[static_cast<size_t>(map.aoIdx) + k * NB] * map.weight;
+      // Spinor occupations: the diagonal of the selected state's Hermitian density.
+      for (size_t p = 0; p < nMO && p < snap.spinorOcc.size(); ++p)
+        snap.spinorOcc[p] = std::real(pr.gammaH[p * nMO + p]);
+    }
+  }
+
+  // Density blocks, state records and the coverage each one states.
+  for (size_t s = 0; s < cc.states.size(); ++s) {
+    const auto &st = cc.states[s];
+    const Prepared &pr = prepared[s];
+    const int64_t id = static_cast<int64_t>(s);
+    if (!pr.ok) {
+      CoupledClusterStateExport shown = st;
+      if (!pr.refusal.empty()) shown.densityUnavailableReason = "export refused: " + pr.refusal;
+      addStateWithoutDensity(id, shown);
+      if (id == selected) snap.basisExportValid = false;
+      continue;
+    }
+    /* The coupled-cluster kinds of CONVENTIONS.md 4.9: the density of a ground state from its Lambda and T
+     * amplitudes, or of an EOM-CC state from its left and right vectors, with no orbital response. The
+     * truncation (CCSD, DF-CCSD) is in the method of the state record. */
+    const std::string kind = ccDensityKind(st.nativeRoot);
+    RDM1Block block;
+    block.stateIndex0 = static_cast<int32_t>(s);
+    block.stateId = id;
+    block.kind = kind;
+    block.spinComponent = restricted ? "spin_summed" : "spinor";
+    block.dimension = static_cast<int32_t>(nMO);
+    block.re.assign(nMO * nMO, 0.0);
+    if (!restricted) block.im.assign(nMO * nMO, 0.0);
+    for (size_t i = 0; i < nMO * nMO; ++i) {
+      block.re[i] = pr.gammaH[i].real();
+      if (!restricted) block.im[i] = pr.gammaH[i].imag();
+    }
+    snap.oneRDMs.push_back(std::move(block));
+
+    StateIdentityRecord record;
+    record.stateId = id;
+    record.producer = "ChronusQ";
+    record.method = st.method.empty() ? cc.method : st.method;
+    record.densityKind = kind;
+    record.hasNativeRoot = st.nativeRoot >= 0;
+    record.nativeRoot = st.nativeRoot;
+    record.nativeRootIndexBase = st.nativeRoot >= 0 ? 0 : -1;
+    record.nativeRootResolved = st.nativeRoot >= 0;
+    record.symmetry = "A";
+    record.spinSector = stateSpinSector(snap);
+    if (restricted) {
+      // The spin-adapted closed-shell equations describe singlets only.
+      record.hasMultiplicity = true;
+      record.multiplicity = 1;
+      record.spinSector += "; multiplicity=1";
+    }
+    record.label = st.nativeRoot >= 0 ? "ChronusQ " + record.method + " root " + std::to_string(st.nativeRoot)
+                                      : "ChronusQ " + record.method + " ground state";
+    record.hasEnergy = st.hasEnergy && std::isfinite(st.energyHartree);
+    record.energyHartree = record.hasEnergy ? st.energyHartree : 0.0;
+    record.solved = true;
+    /* The converged flag is the solvers: the last iteration of every solve behind the state must have
+     * reached the ChronusQ default thresholds, whatever criterion the job set. */
+    const CcConvergenceVerdict verdict = ccConvergenceVerdict(cc.convergence, st.nativeRoot, true);
+    record.converged = verdict.established;
+    record.selected = id == selected;
+    record.primaryPayloadIsStateDensity = true;
+    /* The state text holds 127 bytes. Items in order of priority; one that does not fit is left out:
+     * a failed convergence, natural occupations outside [0,2], what the density is, the missing pair
+     * density, the occupation range, the size of the dropped part. */
+    /* Outside the range of a density matrix: a spin-orbital eigenvalue of the Hermitian part below 0 or
+     * above 1 (above 2 for the spin-summed density of a closed-shell reference), or a natural occupation
+     * of the charge density below 0 or above 2. The numbers and counts are in the coverage text. */
+    const bool outsideRange = pr.noBelow + pr.noAbove + pr.stats.nBelowZero + pr.stats.nAboveLimit > 0;
+    const std::string occText = "NO occ " + ccFixed(pr.noOccMin, 6) + ".." + ccFixed(pr.noOccMax, 6) + " unclipped";
+    std::vector<std::string> status;
+    if (!verdict.established) status.push_back("NOT CONVERGED: " + verdict.brief);
+    if (outsideRange) status.push_back("occupations OUTSIDE range");
+    status.push_back(st.nativeRoot >= 0 ? "EOM L/R 1-RDM, unrelaxed, Herm. part"
+                                        : "Lambda 1-RDM, unrelaxed, Herm. part");
+    status.push_back("no 2-RDM");
+    status.push_back(occText);
+    status.push_back("anti-Herm " + ccFormat(pr.stats.antiHermitianMax, 1));
+    if (!record.hasEnergy) status.push_back("state energy unavailable");
+    record.dataStatus = ccComposeStatus(status, kStateTextMax);
+    appendStateIdentity(snap, std::move(record));
+
+    /* The coverage text holds 1023 bytes (AIM refuses a longer one): the facts and numbers are kept,
+     * the explanations are dropped first when the text does not fit. */
+    std::vector<std::pair<std::string, bool>> parts;
+    parts.push_back({std::string("Hermitian part (g+g^+)/2 of the unrelaxed (no orbital response) coupled-cluster "
+                                 "one-particle density g_pq = expectation value of a+_p a_q, from the ChronusQ code, "
+                                 "built from ") +
+                     (st.nativeRoot >= 0 ? "the left and right EOM vectors of this root"
+                                         : "the ground-state Lambda and T amplitudes") +
+                     (restricted ? "; spin-summed, closed-shell RHF reference."
+                                 : "; spin-orbital basis, two-component reference."), false});
+    parts.push_back({"Trace " + ccFixed(pr.stats.traceRe, 10) + " (Im " + ccFormat(pr.stats.traceIm, 1) + "), " +
+                     std::to_string(snap.nElectrons) + " electrons.", false});
+    parts.push_back({"Dropped anti-Hermitian part: max " + ccFormat(pr.stats.antiHermitianMax, 2) +
+                     ", norm " + ccFormat(pr.stats.antiHermitianFro, 2) + ".", false});
+    parts.push_back({"It gives zero (real symmetric operators) or purely imaginary (Hermitian operators) "
+                     "expectation values.", true});
+    parts.push_back({"Hermitian-part eigenvalues " + ccFixed(pr.stats.occMin, 6) + " .. " +
+                     ccFixed(pr.stats.occMax, 6) + " (" + std::to_string(pr.stats.nBelowZero) + " below 0, " +
+                     std::to_string(pr.stats.nAboveLimit) + " above " + (restricted ? "2" : "1") +
+                     "); charge natural occupations, unclipped, " +
+                     ccFixed(pr.noOccMin, 6) + " .. " + ccFixed(pr.noOccMax, 6) + " (" +
+                     std::to_string(pr.noBelow) + " below 0, " + std::to_string(pr.noAbove) + " above 2).", false});
+    parts.push_back({"A coupled-cluster density need not be N-representable.", true});
+    if (pr.dipoleChecked)
+      parts.push_back({"Native dipole check: density and natural orbitals agree with the coupled-cluster dipole to " +
+                       ccFormat(std::max(pr.dipoleErr, pr.dipoleNoErr), 1) + " au.", false});
+    parts.push_back({verdict.summary, false});
+    if (cc.electronShift != 0)
+      parts.push_back({"NEVARIATION +" + std::to_string(cc.electronShift) + ": the density of the system with " +
+                       std::to_string(snap.nElectrons) + " electrons, on the orbitals of the reference with " +
+                       std::to_string(snap.nElectrons - static_cast<int32_t>(cc.electronShift)) + ".", false});
+    if (std::abs(st.energyImagHartree) > 1.0e-8)
+      parts.push_back({"Imaginary part of the state energy: " + ccFormat(st.energyImagHartree, 2) + " Eh.", false});
+    if (cc.nFrozenCore > 0 || cc.nFrozenVirtual > 0)
+      parts.push_back({"Frozen: " + std::to_string(cc.nFrozenCore) + " core (reference occupation, uncorrelated), " +
+                       std::to_string(cc.nFrozenVirtual) + " virtual (empty).", false});
+    if (!cc.note.empty()) parts.push_back({cc.note, true});
+    const std::string reason = ccFitText(parts, 1000);
+    snap.presetCoverage.push_back({id, 1, {"electron"}, kind, "AVAILABLE", reason});
+    snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "UNAVAILABLE", noPairReason});
+  }
+
+  // Native energy manifest of the selected state, where its terms can be reproduced.
+  {
+    const std::string label = cc.states[static_cast<size_t>(selected)].nativeRoot >= 0
+        ? "EOMCCSD_ROOT_" + std::to_string(cc.states[static_cast<size_t>(selected)].nativeRoot)
+        : std::string("CCSD_LAMBDA_GROUND");
+    const Prepared &pr = prepared[static_cast<size_t>(selected)];
+    const auto &st = cc.states[static_cast<size_t>(selected)];
+    auto &tpi = ref.aoints_->TPI;
+    recordTwoElectronApproximationProvenance<IntsT>(snap, tpi);
+    auto withhold = [&](const std::string &why) {
+      withholdCorrelatedEnergyManifest<IntsT>(snap, tpi, why);
+    };
+    snap.nativeEnergy = NativeEnergyManifest{};
+    if (const std::string why = nativeEnergyWithholdReason(ref, snap, refMeta); !why.empty()) {
+      withhold(why);
+    } else if (snap.hasExtFieldFrame) {
+      withhold("applied field: the energy decomposition is not exported");
+    } else if (!st.hasEnergy || !std::isfinite(st.energyHartree)) {
+      withhold("no energy for the selected state");
+    } else if (!ref.coreH) {
+      withhold("the SCF was skipped: the core Hamiltonian of the reference was not built");
+    } else if (ref.coreH->S().dimension() != NB || !ccPauliComponentsVanish(*ref.coreH)) {
+      withhold("the core Hamiltonian is not a spin-free scalar operator");
+    } else {
+      std::vector<double> hS(NB * NB);
+      for (size_t mu = 0; mu < NB; ++mu)
+        for (size_t nu = 0; nu < NB; ++nu) hS[mu + nu * NB] = reVal(ref.coreH->S()(mu, nu));
+      const double rawRef = ccTraceProduct(hS, mRef, NB);
+      const double refOb = std::real(ref.OBEnergy);
+      /* ChronusQ writes OBEnergy = 1/2 Tr(P_S H_S) with P_S the spin sum of the density and H_S the
+       * spin sum of the core Hamiltonian; the evaluator is used only if it reproduces that energy of
+       * the reference determinant. */
+      const double calibration = rawRef != 0.0 ? refOb / rawRef : 0.0;
+      if (!(std::abs(calibration - 0.5) < 1.0e-8)) {
+        withhold("the one-electron energy evaluator does not reproduce the reference determinant's energy (ratio " +
+                 ccFormat(calibration, 3) + ")");
+      } else {
+        const double e1 = calibration * ccTraceProduct(hS, pr.chargeM, NB);
+        const double nuclear = ref.molecule().nucRepEnergy;
+        const double total = st.energyHartree;
+        snap.nativeEnergy = makeNativeEnergyManifest(
+            label,
+            {{"nuclear_repulsion", nuclear},
+             {"one_electron", e1},
+             {"two_electron", total - nuclear - e1},
+             {"exchange_correlation", 0.0}},
+            total);
+      }
+    }
+  }
+}
+
+
 template <typename MatsT, typename IntsT>
 WavefunctionSnapshot::QuantumSpeciesExport buildQuantumSpeciesExport(
     const std::string &label,
@@ -3736,6 +4580,26 @@ WavefunctionSnapshot extractSnapshotFromPostHartreeFock(
   return snap;
 }
 
+WavefunctionSnapshot extractSnapshotFromCoupledCluster(
+    SingleSlaterBase &reference, const EMPerturbation &pert, const CoupledClusterExport &cc,
+    const ExportMetadata &meta) {
+  WavefunctionSnapshot snap;
+  if (auto *p = dynamic_cast<SingleSlater<double, double> *>(&reference))
+    populateCoupledClusterTyped(snap, *p, pert, meta, cc);
+  else if (auto *p = dynamic_cast<SingleSlater<dcomplex, double> *>(&reference))
+    populateCoupledClusterTyped(snap, *p, pert, meta, cc);
+  else
+    snap.basisExportValid = false;  // complex integrals (GIAO) are not coupled-cluster references
+  finalizeStateRdmLinks(snap);
+  attachNative4cOperatorMetadata(snap);
+  return snap;
+}
+
+bool coupledClusterExportRequested() {
+  const char *envDir = std::getenv("CHRONUSQ_AIM_EXPORT_DIR");
+  return envDir && *envDir;
+}
+
 namespace {
 std::string sanitizeStem(const std::string &stem) {
   std::filesystem::path p(stem);
@@ -3921,6 +4785,57 @@ void autoExportPostHartreeFock(
   writeH5File(outH5, snap);
 #endif
   maybeRunDirectExport(snap, outPath, outH5, envDir, meta.stem);
+}
+
+void autoExportCoupledCluster(
+    SingleSlaterBase &reference, const EMPerturbation &pert,
+    const std::string &stem, const CoupledClusterExport &cc) {
+  if (MPIRank(reference.comm) != 0) return;
+  const char *envDir = std::getenv("CHRONUSQ_AIM_EXPORT_DIR");
+  if (!envDir || !*envDir) return;
+  ExportMetadata meta;
+  meta.outputDir = envDir;
+  meta.stem = sanitizeStem(stem);
+  meta.title = "ChronusQ " + (cc.eomType.empty() ? cc.method : "EOM-" + cc.method + " " + cc.eomType);
+  meta.methodName = cc.method;
+  meta.sourceCalculationCompleted = true;
+  meta.sourceCalculationSkipped = reference.scfControls.scfAlg == _SKIP_SCF;
+  meta.sourceCalculationConverged =
+      singleSlaterExportConverged(true, meta.sourceCalculationSkipped);
+
+  /* One file for the selected state (the first with a density) and one for each other state with a
+   * density, so that AIM, which reads one selected state of a file, can analyse every root. */
+  std::vector<size_t> withDensity;
+  for (size_t s = 0; s < cc.states.size(); ++s)
+    if (!cc.states[s].gamma.empty()) withDensity.push_back(s);
+  if (withDensity.empty()) withDensity.push_back(0u);  // the reference state and the records without density
+  bool first = true;
+  for (size_t s : withDensity) {
+    ExportMetadata m = meta;
+    m.selectedRoot = static_cast<int64_t>(s);
+    if (!first && s < cc.states.size() && cc.states[s].nativeRoot >= 0)
+      m.stem = meta.stem + "_eomroot" + std::to_string(cc.states[s].nativeRoot);
+    else if (!first)
+      m.stem = meta.stem + "_state" + std::to_string(s);
+    auto snap = extractSnapshotFromCoupledCluster(reference, pert, cc, m);
+    if (!snap.basisExportValid) {
+      std::fprintf(stderr, "[AIM] coupled-cluster state %zu: nothing written\n", s);
+      first = false;
+      continue;
+    }
+    reportWithheldNativeData(snap, m);
+    std::string outPath, outH5;
+#ifdef CQ_ENABLE_AIM_WFX
+    outPath = (std::filesystem::path(envDir) / (m.stem + ".wfx")).string();
+    writeWfxFile(outPath, snap);
+#endif
+#ifdef CQ_ENABLE_AIM_H5
+    outH5 = (std::filesystem::path(envDir) / (m.stem + ".aimh5")).string();
+    writeH5File(outH5, snap);
+#endif
+    if (first) maybeRunDirectExport(snap, outPath, outH5, envDir, m.stem);
+    first = false;
+  }
 }
 
 } // namespace aim

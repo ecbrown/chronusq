@@ -843,6 +843,7 @@ namespace ChronusQ{
       pseudoEnergy = PEOneBody + 0.25 * PETwoBodyL2 + 0.5 * (PETwoBodyL2Val + PETwoBodyL1);
 
       double dL = L_old.norm();
+      this->intermediates_.aimConvergence.recordLambda(static_cast<int64_t>(iter), std::abs(pseudoEnergy - PE_old), dL);
 
       std::cout << "    ";
       std::cout << std::setw(5) << iter;

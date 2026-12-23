@@ -675,6 +675,8 @@ namespace ChronusQ {
           RelRes[i] = R->norm2F(i, 1);
           SiConv[j].residual_norm = RelRes[i];
           SiConv[j].residual = RelRes[i] < this->convCrit_;
+          if (this->lastResidualNorms.size() <= j) this->lastResidualNorms.resize(j + 1, -1.0);
+          this->lastResidualNorms[j] = RelRes[i];
           std::cout << "        Root " << std::setw(5) << std::right << j
                     << " 2nd order lowering " << std::right << std::setw(20) << RelRes[i]*RelRes[i] 
                     << " norm " << std::right << std::setw(20) << RelRes[i] << std::endl;
@@ -1449,6 +1451,8 @@ namespace ChronusQ {
           RelRes[i] = R->norm2F(i, 1);
           SiConv[j].residual_norm = RelRes[i];
           SiConv[j].residual = RelRes[i] < this->convCrit_;
+          if (this->lastResidualNorms.size() <= j) this->lastResidualNorms.resize(j + 1, -1.0);
+          this->lastResidualNorms[j] = RelRes[i];
           std::cout << "        Root " << std::setw(5) << std::right << j
                     << " 2nd order lowering " << std::right << std::setw(20) << RelRes[i]*RelRes[i] 
                     << " norm " << std::right << std::setw(20) << RelRes[i] << std::endl;

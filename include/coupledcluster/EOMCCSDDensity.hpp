@@ -593,4 +593,41 @@ namespace ChronusQ{
 
   }
 
+  /*
+   *  AIM export. The blocks Rho_ij, Rho_ia, Rho_ai and Rho_ab hold, after buildDensity, the one-particle
+   *  density gamma_pq = <L| exp(-T) a_p^+ a_q exp(T) |R> of the state of the last call over the active
+   *  spin orbitals, with Rho_pq = <a_p^+ a_q>: the dipole contractions above read dot(mu_pq, Rho_pq).
+   *  The ground state is the Lambda density (calcGroundDipole), a root the density of its left and right
+   *  vectors (calcExcited2ExcitedTransitionDipole with equal indices, which adds the reference terms
+   *  that multiply <L|R> = 1). The dense matrix and the dipole contracted by the code itself are
+   *  returned, so that the exporter can check one against the other.
+   */
+  template <typename MatsT>
+  void EOMCCSD<MatsT>::gatherAIMDensity(aim::CoupledClusterStateExport &out, const std::array<MatsT, 3> &mu) {
+    ccDenseDensity<MatsT>(Rho_ij, Rho_ia, Rho_ai, Rho_ab,
+                          this->ccSettings_.frozen_occupied.size(), nO_, nV_,
+                          this->ccSettings_.frozen_virtual.size(), 1.0, 1.0, out.gamma);
+    out.hasNativeDipole = true;
+    for (size_t j = 0; j < 3; j++) {
+      out.nativeDipoleAU[j]     = std::real(mu[j]);
+      out.nativeDipoleImagAU[j] = std::imag(mu[j]);
+    }
+  }
+
+  template <typename MatsT>
+  bool EOMCCSD<MatsT>::aimGroundStateDensity(aim::CoupledClusterStateExport &out) {
+    initializeDensity();
+    std::array<MatsT, 3> mu = calcGroundDipole();
+    gatherAIMDensity(out, mu);
+    return true;
+  }
+
+  template <typename MatsT>
+  bool EOMCCSD<MatsT>::aimExcitedStateDensity(size_t root, aim::CoupledClusterStateExport &out) {
+    initializeDensity();
+    std::array<MatsT, 3> mu = calcExcited2ExcitedTransitionDipole(root, root);
+    gatherAIMDensity(out, mu);
+    return true;
+  }
+
 }; // namespace

@@ -24,12 +24,57 @@
 
 include( FetchContent )
 
+# FetchContent clones the branches of a repository and then runs `git checkout <commit>`. A pinned
+# commit that no branch of the upstream repository reaches fails in that checkout with
+# "fatal: unable to read tree". GitHub serves any commit by its id, so fetch that commit directly
+# and tell FetchContent to use the result as the source of <name>
+# (FETCHCONTENT_SOURCE_DIR_<NAME>, which also skips its own download step).
+function( cq_prefetch_pinned_commit _name _url _commit )
+  find_package( Git REQUIRED )
+  string( TOUPPER "${_name}" _upper )
+  set( _dir "${FETCHCONTENT_BASE_DIR}/${_name}-prefetched" )
+
+  if( NOT EXISTS "${_dir}/.git" )
+    execute_process( COMMAND "${GIT_EXECUTABLE}" init --quiet "${_dir}"
+                     RESULT_VARIABLE _rc )
+    if( _rc )
+      message( FATAL_ERROR "git init failed in ${_dir} (${_rc})" )
+    endif()
+  endif()
+
+  execute_process( COMMAND "${GIT_EXECUTABLE}" -C "${_dir}" cat-file -e "${_commit}^{commit}"
+                   RESULT_VARIABLE _have OUTPUT_QUIET ERROR_QUIET )
+  if( _have )
+    message( STATUS "Fetching ${_name} commit ${_commit} from ${_url}" )
+    execute_process( COMMAND "${GIT_EXECUTABLE}" -C "${_dir}" fetch --quiet --depth 1 "${_url}" "${_commit}"
+                     RESULT_VARIABLE _rc ERROR_VARIABLE _err )
+    if( _rc )
+      message( FATAL_ERROR "Cannot fetch ${_name} commit ${_commit} from ${_url}:\n${_err}" )
+    endif()
+  endif()
+
+  execute_process( COMMAND "${GIT_EXECUTABLE}" -C "${_dir}" checkout --quiet --detach "${_commit}"
+                   RESULT_VARIABLE _rc ERROR_VARIABLE _err )
+  if( _rc )
+    message( FATAL_ERROR "Cannot check out ${_name} commit ${_commit} in ${_dir}:\n${_err}" )
+  endif()
+
+  set( FETCHCONTENT_SOURCE_DIR_${_upper} "${_dir}" CACHE PATH
+       "Source directory of ${_name}, fetched by commit id" FORCE )
+endfunction()
+
 # Do nothing if TA is disabled
 if( CQ_ENABLE_TA )
 
   if( NOT CQ_ENABLE_MPI )
     message(FATAL_ERROR "TA requires MPI. Please rerun with CQ_ENABLE_MPI=On" )
   endif()
+
+  # kit-cmake commit that the TiledArray commit below tracks (TA_TRACKED_VGCMAKEKIT_TAG in its
+  # external/versions.cmake). No branch of ValeevGroup/kit-cmake reaches it.
+  cq_prefetch_pinned_commit( vg_cmake_kit
+    https://github.com/ValeevGroup/kit-cmake.git
+    256d9462bb765787f5acb69be154b26d6efba8b6 )
 
   set( TA_SCALAPACK ON CACHE BOOL "Enable ScaLAPACK Bindings in TiledArray" FORCE )
   FetchContent_Declare( tiledarray

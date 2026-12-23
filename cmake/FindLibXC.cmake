@@ -66,7 +66,15 @@ if(TARGET xc)
   endif()
 endif()
 
-set( BUILD_TESTING ${OLD_BUILD_TESTING} CACHE BOOL "" FORCE )
+# OLD_BUILD_TESTING is never set, so the line this replaces left BUILD_TESTING empty in the cache.
+# An empty value turns ${BUILD_TESTING} into no argument at all in dependencies that pass it on
+# (BTAS, through TiledArray: "redefaultable_option Macro invoked with incorrect arguments").
+# An empty and an OFF value test the same, so OFF keeps every other use as it was.
+if( DEFINED OLD_BUILD_TESTING )
+  set( BUILD_TESTING ${OLD_BUILD_TESTING} CACHE BOOL "" FORCE )
+else()
+  set( BUILD_TESTING OFF CACHE BOOL "" FORCE )
+endif()
 
 target_link_libraries( cq PUBLIC Libxc::xc )
 

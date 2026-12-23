@@ -1234,6 +1234,7 @@ namespace ChronusQ{
 
       double dPE = std::abs(pseudoEnergy - PE_old);
       double dL = L_old.norm();
+      this->intermediates_.aimConvergence.recordLambda(static_cast<int64_t>(iter), dPE, dL);
 
       std::cout << std::setprecision(12) << std::fixed;
       std::cout << "  Iteration "  << std::setw(6) << std::left << iter;
@@ -1269,4 +1270,38 @@ namespace ChronusQ{
     }
   }
   
+
+  /*
+   *  AIM export, closed-shell reference: Rho_*_RHF hold the spatial-orbital density of one spin, so the
+   *  spin-summed density <E_pq> is twice them (the factor of 2 calcTransitionDipole applies to the dipole),
+   *  and a frozen-core orbital holds two electrons.
+   */
+  template <typename MatsT>
+  void EOMRCCSD<MatsT>::gatherAIMDensity(aim::CoupledClusterStateExport &out, const std::array<MatsT, 3> &mu) {
+    ccDenseDensity<MatsT>(Rho_ij_RHF, Rho_ia_RHF, Rho_ai_RHF, Rho_ab_RHF,
+                          this->ccSettings_.frozen_occupied.size(), nO_RHF, nV_RHF,
+                          this->ccSettings_.frozen_virtual.size(), 2.0, 2.0, out.gamma);
+    out.hasNativeDipole = true;
+    for (size_t j = 0; j < 3; j++) {
+      out.nativeDipoleAU[j]     = std::real(mu[j]);
+      out.nativeDipoleImagAU[j] = std::imag(mu[j]);
+    }
+  }
+
+  template <typename MatsT>
+  bool EOMRCCSD<MatsT>::aimGroundStateDensity(aim::CoupledClusterStateExport &out) {
+    initializeDensity();
+    std::array<MatsT, 3> mu = calcGroundDipole();
+    gatherAIMDensity(out, mu);
+    return true;
+  }
+
+  template <typename MatsT>
+  bool EOMRCCSD<MatsT>::aimExcitedStateDensity(size_t root, aim::CoupledClusterStateExport &out) {
+    initializeDensity();
+    std::array<MatsT, 3> mu = calcExcited2ExcitedTransitionDipole(root, root);
+    gatherAIMDensity(out, mu);
+    return true;
+  }
+
 }

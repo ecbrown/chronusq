@@ -31,6 +31,7 @@
 #include <itersolver.hpp>
 #include <itersolver/solvervectors.hpp>
 #include <coupledcluster/TAManager.hpp>
+#include <aim/aim_export.hpp>
 
 //#define DEBUG_CCSD
 
@@ -162,6 +163,42 @@ namespace ChronusQ {
     size_t intermediate_mem(const CoupledClusterSettings& ccSettings) const;
   };
 
+  /**
+   *  \brief Dense one-particle density from the blocks of a coupled-cluster density.
+   *
+   *  gamma[p*n+q] = <a_p^+ a_q>, with the orbitals in the order frozen core, active occupied,
+   *  active virtual, frozen virtual (n of them in all). oo, ov, vo and vv are the blocks
+   *  Rho_ij, Rho_ia, Rho_ai and Rho_ab, which `scale` multiplies (2 for the spin-summed density of
+   *  a closed-shell reference); a frozen-core orbital holds `fzcOcc` electrons and a frozen
+   *  virtual orbital none. Every MPI rank returns the whole matrix.
+   */
+  template <typename MatsT>
+  void ccDenseDensity(TA::TArray<MatsT> &oo, TA::TArray<MatsT> &ov,
+                      TA::TArray<MatsT> &vo, TA::TArray<MatsT> &vv,
+                      size_t nFzc, size_t nOcc, size_t nVir, size_t nFzv,
+                      double scale, double fzcOcc, std::vector<dcomplex> &gamma) {
+    const size_t n = nFzc + nOcc + nVir + nFzv;
+    std::vector<dcomplex> local(n * n, dcomplex(0.0, 0.0));
+    auto add = [&local, n, scale](TA::TArray<MatsT> &block, size_t rowOff, size_t colOff) {
+      TA::foreach_inplace(block, [&local, n, scale, rowOff, colOff](TA::Tensor<MatsT> &tile) {
+        const auto &lo = tile.range().lobound();
+        const auto &up = tile.range().upbound();
+        std::size_t x[] = {0, 0};
+        for (x[0] = lo[0]; x[0] < up[0]; ++x[0])
+          for (x[1] = lo[1]; x[1] < up[1]; ++x[1])
+            local[(rowOff + x[0]) * n + (colOff + x[1])] += scale * dcomplex(tile[x]);
+      });
+    };
+    add(oo, nFzc,        nFzc);
+    add(ov, nFzc,        nFzc + nOcc);
+    add(vo, nFzc + nOcc, nFzc);
+    add(vv, nFzc + nOcc, nFzc + nOcc);
+    TA::get_default_world().gop.fence();
+    gamma.assign(n * n, dcomplex(0.0, 0.0));
+    MPIAllReduce(local.data(), static_cast<int>(n * n), gamma.data(), MPI_COMM_WORLD);
+    for (size_t i = 0; i < nFzc; ++i) gamma[i * n + i] += fzcOcc;
+  }
+
   template <typename MatsT>
   struct CCIntermediates {
     using TArray = TA::TArray<MatsT>;
@@ -197,6 +234,11 @@ namespace ChronusQ {
 
     // Dipoles
     std::array<double, 3> Mu_fzc;
+
+    // AIM export: set when the densities are to be exported; the states formed are collected here
+    bool aimExportRequested = false;
+    std::vector<aim::CoupledClusterStateExport> aimStates;
+    aim::CoupledClusterConvergence aimConvergence;  // how far the solves had converged, last iteration
 
     //Reduced one-particle EOM-CCSD density matrices
     TArray Rho_ij;
@@ -732,7 +774,17 @@ namespace ChronusQ {
       CErr("calcGroundDipole not implemented for this EOMCC type");
       return {0.0, 0.0, 0.0};
     }
-    
+
+    // AIM export: the one-particle density of the ground state (Lambda) and of an EOM root (left and
+    // right vector), as dense matrices; false when this EOM-CC variant forms no such density.
+    virtual bool aimGroundStateDensity(aim::CoupledClusterStateExport &out) { return false; }
+    virtual bool aimExcitedStateDensity(size_t root, aim::CoupledClusterStateExport &out) { return false; }
+    virtual std::string aimUnavailableReason() const {
+      return "ChronusQ forms no state density for this EOM-CC variant: its density routines are "
+             "transition densities or empty";
+    }
+    void exportAIMStates(const dcomplex *excitationEnergies, size_t nRoots);
+
   };
 
   template <typename MatsT>
@@ -896,6 +948,12 @@ namespace ChronusQ {
     void formRho_ia(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const MatsT l0, const TArray& l1, const TArray& l2, bool isSame = false);
     void formRho_ai(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const MatsT l0, const TArray& l1, const TArray& l2);
 
+    // AIM export of the densities the routines above form (spin-orbital basis)
+    virtual bool aimGroundStateDensity(aim::CoupledClusterStateExport &out) override;
+    virtual bool aimExcitedStateDensity(size_t root, aim::CoupledClusterStateExport &out) override;
+  protected:
+    void gatherAIMDensity(aim::CoupledClusterStateExport &out, const std::array<MatsT, 3> &mu);
+
   };
 
   template <typename MatsT>
@@ -1029,6 +1087,12 @@ namespace ChronusQ {
     void formRho_ab_RHF(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const MatsT l0, const TArray& l1, const TArray& l2);
     void formRho_ia_RHF(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const MatsT l0, const TArray& l1, const TArray& l2, bool isSame = false);
     void formRho_ai_RHF(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const MatsT l0, const TArray& l1, const TArray& l2);
+
+    // AIM export of the densities the routines above form (spin-summed, spatial orbitals)
+    virtual bool aimGroundStateDensity(aim::CoupledClusterStateExport &out) override;
+    virtual bool aimExcitedStateDensity(size_t root, aim::CoupledClusterStateExport &out) override;
+  protected:
+    void gatherAIMDensity(aim::CoupledClusterStateExport &out, const std::array<MatsT, 3> &mu);
 
   };
 
@@ -1214,6 +1278,11 @@ namespace ChronusQ {
     // Density functions
     virtual void initializeDensity();
     virtual dcomplex calcOscillatorStrength(size_t i) override;
+    virtual std::string aimUnavailableReason() const override {
+      return "CVS-EOM-CCSD: the density routine of this class forms only the transition density between the "
+             "ground-state Lambda and the CVS right vector of a root, for the oscillator strength; it forms no "
+             "density of the state itself";
+    }
     void buildDensity(const TArray& t1, const TArray& t2,  const MatsT r0, const TArray& r1, const TArray& r2, const TArray& r2val, const MatsT l0, const TArray& l1, const TArray& l2, const TArray& l2val, bool isSame = false);
     void formRho_ij(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const TArray& r2val, const MatsT l0, const TArray& l1, const TArray& l2, const TArray& l2val, bool isSame = false);
     void formRho_ab(const TArray& t1, const TArray& t2, const MatsT r0, const TArray& r1, const TArray& r2, const TArray& r2val, const MatsT l0, const TArray& l1, const TArray& l2, const TArray& l2val);
@@ -1722,10 +1791,19 @@ namespace ChronusQ {
 
   };
 
+  /**
+   *  \brief Run a coupled-cluster or EOM-CC job on the reference determinant ccref.
+   *
+   *  When aimExport is not null the densities of the states the job solves are formed and
+   *  returned in it for the AIM exporter: the ground-state Lambda density (and its Lambda
+   *  equations) of a CCSD job, the ground state and EOM-root densities of an EOM-CCSD job that
+   *  solves the left vectors. This is extra work and is requested only when the export is on.
+   */
   template<typename MatsT, typename IntsT>
   void runCoupledCluster(JobType jobType, Molecule &mol, std::shared_ptr<SingleSlater<MatsT,IntsT>> ccref,
                          std::shared_ptr<IntegralsBase> aoints,
-                         SafeFile &rstFile, CQInputFile &input, std::ostream &output);
+                         SafeFile &rstFile, CQInputFile &input, std::ostream &output,
+                         aim::CoupledClusterExport *aimExport = nullptr);
 
 
 

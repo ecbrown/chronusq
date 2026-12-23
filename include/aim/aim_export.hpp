@@ -23,8 +23,11 @@
  */
 #pragma once
 
+#include <chronusq_sys.hpp>
+
 #include <array>
 #include <cstddef>
+#include <complex>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -133,6 +136,9 @@ namespace ChronusQ {
       bool solved = false;
       bool converged = false;
       bool selected = false;
+      /* The primary orbital payload of the file holds this state's own natural orbitals (as for a
+       * coupled-cluster state), not the reference determinant's orbitals. */
+      bool primaryPayloadIsStateDensity = false;
       std::string dataStatus;
       std::vector<RDMBlockLink> links;
     };
@@ -291,6 +297,10 @@ namespace ChronusQ {
       std::vector<RDMBasisRoot> rdmBasisRoots;
       std::vector<RDMBasisMap> rdmBasisMaps;
       std::vector<RDMCoverage> rdmCoverage;
+      /* Coverage the producer states itself, by (state, rank): finalizeStateRdmLinks keeps its status
+       * and reason in place of the generic text, for a rank that has no tensor (an unavailable pair
+       * density) and for the reason of a rank that has one. */
+      std::vector<RDMCoverage> presetCoverage;
       std::string rdmWfxOrbitalBasisId;
       int64_t selectedStateId = -1;
       int32_t nRoots = 1;
@@ -380,6 +390,76 @@ namespace ChronusQ {
       bool sourceCalculationSkipped = false;
     };
 
+    /* How far each iterative solve behind the states of a coupled-cluster job had converged when it stopped,
+     * as the solver measured it in its last iteration, with the criteria of the run. A negative iteration
+     * count or residual says that the solve did not run in this job (its result was read from a restart
+     * file), so that nothing is known about how far it had converged. */
+    struct CoupledClusterConvergence {
+      double energyCriterion = 0.0;        // eConv of the run
+      double amplitudeCriterion = 0.0;     // tConv of the run
+      double davidsonCriterion = 0.0;      // davidson_residual_conv of the run
+      int64_t tIterations = -1;            // last iteration of the T-amplitude solve
+      double tEnergyChange = 0.0;          // |change of the correlation energy| in that iteration
+      double tAmplitudeChange = 0.0;       // norm of the change of the amplitudes in that iteration
+      int64_t lambdaIterations = -1;       // last iteration of the ground-state Lambda solve
+      double lambdaEnergyChange = 0.0;     // |change of the pseudo energy|
+      double lambdaAmplitudeChange = 0.0;  // norm of the change of the Lambda amplitudes
+      std::vector<double> rightResidual;   // last residual norm of each root of the right Davidson solve (-1: none)
+      std::vector<double> leftResidual;    // the same for the left solve
+
+      void recordT(int64_t iteration, double energyChange, double amplitudeChange) {
+        tIterations = iteration;
+        tEnergyChange = energyChange;
+        tAmplitudeChange = amplitudeChange;
+      }
+      void recordLambda(int64_t iteration, double energyChange, double amplitudeChange) {
+        lambdaIterations = iteration;
+        lambdaEnergyChange = energyChange;
+        lambdaAmplitudeChange = amplitudeChange;
+      }
+    };
+
+    /* One state of a coupled-cluster calculation, as the coupled-cluster code forms it. */
+    struct CoupledClusterStateExport {
+      std::string method;                 // "CCSD", "EOM-CCSD"
+      int64_t nativeRoot = -1;            // 0-based EOM root in the order the solver reports them; -1 for the CC ground state
+      bool hasEnergy = false;
+      double energyHartree = 0.0;         // real part of the total energy of the state
+      double energyImagHartree = 0.0;     // imaginary part, kept for the record
+      /* The one-particle density <a_p^+ a_q> in the orbital order of the coupled-cluster calculation
+       * (frozen core, active occupied, active virtual, frozen virtual), row-major: gamma[p*nMO+q].
+       * It is not Hermitian: the left (Lambda or L) and right (T or R) amplitudes differ. The spin-orbital
+       * density of a spinor reference, the spin-summed density <E_pq> of a closed-shell RHF reference.
+       * Empty when the code forms no density for this state; densityUnavailableReason says why. */
+      std::vector<dcomplex> gamma;
+      std::string densityUnavailableReason;
+      /* The electronic dipole moment (no nuclear part) that the coupled-cluster code itself contracts
+       * from the same density, the independent check on the dense matrix. */
+      bool hasNativeDipole = false;
+      std::array<double, 3> nativeDipoleAU{0.0, 0.0, 0.0};
+      std::array<double, 3> nativeDipoleImagAU{0.0, 0.0, 0.0};
+    };
+
+    struct CoupledClusterExport {
+      std::string method;                 // method of the run: "CCSD", "CCSDT", "DF-CCSD", ...
+      std::string eomType;                // "" for a ground-state job, else "EE", "IP", "EA", "DIP"
+      bool restricted = false;            // closed-shell RHF reference: the density is spin-summed over spatial orbitals
+      size_t nMO = 0;                     // orbitals of the density: spinors for a two-component reference
+      size_t nRows = 0;                   // rows of the orbital matrix: AOs, or 2 x AOs
+      size_t nFrozenCore = 0;
+      size_t nFrozenVirtual = 0;
+      std::vector<dcomplex> moCoefficients; // column-major [nRows x nMO]: the orbitals in the order of the density
+      bool hasReferenceEnergy = false;
+      double referenceEnergyHartree = 0.0;
+      bool hasCorrelationEnergy = false;
+      double correlationEnergyHartree = 0.0;
+      bool sourceSkippedScf = false;      // the reference orbitals were read, not computed
+      int64_t electronShift = 0;          // electrons the calculation adds to the reference (NEVARIATION); the densities have N + shift electrons
+      std::string note;                   // run-level facts, for example a correction the density does not contain
+      CoupledClusterConvergence convergence;
+      std::vector<CoupledClusterStateExport> states;
+    };
+
     int32_t lxyzToKeithType(int32_t lx, int32_t ly, int32_t lz);
 
     WavefunctionSnapshot extractSnapshotFromSingleSlater(
@@ -390,6 +470,13 @@ namespace ChronusQ {
 
     WavefunctionSnapshot extractSnapshotFromPostHartreeFock(
         PostHartreeFockBase &posthf, const EMPerturbation &pert, const ExportMetadata &meta = {});
+
+    /* A coupled-cluster calculation on the reference determinant `reference`: the states of `cc` that
+     * carry a one-particle density, with their natural orbitals; the reference state when none does.
+     * The density is not Hermitian; its Hermitian part is exported. */
+    WavefunctionSnapshot extractSnapshotFromCoupledCluster(
+        SingleSlaterBase &reference, const EMPerturbation &pert, const CoupledClusterExport &cc,
+        const ExportMetadata &meta = {});
 
     /* Total energy of the exported state, the one the selected state record carries: the producer
      * total that AIM compares native energy terms against (<Energy = T + Vne + Vee + Vnn>,
@@ -470,6 +557,13 @@ namespace ChronusQ {
 
     void autoExportPostHartreeFock(PostHartreeFockBase &posthf, const EMPerturbation &pert,
                                    const std::string &stem, const std::string &densityKind = "");
+
+    /* True when CHRONUSQ_AIM_EXPORT_DIR names a directory: the coupled-cluster code then forms the
+     * densities it exports (every rank must take part in that; only rank 0 writes). */
+    bool coupledClusterExportRequested();
+
+    void autoExportCoupledCluster(SingleSlaterBase &reference, const EMPerturbation &pert,
+                                  const std::string &stem, const CoupledClusterExport &cc);
 
   } // namespace aim
 } // namespace ChronusQ

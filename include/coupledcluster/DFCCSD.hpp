@@ -258,6 +258,7 @@ namespace ChronusQ{
       double dE = std::abs(this->CorrE - Eold);
 
       double dT = T_old.norm();
+      this->intermediates_.aimConvergence.recordT(static_cast<int64_t>(iter), dE, std::abs(dT));
 
       std::cout << std::setprecision(12) << std::fixed;
       std::cout << "  Iteration "  << std::setw(6) << std::left << iter;

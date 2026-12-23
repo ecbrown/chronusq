@@ -602,17 +602,31 @@ namespace ChronusQ {
           if (input.containsData("CC/SKIPSCF") and input.getData<bool>("CC/SKIPSCF")) {
             // compute the necessary 1e ints
             std::vector<std::pair<OPERATOR,size_t>> ops{{LEN_ELECTRIC_MULTIPOLE,1}};
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+            // the AIM export builds natural orbitals in the AO metric; no SCF ran to compute it
+            if (aim::coupledClusterExportRequested()) ops.push_back({OVERLAP,0});
+#endif
             aoints->computeAOOneP(mol, *basis, emPert, ops, ssOptions.hamiltonianOptions);
           }
+          // With the AIM export on, the job also forms the densities of its states (every rank takes
+          // part in that; rank 0 writes the files)
+          aim::CoupledClusterExport aimCC;
+          aim::CoupledClusterExport *aimCCPtr = nullptr;
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+          if (aim::coupledClusterExportRequested()) aimCCPtr = &aimCC;
+#endif
           if (std::shared_ptr<SingleSlater<dcomplex,double>> ccref = std::dynamic_pointer_cast<SingleSlater<dcomplex,double>>(ss)) {
-            runCoupledCluster(jobType, mol, ccref, aoints,  rstFile, input, output);
+            runCoupledCluster(jobType, mol, ccref, aoints,  rstFile, input, output, aimCCPtr);
           } else if (std::shared_ptr<SingleSlater<double,double>> ccref = std::dynamic_pointer_cast<SingleSlater<double,double>>(ss)) {
-            runCoupledCluster(jobType, mol, ccref, aoints,  rstFile, input, output);
+            runCoupledCluster(jobType, mol, ccref, aoints,  rstFile, input, output, aimCCPtr);
           } else {
             CErr("Unsupported reference type for coupled cluster!", output);
           }
           TAManager::get().discard_cache();
           std::cout << TAManager::get() << std::endl;
+#if defined(CQ_ENABLE_AIM_WFX) || defined(CQ_ENABLE_AIM_H5)
+          if (aimCCPtr) aim::autoExportCoupledCluster(*ss, emPert, inFileName, aimCC);
+#endif
 
 #else
           CErr("TiledArray must be compiled to use Coupled-Cluster code!");

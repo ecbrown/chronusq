@@ -215,6 +215,7 @@ namespace ChronusQ{
 
       double dPE = std::abs(pseudoEnergy - PE_old);
       double dL = L_old.norm();
+      this->intermediates_.aimConvergence.recordLambda(static_cast<int64_t>(iter), dPE, dL);
 
       std::cout << std::setprecision(12) << std::fixed;
       std::cout << "  Iteration "  << std::setw(6) << std::left << iter;
