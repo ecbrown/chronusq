@@ -249,41 +249,99 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     d.small_alpha_beta_re_im = snap.smallAlphaBetaReIm.empty() ? nullptr : snap.smallAlphaBetaReIm.data();
   }
 
-  std::vector<cq_aimh5_rdm1_block> r1Blks(snap.oneRDMs.size());
-  for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
-    r1Blks[i].state_index = snap.oneRDMs[i].stateIndex0;
-    r1Blks[i].state_id = snap.oneRDMs[i].stateId;
-    r1Blks[i].record_id = snap.oneRDMs[i].recordId;
-    r1Blks[i].kind = snap.oneRDMs[i].kind.c_str();
-    r1Blks[i].spin_component = snap.oneRDMs[i].spinComponent.empty()
+  /* The spin-free scalar image of a two-component state is a companion of the WFX legacy blocks; the AIM-H5 file holds the
+   * spinor blocks of the state only. */
+  std::vector<size_t> keepOne, keepTwo;
+  for (size_t i = 0; i < snap.oneRDMs.size(); ++i)
+    if (!isSpinFreeImage(snap.oneRDMs[i].spinComponent)) keepOne.push_back(i);
+  for (size_t i = 0; i < snap.twoRDMs.size(); ++i)
+    if (!isSpinFreeImage(snap.twoRDMs[i].spinComponent)) keepTwo.push_back(i);
+
+  std::vector<cq_aimh5_rdm1_block> r1Blks(keepOne.size());
+  for (size_t k = 0; k < keepOne.size(); ++k) {
+    const size_t i = keepOne[k];
+    r1Blks[k].state_index = snap.oneRDMs[i].stateIndex0;
+    r1Blks[k].state_id = snap.oneRDMs[i].stateId;
+    r1Blks[k].record_id = snap.oneRDMs[i].recordId;
+    r1Blks[k].kind = snap.oneRDMs[i].kind.c_str();
+    r1Blks[k].spin_component = snap.oneRDMs[i].spinComponent.empty()
         ? nullptr : snap.oneRDMs[i].spinComponent.c_str();
-    r1Blks[i].dimension = snap.oneRDMs[i].dimension;
-    r1Blks[i].re = snap.oneRDMs[i].re.data();
-    r1Blks[i].im = snap.oneRDMs[i].im.empty() ? nullptr : snap.oneRDMs[i].im.data();
+    r1Blks[k].dimension = snap.oneRDMs[i].dimension;
+    r1Blks[k].re = snap.oneRDMs[i].re.data();
+    r1Blks[k].im = snap.oneRDMs[i].im.empty() ? nullptr : snap.oneRDMs[i].im.data();
   }
   d.n_rdm1_blocks = static_cast<int32_t>(r1Blks.size());
   d.rdm1_blocks = r1Blks.empty() ? nullptr : r1Blks.data();
 
-  std::vector<cq_aimh5_rdm2_block> r2Blks(snap.twoRDMs.size());
-  for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
-    r2Blks[i].state_index = snap.twoRDMs[i].stateIndex0;
-    r2Blks[i].state_id = snap.twoRDMs[i].stateId;
-    r2Blks[i].record_id = snap.twoRDMs[i].recordId;
-    r2Blks[i].kind = snap.twoRDMs[i].kind.c_str();
-    r2Blks[i].spin_component = snap.twoRDMs[i].spinComponent.empty()
+  std::vector<cq_aimh5_rdm2_block> r2Blks(keepTwo.size());
+  for (size_t k = 0; k < keepTwo.size(); ++k) {
+    const size_t i = keepTwo[k];
+    r2Blks[k].state_index = snap.twoRDMs[i].stateIndex0;
+    r2Blks[k].state_id = snap.twoRDMs[i].stateId;
+    r2Blks[k].record_id = snap.twoRDMs[i].recordId;
+    r2Blks[k].kind = snap.twoRDMs[i].kind.c_str();
+    r2Blks[k].spin_component = snap.twoRDMs[i].spinComponent.empty()
         ? nullptr : snap.twoRDMs[i].spinComponent.c_str();
-    r2Blks[i].n_active = snap.twoRDMs[i].nActive;
-    r2Blks[i].basis_scope = snap.twoRDMs[i].basisScope.c_str();
-    r2Blks[i].full_space_reconstruction_supported =
+    r2Blks[k].n_active = snap.twoRDMs[i].nActive;
+    r2Blks[k].basis_scope = snap.twoRDMs[i].basisScope.c_str();
+    r2Blks[k].full_space_reconstruction_supported =
         hasCertifiedFullPair(snap, snap.twoRDMs[i]) ? 1 : 0;
-    r2Blks[i].re = snap.twoRDMs[i].re.data();
-    r2Blks[i].im = snap.twoRDMs[i].im.empty() ? nullptr : snap.twoRDMs[i].im.data();
+    r2Blks[k].re = snap.twoRDMs[i].re.data();
+    r2Blks[k].im = snap.twoRDMs[i].im.empty() ? nullptr : snap.twoRDMs[i].im.data();
   }
   d.n_roots = snap.nRoots;
   d.n_active = snap.nActive;
   d.active_indices0 = snap.activeIndices0.empty() ? nullptr : snap.activeIndices0.data();
   d.n_rdm2_blocks = static_cast<int32_t>(r2Blks.size());
   d.rdm2_blocks = r2Blks.empty() ? nullptr : r2Blks.data();
+
+  /* The declared spin-free image of a two-component state: the scalar blocks of the file, kept next to the spinor ones. The
+   * image is the one block of its kind of each rank; its ordinal in the file is one. */
+  std::vector<cq_aimh5_rdm1_block> imageR1;
+  std::vector<cq_aimh5_rdm2_block> imageR2;
+  std::vector<int32_t> imageActive;
+  std::string imageKind;
+  for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
+    if (!isSpinFreeImage(snap.oneRDMs[i].spinComponent)) continue;
+    cq_aimh5_rdm1_block b{};
+    b.state_index = 0;
+    b.state_id = snap.oneRDMs[i].stateId;
+    b.record_id = snap.oneRDMs[i].recordId;
+    b.kind = snap.oneRDMs[i].kind.c_str();
+    b.spin_component = nullptr;
+    b.dimension = snap.oneRDMs[i].dimension;
+    b.re = snap.oneRDMs[i].re.data();
+    b.im = nullptr;
+    imageR1.push_back(b);
+    imageKind = snap.oneRDMs[i].kind;
+  }
+  for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
+    if (!isSpinFreeImage(snap.twoRDMs[i].spinComponent)) continue;
+    cq_aimh5_rdm2_block b{};
+    b.state_index = 0;
+    b.state_id = snap.twoRDMs[i].stateId;
+    b.record_id = snap.twoRDMs[i].recordId;
+    b.kind = snap.twoRDMs[i].kind.c_str();
+    b.spin_component = nullptr;
+    b.n_active = snap.twoRDMs[i].nActive;
+    b.basis_scope = snap.twoRDMs[i].basisScope.c_str();
+    b.full_space_reconstruction_supported = 0;
+    b.re = snap.twoRDMs[i].re.data();
+    b.im = nullptr;
+    imageR2.push_back(b);
+    imageActive.resize(static_cast<size_t>(snap.twoRDMs[i].nActive));
+    for (size_t k = 0; k < imageActive.size(); ++k) imageActive[k] = static_cast<int32_t>(k);
+  }
+  if (imageR1.size() == 1u && imageR2.size() == 1u && !imageKind.empty()) {
+    d.spin_free_image_kind = imageKind.c_str();
+    d.spin_free_image_ordinal = 1;
+    d.n_image_rdm1_blocks = 1;
+    d.image_rdm1_blocks = imageR1.data();
+    d.n_image_rdm2_blocks = 1;
+    d.image_rdm2_blocks = imageR2.data();
+    d.image_n_active = static_cast<int32_t>(imageActive.size());
+    d.image_active_indices0 = imageActive.data();
+  }
 
   std::vector<std::vector<cq_aimh5_rdm_link>> stateLinks(snap.stateIdentities.size());
   std::vector<cq_aimh5_state_identity> stateIdentities(snap.stateIdentities.size());

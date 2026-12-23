@@ -228,6 +228,18 @@ typedef struct cq_aimh5_data {
     int32_t n_rdm2_blocks;
     const cq_aimh5_rdm2_block *rdm2_blocks;
 
+    /* The spin-free image of a two-component state that the host declares (WFX <AIM Spin-Free Image>): the spin-summed
+     * 1-RDM and pair in the real natural orbitals of the charge density, kept in the scalar groups of the file next to
+     * the spinor blocks, with the kind and the one-based ordinal of its 1-RDM block. kind NULL: no image. */
+    const char *spin_free_image_kind;
+    int32_t spin_free_image_ordinal;
+    int32_t n_image_rdm1_blocks;
+    const cq_aimh5_rdm1_block *image_rdm1_blocks;
+    int32_t n_image_rdm2_blocks;
+    const cq_aimh5_rdm2_block *image_rdm2_blocks;
+    int32_t image_n_active;
+    const int32_t *image_active_indices0; /* [image_n_active] */
+
     /* State identity and state-average provenance. */
     int32_t n_state_identities;
     const cq_aimh5_state_identity *state_identities;

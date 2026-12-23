@@ -83,6 +83,21 @@ static int h5_put_i64_attr(hid_t obj, const char *name, int64_t val) {
     return ok;
 }
 
+/* The raw (unsymmetrised) coupled-cluster pair densities carry the kind of their state with a suffix _RAW: they are
+ * archive records only, never an entry of the legacy active-2RDM datasets, which AIM matches to the state by kind. */
+static int cq_h5_kind_is_raw(const char *kind) {
+    size_t n = kind ? strlen(kind) : 0u;
+    return n > 4u && strcmp(kind + n - 4u, "_RAW") == 0;
+}
+
+static int cq_h5_kind_is_cc(const char *kind) {
+    if (!kind) return 0;
+    if (strcmp(kind, "CC_LAMBDA_UNRELAXED") == 0 || strcmp(kind, "EOM_CC_UNRELAXED") == 0) return 1;
+    if (!cq_h5_kind_is_raw(kind)) return 0;
+    return strncmp(kind, "CC_LAMBDA_UNRELAXED", 19u) == 0 || strncmp(kind, "EOM_CC_UNRELAXED", 16u) == 0;
+}
+
+
 static int h5_put_str_scalar(hid_t grp, const char *name, const char *val) {
     if (!val) val = "";
     size_t slen = strlen(val);
@@ -515,8 +530,17 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
         double expectedTraceReal = 0.0;
         const int fullSpace = block->basis_scope &&
             strcmp(block->basis_scope, "full_space") == 0;
+        const int ccPair = cq_h5_kind_is_cc(block->kind);
+        const int rawPair = cq_h5_kind_is_raw(block->kind);
         const cq_aimh5_rdm1_block *one = NULL;
-        if (fullSpace && block->kind && strcmp(block->kind, "HF_DETERMINANT") == 0 &&
+        if (fullSpace && ccPair) {
+            /* the density of a coupled-cluster state, Hermitian part or raw: the particle-counting trace is N(N-1) */
+            expectedTraceReal = d->n_electrons * (d->n_electrons - 1.0);
+            hasExpectedTrace = isfinite(expectedTraceReal) ? 1 : 0;
+            traceVerified = hasExpectedTrace && isfinite(traceReal) && isfinite(traceImag) &&
+                fabs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + fabs(expectedTraceReal)) &&
+                fabs(traceImag) <= 1.0e-8;
+        } else if (fullSpace && block->kind && strcmp(block->kind, "HF_DETERMINANT") == 0 &&
             d->rdm1_blocks && d->n_rdm1_blocks > 0) {
             for (int32_t i = 0; i < d->n_rdm1_blocks; ++i) {
                 const cq_aimh5_rdm1_block *candidate = &d->rdm1_blocks[i];
@@ -571,7 +595,7 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
         int64_t nAxes = 4;
         int64_t dims[4] = {block->n_active, block->n_active, block->n_active, block->n_active};
         int64_t permutation[4] = {0, 2, 1, 3};
-        const char *basis = fullSpace ? "chronusq_electron_orbitals"
+        const char *basis = fullSpace ? (d->is_spinor ? "chronusq_electron_spinors" : "chronusq_electron_orbitals")
                                       : "chronusq_electron_active_orbitals";
         hsize_t dimsH5[1] = {4u}, permH5[1] = {4u}, valueH5[1] = {(hsize_t)n4};
         ok = h5_put_i64_scalar(g, "record_id", block->record_id) &&
@@ -586,7 +610,10 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
              h5_put_str_scalar(g, "index_convention", "aim.rdm.normal_ordered.v1") &&
              h5_put_str_scalar(g, "source_index_convention", "chronusq.chemist_p2.p_q_r_s") &&
              h5_put_str_scalar(g, "metric_convention", "orthonormal_delta") &&
-             h5_put_str_scalar(g, "label", fullSpace
+             h5_put_str_scalar(g, "label", ccPair
+                 ? (rawPair ? "ChronusQ unrelaxed coupled-cluster pair density, raw (not Hermitian; not used by AIM)"
+                            : "ChronusQ unrelaxed coupled-cluster pair density, Hermitian part (the density AIM uses)")
+                 : fullSpace
                  ? "ChronusQ RHF determinant-factorized full-space 2-RDM"
                  : "ChronusQ state-specific active 2-RDM") &&
              h5_put_i32_scalar(g, "full_space_reconstruction_supported",
@@ -629,6 +656,101 @@ static int write_rdm_catalog(hid_t g_rdm, const cq_aimh5_data *d) {
 }
 
 /* /system/native_energy_terms: the host's decomposition of the exported state's total energy. */
+/* /rdm/state_specific_1rdm from the scalar 1-RDM blocks (the spin-free image of a two-component state included) */
+static int cq_h5_put_state_specific_1rdm(hid_t g_rdm, int32_t n_blocks, const cq_aimh5_rdm1_block *blocks)
+{
+    int ok = 1;
+    if (ok && n_blocks > 0 && blocks) {
+        hid_t gss = H5Gcreate2(g_rdm, "state_specific_1rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (gss < 0) ok = 0;
+        else {
+            int32_t nblk = n_blocks;
+            int32_t dim = blocks[0].dimension;
+            size_t n2 = (size_t)dim * (size_t)dim;
+            int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+            int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
+            char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
+            double *mats = (double *)calloc((size_t)nblk * n2, sizeof(double));
+            if (!st_idx || !st_id || !kbuf || !mats) ok = 0;
+            else {
+                for (int32_t b = 0; b < nblk; ++b) {
+                    st_idx[b] = blocks[b].state_index;
+                    st_id[b] = blocks[b].state_id;
+                    snprintf(kbuf + (size_t)b * 32u, 32u, "%s",
+                             blocks[b].kind ? blocks[b].kind : "MCSCF");
+                    memcpy(mats + (size_t)b * n2, blocks[b].re, n2 * sizeof(double));
+                }
+                hsize_t db1[1] = {(hsize_t)nblk};
+                hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)dim, (hsize_t)dim};
+                ok = h5_put_i32_scalar(gss, "block_count", nblk) &&
+                     h5_put_i32_scalar(gss, "dimension", dim) &&
+                     h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
+                     h5_put_i64_arr(gss, "state_id", 1, db1, st_id) &&
+                     h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
+                     h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
+            }
+            free(st_idx); free(st_id); free(kbuf); free(mats);
+            H5Gclose(gss);
+        }
+    }
+    return ok;
+}
+
+/* /rdm/active_2rdm from the scalar pair blocks, the raw records of a coupled-cluster state left out */
+static int cq_h5_put_active_2rdm(hid_t g_rdm, int32_t n_blocks, const cq_aimh5_rdm2_block *blocks, int32_t n_active,
+                                 const int32_t *active_indices0)
+{
+    int ok = 1;
+    if (ok && n_blocks > 0 && n_active > 0 && blocks) {
+        hid_t ga2 = H5Gcreate2(g_rdm, "active_2rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (ga2 < 0) ok = 0;
+        else {
+            int32_t nblk = 0;
+            for (int32_t b = 0; b < n_blocks; ++b)
+                if (!cq_h5_kind_is_raw(blocks[b].kind)) ++nblk;
+            size_t na = (size_t)n_active;
+            size_t n4 = na * na * na * na;
+            int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+            int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
+            int32_t *reconstruction = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+            char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
+            char *scope_buf = (char *)calloc((size_t)nblk * 32u, 1u);
+            double *tens = (double *)calloc((size_t)nblk * n4, sizeof(double));
+            if (nblk == 0 || !st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !tens) ok = 0;
+            else {
+                int32_t k = 0;
+                for (int32_t b = 0; b < n_blocks; ++b) {
+                    if (cq_h5_kind_is_raw(blocks[b].kind)) continue;
+                    st_idx[k] = blocks[b].state_index;
+                    st_id[k] = blocks[b].state_id;
+                    reconstruction[k] = blocks[b].full_space_reconstruction_supported ? 1 : 0;
+                    snprintf(kbuf + (size_t)k * 64u, 64u, "%s",
+                             blocks[b].kind ? blocks[b].kind : "MCSCF");
+                    snprintf(scope_buf + (size_t)k * 32u, 32u, "%s",
+                             blocks[b].basis_scope ? blocks[b].basis_scope : "active_space");
+                    memcpy(tens + (size_t)k * n4, blocks[b].re, n4 * sizeof(double));
+                    ++k;
+                }
+                hsize_t da[1] = {na}, db1[1] = {(hsize_t)nblk};
+                hsize_t dt[2] = {(hsize_t)nblk, (hsize_t)n4};
+                ok = h5_put_i32_scalar(ga2, "n_active", n_active) &&
+                     h5_put_i32_scalar(ga2, "block_count", nblk) &&
+                     h5_put_str_scalar(ga2, "basis_scope", "active_space") &&
+                     h5_put_i32_arr(ga2, "active_mo_indices", 1, da, active_indices0) &&
+                     h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
+                     h5_put_i64_arr(ga2, "state_id", 1, db1, st_id) &&
+                     h5_put_str_arr(ga2, "kind", (size_t)nblk, 64u, kbuf) &&
+                     h5_put_str_arr(ga2, "basis_scope_by_block", (size_t)nblk, 32u, scope_buf) &&
+                     h5_put_i32_arr(ga2, "full_space_reconstruction_supported", 1, db1, reconstruction) &&
+                     h5_put_f64_arr(ga2, "tensors", 2, dt, tens);
+            }
+            free(st_idx); free(st_id); free(reconstruction); free(kbuf); free(scope_buf); free(tens);
+            H5Gclose(ga2);
+        }
+    }
+    return ok;
+}
+
 static int write_native_energy_terms(hid_t g_sys, const cq_aimh5_data *d) {
     enum { NAME_WIDTH = 32, MAX_TERMS = 32 };
     const int32_t n = d->n_native_energy_terms;
@@ -999,81 +1121,8 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
         }
     }
     if (ok && !d->is_spinor) {
-        if (ok && d->n_rdm1_blocks > 0 && d->rdm1_blocks) {
-            hid_t gss = H5Gcreate2(g_rdm, "state_specific_1rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-            if (gss < 0) ok = 0;
-            else {
-                int32_t nblk = d->n_rdm1_blocks;
-                int32_t dim = d->rdm1_blocks[0].dimension;
-                size_t n2 = (size_t)dim * (size_t)dim;
-                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
-                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
-                char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
-                double *mats = (double *)calloc((size_t)nblk * n2, sizeof(double));
-                if (!st_idx || !st_id || !kbuf || !mats) ok = 0;
-                else {
-                    for (int32_t b = 0; b < nblk; ++b) {
-                        st_idx[b] = d->rdm1_blocks[b].state_index;
-                        st_id[b] = d->rdm1_blocks[b].state_id;
-                        snprintf(kbuf + (size_t)b * 32u, 32u, "%s",
-                                 d->rdm1_blocks[b].kind ? d->rdm1_blocks[b].kind : "MCSCF");
-                        memcpy(mats + (size_t)b * n2, d->rdm1_blocks[b].re, n2 * sizeof(double));
-                    }
-                    hsize_t db1[1] = {(hsize_t)nblk};
-                    hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)dim, (hsize_t)dim};
-                    ok = h5_put_i32_scalar(gss, "block_count", nblk) &&
-                         h5_put_i32_scalar(gss, "dimension", dim) &&
-                         h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
-                         h5_put_i64_arr(gss, "state_id", 1, db1, st_id) &&
-                         h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
-                         h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
-                }
-                free(st_idx); free(st_id); free(kbuf); free(mats);
-                H5Gclose(gss);
-            }
-        }
-        if (ok && d->n_rdm2_blocks > 0 && d->n_active > 0 && d->rdm2_blocks) {
-            hid_t ga2 = H5Gcreate2(g_rdm, "active_2rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-            if (ga2 < 0) ok = 0;
-            else {
-                int32_t nblk = d->n_rdm2_blocks;
-                size_t na = (size_t)d->n_active;
-                size_t n4 = na * na * na * na;
-                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
-                int64_t *st_id = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
-                int32_t *reconstruction = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
-                char *kbuf = (char *)calloc((size_t)nblk * 64u, 1u);
-                char *scope_buf = (char *)calloc((size_t)nblk * 32u, 1u);
-                double *tens = (double *)calloc((size_t)nblk * n4, sizeof(double));
-                if (!st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !tens) ok = 0;
-                else {
-                    for (int32_t b = 0; b < nblk; ++b) {
-                        st_idx[b] = d->rdm2_blocks[b].state_index;
-                        st_id[b] = d->rdm2_blocks[b].state_id;
-                        reconstruction[b] = d->rdm2_blocks[b].full_space_reconstruction_supported ? 1 : 0;
-                        snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
-                                 d->rdm2_blocks[b].kind ? d->rdm2_blocks[b].kind : "MCSCF");
-                        snprintf(scope_buf + (size_t)b * 32u, 32u, "%s",
-                                 d->rdm2_blocks[b].basis_scope ? d->rdm2_blocks[b].basis_scope : "active_space");
-                        memcpy(tens + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
-                    }
-                    hsize_t da[1] = {na}, db1[1] = {(hsize_t)nblk};
-                    hsize_t dt[2] = {(hsize_t)nblk, (hsize_t)n4};
-                    ok = h5_put_i32_scalar(ga2, "n_active", d->n_active) &&
-                         h5_put_i32_scalar(ga2, "block_count", nblk) &&
-                         h5_put_str_scalar(ga2, "basis_scope", "active_space") &&
-                         h5_put_i32_arr(ga2, "active_mo_indices", 1, da, d->active_indices0) &&
-                         h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
-                         h5_put_i64_arr(ga2, "state_id", 1, db1, st_id) &&
-                         h5_put_str_arr(ga2, "kind", (size_t)nblk, 64u, kbuf) &&
-                         h5_put_str_arr(ga2, "basis_scope_by_block", (size_t)nblk, 32u, scope_buf) &&
-                         h5_put_i32_arr(ga2, "full_space_reconstruction_supported", 1, db1, reconstruction) &&
-                         h5_put_f64_arr(ga2, "tensors", 2, dt, tens);
-                }
-                free(st_idx); free(st_id); free(reconstruction); free(kbuf); free(scope_buf); free(tens);
-                H5Gclose(ga2);
-            }
-        }
+        if (ok) ok = cq_h5_put_state_specific_1rdm(g_rdm, d->n_rdm1_blocks, d->rdm1_blocks);
+        if (ok) ok = cq_h5_put_active_2rdm(g_rdm, d->n_rdm2_blocks, d->rdm2_blocks, d->n_active, d->active_indices0);
     } else if (ok) {
         if (ok && d->n_spinors > 0) {
             ok = h5_put_i32_scalar(g_orb, "n_spinors", d->n_spinors) &&
@@ -1141,7 +1190,9 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
             hid_t gk2 = H5Gcreate2(g_rdm, "kramers_active_2rdm", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             if (gk2 < 0) ok = 0;
             else {
-                int32_t nblk = d->n_rdm2_blocks;
+                int32_t nblk = 0;
+                for (int32_t b = 0; b < d->n_rdm2_blocks; ++b)
+                    if (!cq_h5_kind_is_raw(d->rdm2_blocks[b].kind)) ++nblk;
                 size_t na = (size_t)d->n_active;
                 size_t n4 = na * na * na * na;
                 int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
@@ -1151,19 +1202,22 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 char *scope_buf = (char *)calloc((size_t)nblk * 32u, 1u);
                 double *kre = (double *)calloc((size_t)nblk * n4, sizeof(double));
                 double *kim = (double *)calloc((size_t)nblk * n4, sizeof(double));
-                if (!st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !kre || !kim) ok = 0;
+                if (nblk == 0 || !st_idx || !st_id || !reconstruction || !kbuf || !scope_buf || !kre || !kim) ok = 0;
                 else {
-                    for (int32_t b = 0; b < nblk; ++b) {
-                        st_idx[b] = d->rdm2_blocks[b].state_index;
-                        st_id[b] = d->rdm2_blocks[b].state_id;
-                        reconstruction[b] = d->rdm2_blocks[b].full_space_reconstruction_supported ? 1 : 0;
-                        snprintf(kbuf + (size_t)b * 64u, 64u, "%s",
+                    int32_t k = 0;
+                    for (int32_t b = 0; b < d->n_rdm2_blocks; ++b) {
+                        if (cq_h5_kind_is_raw(d->rdm2_blocks[b].kind)) continue;
+                        st_idx[k] = d->rdm2_blocks[b].state_index;
+                        st_id[k] = d->rdm2_blocks[b].state_id;
+                        reconstruction[k] = d->rdm2_blocks[b].full_space_reconstruction_supported ? 1 : 0;
+                        snprintf(kbuf + (size_t)k * 64u, 64u, "%s",
                                  d->rdm2_blocks[b].kind ? d->rdm2_blocks[b].kind : "MCSCF");
-                        snprintf(scope_buf + (size_t)b * 32u, 32u, "%s",
+                        snprintf(scope_buf + (size_t)k * 32u, 32u, "%s",
                                  d->rdm2_blocks[b].basis_scope ? d->rdm2_blocks[b].basis_scope : "active_space");
-                        memcpy(kre + (size_t)b * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
+                        memcpy(kre + (size_t)k * n4, d->rdm2_blocks[b].re, n4 * sizeof(double));
                         if (d->rdm2_blocks[b].im)
-                            memcpy(kim + (size_t)b * n4, d->rdm2_blocks[b].im, n4 * sizeof(double));
+                            memcpy(kim + (size_t)k * n4, d->rdm2_blocks[b].im, n4 * sizeof(double));
+                        ++k;
                     }
                     hsize_t dam[1] = {na}, db1[1] = {(hsize_t)nblk};
                     hsize_t d2r[2] = {(hsize_t)nblk, (hsize_t)n4};
@@ -1184,6 +1238,14 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                 free(st_idx); free(st_id); free(reconstruction); free(kbuf); free(scope_buf); free(kre); free(kim);
                 H5Gclose(gk2);
             }
+        }
+        /* the declared spin-free image of the state: the scalar groups, next to the spinor ones, with the declaration */
+        if (ok && d->spin_free_image_kind && d->spin_free_image_ordinal >= 1 && d->n_ext_mo > 0) {
+            ok = h5_put_str_scalar(g_sys, "spin_free_image_kind", d->spin_free_image_kind) &&
+                 h5_put_i32_scalar(g_sys, "spin_free_image_ordinal", d->spin_free_image_ordinal) &&
+                 cq_h5_put_state_specific_1rdm(g_rdm, d->n_image_rdm1_blocks, d->image_rdm1_blocks) &&
+                 cq_h5_put_active_2rdm(g_rdm, d->n_image_rdm2_blocks, d->image_rdm2_blocks, d->image_n_active,
+                                       d->image_active_indices0);
         }
     }
 

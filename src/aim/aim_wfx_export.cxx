@@ -23,6 +23,7 @@
  */
 
 #include <aim/aim_export.hpp>
+#include <aim/aim_cc_pair.hpp>
 #include <chronusq_config.hpp>
 #include "aim_native_operator.hpp"
 #include "aim_pair_reconstruction.hpp"
@@ -908,6 +909,7 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   int64_t nextRecordId = 0;
   for (size_t i = 0; i < snap.oneRDMs.size(); ++i) {
     auto &block = snap.oneRDMs[i];
+    if (isSpinFreeImage(block.spinComponent)) continue;  // legacy blocks only
     block.recordId = nextRecordId++;
     RDMBlockLink link;
     link.recordId = block.recordId;
@@ -950,17 +952,30 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   }
   for (size_t i = 0; i < snap.twoRDMs.size(); ++i) {
     auto &block = snap.twoRDMs[i];
+    if (isSpinFreeImage(block.spinComponent)) {
+      block.fullSpaceReconstructionSupported = false;  // legacy blocks only
+      continue;
+    }
+    if (isRawPairKind(block.kind)) {
+      /* the raw (unsymmetrised) pair density of a coupled-cluster state is an archive record only: no link, no coverage,
+       * and the legacy blocks do not carry it */
+      block.fullSpaceReconstructionSupported = false;
+      block.recordId = nextRecordId++;
+      continue;
+    }
+    const bool ccPair = isCoupledClusterKind(block.kind);
     const bool determinantFullPair = block.kind == "HF_DETERMINANT" &&
         block.basisScope == "full_space";
     block.fullSpaceReconstructionSupported = !explicitPairUnavailable &&
-        (snap.isSpinor ? canReconstructSpinorFullPair(snap, block)
-                       : (determinantFullPair ? canReconstructFullHFDeterminantPair(snap, block)
-                                              : canReconstructScalarFullPair(snap, block)));
+        (ccPair ? canUseCoupledClusterPair(snap, block)
+                : snap.isSpinor ? canReconstructSpinorFullPair(snap, block)
+                                : (determinantFullPair ? canReconstructFullHFDeterminantPair(snap, block)
+                                                       : canReconstructScalarFullPair(snap, block)));
     block.recordId = nextRecordId++;
     RDMBlockLink link;
     link.recordId = block.recordId;
     link.rank = 2;
-    link.wfxOrdinal = static_cast<int32_t>(i + 1u);
+    link.wfxOrdinal = pairWfxOrdinal(snap, block, i);
     link.densityKind = block.kind;
     const auto state = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
         [&block](const StateIdentityRecord &entry) { return entry.stateId == block.stateId; });
@@ -975,6 +990,7 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
     coverage.rank = 2;
     coverage.speciesByLeg = {"electron", "electron"};
     coverage.densityKind = block.kind;
+    const RDMCoverage *ccPreset = ccPair ? findPresetCoverage(snap, block.stateId, 2u) : nullptr;
     // The coverage status describes the stored tensor: ACTIVE_SPACE_ONLY for an active-space block,
     // AVAILABLE for a full-space one. Whether the full-space pair can be rebuilt from an active
     // block is a separate property, carried by the reason and by the active 2-RDM provenance.
@@ -990,6 +1006,12 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
         : (activeMapValid
             ? "ChronusQ supplied a 2-RDM, but full-space reconstruction did not pass the exactness checks"
             : "ChronusQ active-space 2-RDM basis could not be mapped to the exported orbital basis");
+    if (ccPreset && !ccPreset->reason.empty()) {
+      coverage.reason = ccPreset->reason;
+      if (!block.fullSpaceReconstructionSupported)
+        coverage.reason = "cc_pair_export_check_failed: the stored pair density failed the checks of the exporter "
+                          "(trace, partial trace, symmetry, one-particle density); " + coverage.reason;
+    }
     snap.rdmCoverage.push_back(std::move(coverage));
   }
 
@@ -1052,8 +1074,8 @@ void finalizeStateRdmLinks(WavefunctionSnapshot &snap) {
   const auto selectedPair = std::find_if(
       snap.twoRDMs.begin(), snap.twoRDMs.end(),
       [&snap](const RDM2Block &block) {
-        return block.stateId == snap.selectedStateId &&
-            (block.kind == "CI_UNRELAXED" ||
+        return block.stateId == snap.selectedStateId && !isSpinFreeImage(block.spinComponent) &&
+            (block.kind == "CI_UNRELAXED" || isCoupledClusterKind(block.kind) ||
              (block.kind == "HF_DETERMINANT" && block.basisScope == "full_space"));
       });
   const auto selectedState = std::find_if(
@@ -3341,6 +3363,234 @@ inline std::string ccFitText(const std::vector<std::pair<std::string, bool>> &pa
   return out;
 }
 
+/* The pair density of a coupled-cluster state in the form the files carry it. The coupled-cluster code hands over the
+ * raw unrelaxed density P[((p*n+q)*n+r)*n+s] = <a_p^+ a_r^+ a_s a_q> (chemist order), which is not Hermitian:
+ * P[p,q,r,s] and conj(P[q,p,s,r]) differ. The file stores the Hermitian part H = (P + P^+)/2, the one AIM uses (it has
+ * exactly the symmetries of an expectation value), and the raw tensor next to it as an archive record that AIM does not
+ * use, with the size of the part the Hermitian part drops. Neither is N-representable in general. */
+struct CcPairPrepared {
+  bool ok = false;
+  std::string refusal;                      // a stable code, then the explanation
+  size_t n = 0;
+  std::vector<double> reH, imH;             // the Hermitian part (imH empty for a spin-summed real reference)
+  std::vector<double> reRaw, imRaw;         // the raw density
+  double antiHermitianMax = 0.0;            // max |P[pqrs] - conj(P[qpsr])| / 2
+  double antiHermitianFro = 0.0;            // its Frobenius norm
+  double exchangeMax = 0.0;                 // max |P[pqrs] - P[rspq]| (the two particles are the same: zero)
+  double traceRe = 0.0, traceIm = 0.0;      // sum P[p,p,r,r]: N(N-1)
+  double partialTraceMax = 0.0;             // max |sum_r H[p,q,r,r] - (N-1) gammaH[p,q]|
+  double hostPartialTrace = 0.0;            // the same check of the raw density, made by the coupled-cluster code
+  size_t nElectrons = 0;
+};
+
+CcPairPrepared prepareCcPair(const aim::CoupledClusterPairExport &pair, size_t nMO, bool restricted,
+                             size_t nElectrons, const std::vector<dcomplex> &gammaH) {
+  CcPairPrepared out;
+  out.nElectrons = nElectrons;
+  out.n = nMO;
+  if (!pair.unavailableReason.empty()) {
+    out.refusal = pair.unavailableReason;
+    return out;
+  }
+  const size_t n = nMO;
+  if (n == 0 || n > std::numeric_limits<size_t>::max() / n || n * n > std::numeric_limits<size_t>::max() / (n * n) ||
+      pair.n != n || pair.restricted != restricted || pair.pair.size() != n * n * n * n || pair.gamma.size() != n * n ||
+      gammaH.size() != n * n) {
+    out.refusal = "cc_pair_export_check_failed: the pair density has " + std::to_string(pair.pair.size()) +
+                  " elements for " + std::to_string(pair.n) + " orbitals, the one-particle density " +
+                  std::to_string(nMO) + " orbitals";
+    return out;
+  }
+  const size_t n2 = n * n, n4 = n2 * n2;
+  const auto &P = pair.pair;
+  out.reH.assign(n4, 0.0);
+  out.reRaw.assign(n4, 0.0);
+  if (!restricted) {
+    out.imH.assign(n4, 0.0);
+    out.imRaw.assign(n4, 0.0);
+  }
+  double imagMax = 0.0;
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q)
+      for (size_t r = 0; r < n; ++r)
+        for (size_t t = 0; t < n; ++t) {
+          const size_t i = ((p * n + q) * n + r) * n + t, j = ((q * n + p) * n + t) * n + r,
+                       k = ((r * n + t) * n + p) * n + q;
+          const dcomplex a = P[i], b = std::conj(P[j]);
+          if (!std::isfinite(a.real()) || !std::isfinite(a.imag())) {
+            out.refusal = "cc_pair_export_check_failed: the pair density is not finite";
+            return out;
+          }
+          const dcomplex h = 0.5 * (a + b);
+          const double d = 0.5 * std::abs(a - b);
+          out.antiHermitianMax = std::max(out.antiHermitianMax, d);
+          out.antiHermitianFro += d * d;
+          out.exchangeMax = std::max(out.exchangeMax, std::abs(a - P[k]));
+          out.reH[i] = h.real();
+          out.reRaw[i] = a.real();
+          if (restricted) imagMax = std::max(imagMax, std::max(std::abs(a.imag()), std::abs(h.imag())));
+          else {
+            out.imH[i] = h.imag();
+            out.imRaw[i] = a.imag();
+          }
+        }
+  out.antiHermitianFro = std::sqrt(out.antiHermitianFro);
+  if (restricted && imagMax > 1.0e-10) {
+    out.refusal = "cc_pair_export_check_failed: the spin-summed pair density of a real closed-shell reference has an "
+                  "imaginary part of " + ccFormat(imagMax);
+    return out;
+  }
+  for (size_t p = 0; p < n; ++p)
+    for (size_t r = 0; r < n; ++r) {
+      const size_t i = ((p * n + p) * n + r) * n + r;
+      out.traceRe += out.reH[i];
+      if (!restricted) out.traceIm += out.imH[i];
+    }
+  const double N = static_cast<double>(nElectrons);
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) {
+      double cRe = 0.0, cIm = 0.0;
+      for (size_t r = 0; r < n; ++r) {
+        const size_t i = ((p * n + q) * n + r) * n + r;
+        cRe += out.reH[i];
+        if (!restricted) cIm += out.imH[i];
+      }
+      const dcomplex expected = (N - 1.0) * gammaH[p * n + q];
+      out.partialTraceMax = std::max(out.partialTraceMax, std::abs(dcomplex(cRe, cIm) - expected));
+    }
+  out.hostPartialTrace = pair.selfCheckPartialTrace;
+  const double tol = 1.0e-7 * (1.0 + N * N);
+  if (!(std::abs(out.traceRe - N * (N - 1.0)) <= tol) || !(std::abs(out.traceIm) <= tol) ||
+      !(out.partialTraceMax <= 1.0e-7 * (1.0 + N)) || !(out.exchangeMax <= 1.0e-9 * (1.0 + N))) {
+    out.refusal = "cc_pair_export_check_failed: the Hermitian part of the pair density has trace " +
+                  ccFixed(out.traceRe, 8) + " (N(N-1) = " + ccFixed(N * (N - 1.0), 1) + "), partial-trace residual " +
+                  ccFormat(out.partialTraceMax) + ", exchange asymmetry " + ccFormat(out.exchangeMax);
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
+/* The spin-free scalar image of a two-component coupled-cluster state.
+ *
+ * AIM partitions a nonrelativistic state through the spin-summed density and pair density in real spatial orbitals; for a
+ * spinor file it follows that route only when the file declares the image (<AIM Spin-Free Image>), because the spinor route
+ * partitions Dirac operators. The image is exact for a spin-free Hamiltonian: the spinors p, which hold the spin-orbital
+ * density gamma and the pair density P (chemist order), are projected on the real orbitals P x spin of the natural orbitals
+ * of the charge density, T[(sigma P), p] = <NO_P sigma|phi_p>, and the spin variable of each particle is summed,
+ *   g[P,Q]     = sum_sigma  gamma'[(sigma P),(sigma Q)],
+ *   P2[P,Q,R,S] = sum_{sigma tau} P'[(sigma P),(sigma Q),(tau R),(tau S)]     (all over the transformed tensors).
+ * The projection is a unitary change of basis over all 2 NB spinors, so that nothing is lost; the real part is kept,
+ * which has the symmetries of the spin-summed density and gives the same energy as the whole (the imaginary part of a
+ * Hermitian pair contracts to zero with real symmetric integrals). Its size is reported. */
+struct CcSpinFreeImage {
+  bool ok = false;
+  std::string refusal;
+  size_t nb = 0;
+  std::vector<double> gamma, pair;   // [NB^2], [NB^4]
+  double imaginaryMax = 0.0;         // largest imaginary part dropped from the spin-summed pair
+  double gammaDiagonalDeviation = 0.0;  // off-diagonal elements of the image density (it is diagonal in the natural orbitals)
+};
+
+CcSpinFreeImage buildCcSpinFreeImage(const std::vector<dcomplex> &gammaH, const std::vector<double> &pairReH,
+                                     const std::vector<double> &pairImH, size_t nMO, const std::vector<dcomplex> &C,
+                                     size_t nRows, size_t NB, const std::vector<double> &sAO,
+                                     const std::vector<double> &noC, const std::vector<double> &noOcc) {
+  CcSpinFreeImage out;
+  out.nb = NB;
+  if (nRows != 2 * NB || nMO != nRows || C.size() != nRows * nMO || gammaH.size() != nMO * nMO ||
+      pairReH.size() != nMO * nMO * nMO * nMO || pairImH.size() != pairReH.size() || noC.size() != NB * NB) {
+    out.refusal = "the orbitals do not span the spin-AO space of the natural orbitals";
+    return out;
+  }
+  const size_t n = nMO;
+  // T[a, p], a = sigma*NB + P:  sum_{mu nu} noC[mu,P] S[mu,nu] C[(sigma nu), p]
+  std::vector<double> sno(NB * NB, 0.0);  // sno[nu + P*NB] = sum_mu S[nu,mu] noC[mu,P]
+  for (size_t P = 0; P < NB; ++P)
+    for (size_t nu = 0; nu < NB; ++nu) {
+      double x = 0.0;
+      for (size_t mu = 0; mu < NB; ++mu) x += sAO[nu + mu * NB] * noC[mu + P * NB];
+      sno[nu + P * NB] = x;
+    }
+  std::vector<dcomplex> T(n * n, dcomplex(0.0, 0.0));
+  for (size_t sg = 0; sg < 2; ++sg)
+    for (size_t P = 0; P < NB; ++P)
+      for (size_t p = 0; p < n; ++p) {
+        dcomplex x(0.0, 0.0);
+        for (size_t nu = 0; nu < NB; ++nu) x += sno[nu + P * NB] * C[(sg * NB + nu) + p * nRows];
+        T[(sg * NB + P) * n + p] = x;
+      }
+  // unitarity: T T^+ = 1 (the spinors are orthonormal in the AO metric and complete)
+  double unitary = 0.0;
+  for (size_t a = 0; a < n; ++a)
+    for (size_t b = 0; b < n; ++b) {
+      dcomplex x(0.0, 0.0);
+      for (size_t p = 0; p < n; ++p) x += T[a * n + p] * std::conj(T[b * n + p]);
+      unitary = std::max(unitary, std::abs(x - (a == b ? 1.0 : 0.0)));
+    }
+  if (!(unitary <= 1.0e-8)) {
+    out.refusal = "the projection of the spinors on the natural orbitals is not unitary (deviation " + ccFormat(unitary) + ")";
+    return out;
+  }
+  // one-particle: g'[a,b] = sum_pq conj(T[a,p]) T[b,q] gamma[p,q]
+  std::vector<dcomplex> tmp(n * n, dcomplex(0.0, 0.0)), g1(n * n, dcomplex(0.0, 0.0));
+  for (size_t a = 0; a < n; ++a)
+    for (size_t q = 0; q < n; ++q) {
+      dcomplex x(0.0, 0.0);
+      for (size_t p = 0; p < n; ++p) x += std::conj(T[a * n + p]) * gammaH[p * n + q];
+      tmp[a * n + q] = x;
+    }
+  for (size_t a = 0; a < n; ++a)
+    for (size_t b = 0; b < n; ++b) {
+      dcomplex x(0.0, 0.0);
+      for (size_t q = 0; q < n; ++q) x += tmp[a * n + q] * T[b * n + q];
+      g1[a * n + b] = x;
+    }
+  out.gamma.assign(NB * NB, 0.0);
+  for (size_t sg = 0; sg < 2; ++sg)
+    for (size_t P = 0; P < NB; ++P)
+      for (size_t Q = 0; Q < NB; ++Q) out.gamma[P * NB + Q] += std::real(g1[(sg * NB + P) * n + (sg * NB + Q)]);
+  for (size_t P = 0; P < NB; ++P)
+    for (size_t Q = 0; Q < NB; ++Q)
+      if (P != Q) out.gammaDiagonalDeviation = std::max(out.gammaDiagonalDeviation, std::abs(out.gamma[P * NB + Q]));
+  (void)noOcc;
+  // two-particle: P'[a,b,c,d] = sum conj(T[a,p]) T[b,q] conj(T[c,r]) T[d,s] P[p,q,r,s]  (four index transformations)
+  std::vector<dcomplex> A(n * n * n * n), B(n * n * n * n);
+  for (size_t i = 0; i < A.size(); ++i) A[i] = dcomplex(pairReH[i], pairImH[i]);
+  auto transform = [&](size_t axis, bool conjugate) {
+    const size_t after = [&] { size_t m = 1; for (size_t k = axis + 1; k < 4; ++k) m *= n; return m; }();
+    const size_t before = [&] { size_t m = 1; for (size_t k = 0; k < axis; ++k) m *= n; return m; }();
+    for (size_t b = 0; b < before; ++b)
+      for (size_t a = 0; a < n; ++a)
+        for (size_t t = 0; t < after; ++t) {
+          dcomplex x(0.0, 0.0);
+          for (size_t p = 0; p < n; ++p)
+            x += (conjugate ? std::conj(T[a * n + p]) : T[a * n + p]) * A[(b * n + p) * after + t];
+          B[(b * n + a) * after + t] = x;
+        }
+    A.swap(B);
+  };
+  transform(0, true);
+  transform(1, false);
+  transform(2, true);
+  transform(3, false);
+  out.pair.assign(NB * NB * NB * NB, 0.0);
+  for (size_t sg = 0; sg < 2; ++sg)
+    for (size_t tau = 0; tau < 2; ++tau)
+      for (size_t P = 0; P < NB; ++P)
+        for (size_t Q = 0; Q < NB; ++Q)
+          for (size_t R = 0; R < NB; ++R)
+            for (size_t S = 0; S < NB; ++S) {
+              const dcomplex x = A[(((sg * NB + P) * n + (sg * NB + Q)) * n + (tau * NB + R)) * n + (tau * NB + S)];
+              out.pair[((P * NB + Q) * NB + R) * NB + S] += x.real();
+              out.imaginaryMax = std::max(out.imaginaryMax, std::abs(x.imag()));
+            }
+  out.ok = std::all_of(out.pair.begin(), out.pair.end(), [](double x) { return std::isfinite(x); }) &&
+           std::all_of(out.gamma.begin(), out.gamma.end(), [](double x) { return std::isfinite(x); });
+  if (!out.ok) out.refusal = "the spin-free image is not finite";
+  return out;
+}
+
 template <typename MatsT, typename IntsT>
 void populateCoupledClusterTyped(
     WavefunctionSnapshot &snap, SingleSlater<MatsT, IntsT> &ref, const EMPerturbation &pert,
@@ -3364,10 +3614,21 @@ void populateCoupledClusterTyped(
   populateSingleSlaterTyped(snap, ref, pert, refMeta, false);
   snap.isKSDFT = false;
 
-  const std::string noPairReason =
-      "the ChronusQ coupled-cluster code forms no two-particle density: the Lambda and EOM density routines "
-      "build only the one-particle blocks oo, ov, vo and vv, so there is no pair density from which "
-      "basin interaction energies could be formed";
+  /* Why a state has no pair density: a stable code, then the explanation. A state whose one-particle density the code
+   * forms has its pair density formed next to it (CCSDPair.hpp: CCSD ground state and EOM-CCSD roots of a spin-orbital or a
+   * closed-shell reference); the other methods and variants form neither. */
+  auto unsupportedPairReason = [&](const CoupledClusterStateExport &st) {
+    if (st.nativeRoot >= 0)
+      return std::string("eom_cc_pair_density_unsupported: ChronusQ forms the pair density of an EOM-CCSD excitation-energy "
+                         "root (the left and right vectors of the roots of an EE calculation), and no density of any kind "
+                         "for this EOM-CC variant (") +
+             (st.densityUnavailableReason.empty() ? std::string("its density routines are transition densities or empty")
+                                                  : st.densityUnavailableReason) + ")";
+    return std::string("cc_pair_density_unsupported: ChronusQ forms the pair density of the CCSD Lambda ground state only; "
+                       "for this method it forms no one-particle density either (") +
+           (st.densityUnavailableReason.empty() ? std::string("no Lambda equations are solved") : st.densityUnavailableReason) +
+           ")";
+  };
 
   /* States of the run that carry no density: records with a stated reason, never selected. */
   auto addStateWithoutDensity = [&](int64_t id, const CoupledClusterStateExport &st) {
@@ -3401,7 +3662,17 @@ void populateCoupledClusterTyped(
         ? std::string("the ChronusQ coupled-cluster code forms no one-particle density for this method")
         : st.densityUnavailableReason;
     snap.presetCoverage.push_back({id, 1, {"electron"}, record.densityKind, "UNAVAILABLE", why});
-    snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, record.densityKind, "UNAVAILABLE", noPairReason});
+    /* a state that has a density whose pair density the code did not form states why (the stored reason, or
+     * the exporter's own refusal), a state without any density the unsupported variant */
+    std::string pairWhy = unsupportedPairReason(st);
+    if (!st.gamma.empty()) {
+      const auto *stored = findCoupledClusterPair(st.nativeRoot);
+      pairWhy = stored && !stored->unavailableReason.empty()
+          ? stored->unavailableReason
+          : (stored ? std::string("cc_pair_export_check_failed: the pair density of this state was not written")
+                    : std::string("cc_pair_density_not_formed: the job did not form it (CHRONUSQ_AIM_CC_PAIR=0)"));
+    }
+    snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, record.densityKind, "UNAVAILABLE", pairWhy});
   };
 
   if (!anyDensity) {
@@ -3593,6 +3864,23 @@ void populateCoupledClusterTyped(
   }
   snap.selectedStateId = selected;
 
+  /* The pair density of the selected state, written with its file (AIM reads the selected state of a file, and each
+   * state with a density has a file of its own, so that the dense n^4 tensors are not repeated in every one of them). */
+  const auto &selectedState = cc.states[static_cast<size_t>(selected)];
+  const aim::CoupledClusterPairExport *storedPair = findCoupledClusterPair(selectedState.nativeRoot);
+  CcPairPrepared pairPrep;
+  if (storedPair)
+    pairPrep = prepareCcPair(*storedPair, nMO, restricted, static_cast<size_t>(snap.nElectrons),
+                             prepared[static_cast<size_t>(selected)].gammaH);
+  const bool pairExported = storedPair != nullptr && pairPrep.ok;
+  if (pairExported) {
+    snap.nActive = static_cast<int32_t>(nMO);
+    snap.activeIndices0.resize(nMO);
+    for (size_t k = 0; k < nMO; ++k) snap.activeIndices0[k] = static_cast<int32_t>(k);
+    snap.nFixedInactiveOrbitals = 0;
+    snap.pairUnavailable = false;
+  }
+
   // Reference orbitals in the order of the density, as extended orbitals (spatial references only).
   if (restricted) {
     snap.nExtMO = static_cast<int32_t>(nMO);
@@ -3665,6 +3953,9 @@ void populateCoupledClusterTyped(
   }
 
   // Density blocks, state records and the coverage each one states.
+  std::vector<RDM1Block> imageOnes;  // the spin-free scalar image of a two-component state (after the spinor blocks)
+  std::vector<RDM2Block> imageTwos;
+  std::string imageNote;
   for (size_t s = 0; s < cc.states.size(); ++s) {
     const auto &st = cc.states[s];
     const Prepared &pr = prepared[s];
@@ -3735,7 +4026,13 @@ void populateCoupledClusterTyped(
     if (outsideRange) status.push_back("occupations OUTSIDE range");
     status.push_back(st.nativeRoot >= 0 ? "EOM L/R 1-RDM, unrelaxed, Herm. part"
                                         : "Lambda 1-RDM, unrelaxed, Herm. part");
-    status.push_back("no 2-RDM");
+    if (id == selected && pairExported)
+      status.push_back("2-RDM Herm. part, anti-Herm " + ccFormat(pairPrep.antiHermitianMax, 1));
+    else if (id != selected && findCoupledClusterPair(st.nativeRoot) != nullptr &&
+             findCoupledClusterPair(st.nativeRoot)->unavailableReason.empty())
+      status.push_back("2-RDM in the file of this state");
+    else
+      status.push_back("no 2-RDM");
     status.push_back(occText);
     status.push_back("anti-Herm " + ccFormat(pr.stats.antiHermitianMax, 1));
     if (!record.hasEnergy) status.push_back("state energy unavailable");
@@ -3781,8 +4078,135 @@ void populateCoupledClusterTyped(
     if (!cc.note.empty()) parts.push_back({cc.note, true});
     const std::string reason = ccFitText(parts, 1000);
     snap.presetCoverage.push_back({id, 1, {"electron"}, kind, "AVAILABLE", reason});
-    snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "UNAVAILABLE", noPairReason});
+
+    if (id == selected && pairExported) {
+      /* A two-component state of a spin-free Hamiltonian also gets its spin-free scalar image (see buildCcSpinFreeImage). */
+      if (!restricted) {
+        /* the image is read as the state of the kinetic plus nuclear-attraction operator: the declaration is made only for
+         * a core Hamiltonian that is that operator (no X2C, no spin-orbit or scalar-relativistic one-electron terms) */
+        const bool plainOneElectron = ref.fockBuilder &&
+            nonStandardOneElectronOperator(ref.fockBuilder->hamiltonianOptions_, snap.oneElectronOperator.present).empty();
+        if (!(ref.coreH && ref.coreH->S().dimension() == NB && ccPauliComponentsVanish(*ref.coreH)) ||
+            snap.hasExtFieldFrame || snap.isKSDFT || !plainOneElectron) {
+          imageNote = "No spin-free scalar image is written: the core Hamiltonian is not the spin-free kinetic plus "
+                      "nuclear-attraction operator.";
+        } else {
+          CcSpinFreeImage image = buildCcSpinFreeImage(pr.gammaH, pairPrep.reH, pairPrep.imH, nMO, cc.moCoefficients,
+                                                       nRows, NB, sAO, pr.noC, pr.noOcc);
+          if (image.ok) {
+            const double N = static_cast<double>(snap.nElectrons);
+            const size_t nb = NB, nb2 = nb * nb;
+            double trace = 0.0, partial = 0.0, asym = 0.0;
+            for (size_t P = 0; P < nb; ++P)
+              for (size_t R = 0; R < nb; ++R) trace += image.pair[((P * nb + P) * nb + R) * nb + R];
+            for (size_t P = 0; P < nb; ++P)
+              for (size_t Q = 0; Q < nb; ++Q) {
+                double c = 0.0;
+                for (size_t R = 0; R < nb; ++R) c += image.pair[((P * nb + Q) * nb + R) * nb + R];
+                partial = std::max(partial, std::abs(c - (N - 1.0) * image.gamma[P * nb + Q]));
+              }
+            for (size_t i = 0; i < nb2 * nb2; ++i) {
+              const size_t P = i / (nb * nb * nb), Q = (i / (nb * nb)) % nb, R = (i / nb) % nb, S = i % nb;
+              asym = std::max(asym, std::abs(image.pair[i] - image.pair[((Q * nb + P) * nb + S) * nb + R]));
+              asym = std::max(asym, std::abs(image.pair[i] - image.pair[((R * nb + S) * nb + P) * nb + Q]));
+            }
+            if (std::abs(trace - N * (N - 1.0)) <= 1.0e-6 * (1.0 + N * N) && partial <= 1.0e-6 * (1.0 + N) &&
+                asym <= 1.0e-8 * (1.0 + N) && image.gammaDiagonalDeviation <= 1.0e-6) {
+              RDM1Block one;
+              one.stateIndex0 = static_cast<int32_t>(s);
+              one.stateId = id;
+              one.kind = kind;
+              one.spinComponent = "spin_free_image";
+              one.dimension = static_cast<int32_t>(nb);
+              one.re = image.gamma;
+              RDM2Block two;
+              two.stateIndex0 = static_cast<int32_t>(s);
+              two.stateId = id;
+              two.kind = kind;
+              two.basisScope = "full_space";
+              two.nActive = static_cast<int32_t>(nb);
+              two.spinComponent = "spin_free_image";
+              two.re = image.pair;
+              imageOnes.push_back(std::move(one));
+              imageTwos.push_back(std::move(two));
+              imageNote = "The file also carries the spin-free scalar image of this state (real natural orbitals of the "
+                          "charge density, spin summed; dropped imaginary part max " + ccFormat(image.imaginaryMax, 1) +
+                          "), which AIM partitions.";
+            } else {
+              imageNote = "No spin-free scalar image is written: its checks failed (trace " + ccFixed(trace, 8) +
+                          ", partial trace " + ccFormat(partial, 1) + ", symmetry " + ccFormat(asym, 1) + ", off-diagonal " +
+                          ccFormat(image.gammaDiagonalDeviation, 1) + ").";
+            }
+          } else {
+            imageNote = "No spin-free scalar image is written: " + image.refusal + ".";
+          }
+        }
+      }
+      /* Hermitian part (stored, used by AIM) and the raw density (archive record, not used). */
+      const std::string spin = restricted ? "spin_summed" : "spinor";
+      RDM2Block herm;
+      herm.stateIndex0 = static_cast<int32_t>(s);
+      herm.stateId = id;
+      herm.kind = kind;
+      herm.basisScope = "full_space";
+      herm.nActive = static_cast<int32_t>(nMO);
+      herm.spinComponent = spin;
+      herm.re = pairPrep.reH;
+      herm.im = pairPrep.imH;
+      RDM2Block raw = herm;
+      raw.kind = kind + "_RAW";
+      raw.re = pairPrep.reRaw;
+      raw.im = pairPrep.imRaw;
+      snap.twoRDMs.push_back(std::move(herm));
+      snap.twoRDMs.push_back(std::move(raw));
+      pairPrep.reH.clear(); pairPrep.reH.shrink_to_fit();
+      pairPrep.imH.clear(); pairPrep.imH.shrink_to_fit();
+      pairPrep.reRaw.clear(); pairPrep.reRaw.shrink_to_fit();
+      pairPrep.imRaw.clear(); pairPrep.imRaw.shrink_to_fit();
+
+      const double N = static_cast<double>(snap.nElectrons);
+      std::vector<std::pair<std::string, bool>> pparts;
+      pparts.push_back({std::string("Hermitian part (P+P^+)/2 of the unrelaxed (no orbital response) coupled-cluster pair "
+                                    "density P[p,q,r,s] = expectation value of a+_p a+_r a_s a_q (chemist order), from the ChronusQ code, built "
+                                    "from ") +
+                        (st.nativeRoot >= 0 ? "the left and right EOM vectors of this root"
+                                            : "the ground-state Lambda and T amplitudes") +
+                        (restricted ? "; spin-summed, closed-shell RHF reference."
+                                    : "; spin-orbital basis, two-component reference."), false});
+      pparts.push_back({"This is the density AIM uses; the raw one, which is not Hermitian, is archived as " + kind +
+                        "_RAW and not used. Dropped anti-Hermitian part: max " + ccFormat(pairPrep.antiHermitianMax, 2) +
+                        ", norm " + ccFormat(pairPrep.antiHermitianFro, 2) + ".", false});
+      pparts.push_back({"Trace " + ccFixed(pairPrep.traceRe, 8) + " (N(N-1) = " + ccFixed(N * (N - 1.0), 1) +
+                        "), partial-trace residual " + ccFormat(pairPrep.partialTraceMax, 1) + ", raw " +
+                        ccFormat(pairPrep.hostPartialTrace, 1) + ", particle-exchange asymmetry " +
+                        ccFormat(pairPrep.exchangeMax, 1) + ".", false});
+      pparts.push_back({"A coupled-cluster pair density need not be N-representable or positive; AIM neither requires nor "
+                        "tests that. It reproduces the coupled-cluster energy as the energy expectation value of the "
+                        "Lagrangian of the state (Tr(h gamma) + 1/2 sum (pq|rs) P).", true});
+      if (!imageNote.empty()) pparts.push_back({imageNote, true});
+      pparts.push_back({verdict.summary, false});
+      snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "AVAILABLE", ccFitText(pparts, 1000)});
+    } else if (id == selected) {
+      const std::string why = storedPair
+          ? (pairPrep.refusal.empty() ? std::string("cc_pair_export_check_failed: the pair density was not written")
+                                      : pairPrep.refusal)
+          : std::string("cc_pair_density_not_formed: the job did not form it (CHRONUSQ_AIM_CC_PAIR=0)");
+      snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "UNAVAILABLE", why});
+    } else {
+      const auto *other = findCoupledClusterPair(st.nativeRoot);
+      if (other && other->unavailableReason.empty())
+        snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "NOT_EXPORTED",
+            "the pair density of this state is written in the file of this state, not in the file of another state "
+            "(each state with a density has its own file, so that the n^4 tensors are not repeated)"});
+      else
+        snap.presetCoverage.push_back({id, 2, {"electron", "electron"}, kind, "UNAVAILABLE",
+            other ? other->unavailableReason
+                  : std::string("cc_pair_density_not_formed: the job did not form it (CHRONUSQ_AIM_CC_PAIR=0)")});
+    }
   }
+
+  for (auto &block : imageOnes) snap.oneRDMs.push_back(std::move(block));
+  for (auto &block : imageTwos) snap.twoRDMs.push_back(std::move(block));
 
   // Native energy manifest of the selected state, where its terms can be reproduced.
   {
@@ -4790,6 +5214,8 @@ void autoExportPostHartreeFock(
 void autoExportCoupledCluster(
     SingleSlaterBase &reference, const EMPerturbation &pert,
     const std::string &stem, const CoupledClusterExport &cc) {
+  /* the pair densities the job formed are used by this export only: every rank drops them, rank 0 after it has written */
+  struct DropPairs { ~DropPairs() { clearCoupledClusterPairs(); } } dropPairs;
   if (MPIRank(reference.comm) != 0) return;
   const char *envDir = std::getenv("CHRONUSQ_AIM_EXPORT_DIR");
   if (!envDir || !*envDir) return;

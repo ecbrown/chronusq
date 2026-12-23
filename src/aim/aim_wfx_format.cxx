@@ -39,6 +39,25 @@ namespace aim {
 
 namespace {
 
+/* Free text between tags: the five predefined entities, as the AIM decoder reads them. A raw '<' or '&' in a reason or a
+ * label would end the tag early or open an entity, and AIM refuses the whole archive of the file for it. */
+std::string xmlText(const std::string &text) {
+  std::string out;
+  out.reserve(text.size() + 8u);
+  for (const char c : text) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&apos;"; break;
+      case '\n': case '\r': case '\t': out += ' '; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
 bool hasRealExtendedMOCoefficients(const WavefunctionSnapshot &snap) {
   if (snap.nExtMO <= 0 || snap.largePrims.nPrimitives <= 0) return false;
   const size_t nExtMO = static_cast<size_t>(snap.nExtMO);
@@ -49,6 +68,21 @@ bool hasRealExtendedMOCoefficients(const WavefunctionSnapshot &snap) {
       (snap.extMoPrimIm.empty() ||
       std::all_of(snap.extMoPrimIm.begin(), snap.extMoPrimIm.end(),
                   [](double coefficient) { return coefficient == 0.0; }));
+}
+
+/* a coupled-cluster pair density (kinds of CONVENTIONS.md 4.9), stored over every orbital of the state */
+bool hasCoupledClusterPair(const WavefunctionSnapshot &snap) {
+  return std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(),
+                     [](const RDM2Block &block) { return isCoupledClusterKind(block.kind); });
+}
+
+/* the spin-free scalar image of a two-component state: legacy blocks next to the spinor blocks of the state */
+bool hasSpinFreeImage(const WavefunctionSnapshot &snap) {
+  return snap.isSpinor &&
+      std::any_of(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+                  [](const RDM1Block &block) { return isSpinFreeImage(block.spinComponent); }) &&
+      std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(),
+                  [](const RDM2Block &block) { return isSpinFreeImage(block.spinComponent); });
 }
 
 template <typename RDMBlockType>
@@ -142,7 +176,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
       os << "<AIM State Spin Projection>\n " << std::setprecision(17) << std::scientific
          << record.spinProjection << "\n</AIM State Spin Projection>\n";
     if (!record.label.empty())
-      os << "<AIM State Label>\n " << boundedStateText(record.label) << "\n</AIM State Label>\n";
+      os << "<AIM State Label>\n " << xmlText(boundedStateText(record.label)) << "\n</AIM State Label>\n";
     os << "<AIM Has State Energy>\n " << (record.hasEnergy ? 1 : 0)
        << "\n</AIM Has State Energy>\n";
     if (record.hasEnergy)
@@ -153,7 +187,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
     if (record.hasEnsembleId)
       os << "<AIM Ensemble ID>\n " << record.ensembleId << "\n</AIM Ensemble ID>\n";
     if (!record.ensembleLabel.empty())
-      os << "<AIM Ensemble Label>\n " << boundedStateText(record.ensembleLabel) << "\n</AIM Ensemble Label>\n";
+      os << "<AIM Ensemble Label>\n " << xmlText(boundedStateText(record.ensembleLabel)) << "\n</AIM Ensemble Label>\n";
     os << "<AIM Has Ensemble Member>\n " << (record.hasEnsembleMember ? 1 : 0)
        << "\n</AIM Has Ensemble Member>\n";
     if (record.hasEnsembleMember)
@@ -165,7 +199,7 @@ void writeStateIdentityRecords(std::ostringstream &os, const WavefunctionSnapsho
       os << "<AIM Ensemble Weight>\n " << std::setprecision(17) << std::scientific
          << record.ensembleWeight << "\n</AIM Ensemble Weight>\n";
     if (!record.dataStatus.empty())
-      os << "<AIM State Data Status>\n " << boundedStateText(record.dataStatus) << "\n</AIM State Data Status>\n";
+      os << "<AIM State Data Status>\n " << xmlText(boundedStateText(record.dataStatus)) << "\n</AIM State Data Status>\n";
     for (const auto &link : record.links) {
       os << "<AIM RDM Block Link>\n"
          << "<AIM RDM Record ID>\n " << link.recordId << "\n</AIM RDM Record ID>\n"
@@ -281,7 +315,7 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
         os << "</AIM RDM Source Axis Permutation>\n";
       }
       os << "<AIM RDM Metric Convention>\n orthonormal_delta\n</AIM RDM Metric Convention>\n"
-         << "<AIM RDM Label>\n " << label << "\n</AIM RDM Label>\n"
+         << "<AIM RDM Label>\n " << xmlText(label) << "\n</AIM RDM Label>\n"
          << "<AIM RDM Has Trace>\n " << (hasTrace ? 1 : 0)
          << "\n</AIM RDM Has Trace>\n";
       if (hasTrace)
@@ -299,6 +333,7 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
       os << "</AIM RDM Tensor Block>\n";
     };
     for (const auto &block : snap.oneRDMs) {
+      if (isSpinFreeImage(block.spinComponent)) continue;  // legacy blocks only
       const std::string basisId = snap.isSpinor
           ? "chronusq_electron_spinors" : "chronusq_electron_orbitals";
       const std::vector<std::string> basisIds = {basisId, basisId};
@@ -321,9 +356,13 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
                   expectedTraceReal, 0.0, traceVerified);
     }
     for (const auto &block : snap.twoRDMs) {
+      if (isSpinFreeImage(block.spinComponent)) continue;  // legacy blocks only
       const bool fullSpace = block.basisScope == "full_space";
+      const bool rawPair = isRawPairKind(block.kind);
+      const bool ccPair = rawPair || isCoupledClusterKind(block.kind);
       const std::string basisId = fullSpace
-          ? "chronusq_electron_orbitals" : "chronusq_electron_active_orbitals";
+          ? (snap.isSpinor ? "chronusq_electron_spinors" : "chronusq_electron_orbitals")
+          : "chronusq_electron_active_orbitals";
       const std::vector<std::string> basisIds(4u, basisId);
       const std::vector<uint64_t> dimensions(4u, static_cast<uint64_t>(block.nActive));
       std::vector<double> realValues(block.re.size()), imagValues(block.im.size());
@@ -355,7 +394,12 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
           [&block](const RDM1Block &candidate) {
             return candidate.stateId == block.stateId && candidate.kind == block.kind;
           });
-      if (fullSpace && block.kind == "HF_DETERMINANT" && oneRDM != snap.oneRDMs.end() &&
+      if (fullSpace && ccPair) {
+        // the density of a coupled-cluster state, Hermitian part or raw: the particle-counting trace is N(N-1)
+        const double electrons = static_cast<double>(snap.nElectrons);
+        expectedTraceReal = electrons * (electrons - 1.0);
+        hasExpectedTrace = std::isfinite(expectedTraceReal);
+      } else if (fullSpace && block.kind == "HF_DETERMINANT" && oneRDM != snap.oneRDMs.end() &&
           oneRDM->dimension == block.nActive && oneRDM->dimension == snap.nExtMO &&
           oneRDM->kind == "HF_DETERMINANT" && oneRDM->re.size() == n * n) {
         const double electrons = static_cast<double>(snap.nElectrons);
@@ -384,8 +428,10 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
           std::abs(traceReal - expectedTraceReal) <= 1.0e-8 * (1.0 + std::abs(expectedTraceReal)) &&
           std::abs(traceImag) <= 1.0e-8;
       writeCommon(block.recordId, block.stateId, 2u, block.kind, block.basisScope, block.spinComponent,
-                  fullSpace ? "ChronusQ RHF determinant-factorized full-space 2-RDM"
-                            : "ChronusQ state-specific active 2-RDM",
+                  ccPair ? (rawPair ? "ChronusQ unrelaxed coupled-cluster pair density, raw (not Hermitian; not used by AIM)"
+                                    : "ChronusQ unrelaxed coupled-cluster pair density, Hermitian part (the density AIM uses)")
+                         : fullSpace ? "ChronusQ RHF determinant-factorized full-space 2-RDM"
+                                     : "ChronusQ state-specific active 2-RDM",
                   basisIds, dimensions,
                   realValues, imagValues, &permutation, true, traceReal, traceImag,
                   hasExpectedTrace, expectedTraceReal, 0.0, traceVerified);
@@ -403,7 +449,7 @@ void writeRdmArchive(std::ostringstream &os, const WavefunctionSnapshot &snap) {
       os << "<AIM Density Kind>\n " << coverage.densityKind << "\n</AIM Density Kind>\n"
          << "<AIM RDM Coverage Status>\n " << coverage.status
          << "\n</AIM RDM Coverage Status>\n"
-         << "<AIM RDM Coverage Reason>\n " << coverage.reason
+         << "<AIM RDM Coverage Reason>\n " << xmlText(coverage.reason)
          << "\n</AIM RDM Coverage Reason>\n"
          << "</AIM RDM Coverage Record>\n";
     }
@@ -595,18 +641,27 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     if (!snap.moPrimIm.empty())
       emitMOCoeffs("Molecular Orbital Primitive Coefficients Imag", snap.nMO, snap.moPrimIm);
 
-    const bool hasExtendedMOArchive = !snap.isSpinor &&
+    /* A scalar file writes its density blocks as the legacy scalar sections. A two-component file that carries the spin-free
+     * image of its state (<AIM Spin-Free Image>) writes the image there, real and spin summed, next to its spinor blocks. */
+    const bool imageFile = hasSpinFreeImage(snap);
+    auto scalarOne = [&snap](const RDM1Block &blk) { return snap.isSpinor ? isSpinFreeImage(blk.spinComponent) : true; };
+    auto scalarTwo = [&snap](const RDM2Block &blk) {
+      return snap.isSpinor ? isSpinFreeImage(blk.spinComponent) : !isRawPairKind(blk.kind);
+    };
+    const bool hasExtendedMOArchive = (!snap.isSpinor || imageFile) &&
         (!snap.oneRDMs.empty() || !snap.twoRDMs.empty()) &&
         hasRealExtendedMOCoefficients(snap);
     if (hasExtendedMOArchive) {
       os << "<Extended MO Count>\n " << snap.nExtMO << "\n</Extended MO Count>\n";
       emitMOCoeffs("Extended MO Primitive Coefficients", snap.nExtMO, snap.extMoPrimRe);
     }
-    if (hasExtendedMOArchive && !snap.oneRDMs.empty() && hasRealRdmBlocks(snap.oneRDMs)) {
+    const bool scalarOnes = std::any_of(snap.oneRDMs.begin(), snap.oneRDMs.end(), scalarOne);
+    if (hasExtendedMOArchive && scalarOnes && hasRealRdmBlocks(snap.oneRDMs)) {
       os << "<State Specific 1-RDMs>\n";
-      for (size_t ordinal = 0; ordinal < snap.oneRDMs.size(); ++ordinal) {
-        const auto &blk = snap.oneRDMs[ordinal];
-        os << "<RDM Block>\n " << (ordinal + 1u) << " " << blk.kind << "\n";
+      size_t ordinal = 0;
+      for (const auto &blk : snap.oneRDMs) {
+        if (!scalarOne(blk)) continue;
+        os << "<RDM Block>\n " << (++ordinal) << " " << blk.kind << "\n";
         os << std::setprecision(16) << std::scientific;
         for (size_t i = 0; i < blk.re.size(); ++i) {
           os << " " << std::setw(23) << blk.re[i];
@@ -616,14 +671,32 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       }
       os << "</State Specific 1-RDMs>\n";
     }
-    if (!snap.isSpinor && !snap.twoRDMs.empty() && snap.nActive > 0 &&
+    if (imageFile && hasExtendedMOArchive) {
+      /* the declaration: this file's scalar blocks are the exact spin-free image of its spinor state */
+      const auto image = std::find_if(snap.oneRDMs.begin(), snap.oneRDMs.end(),
+          [](const RDM1Block &blk) { return isSpinFreeImage(blk.spinComponent); });
+      os << "<AIM Spin-Free Image>\n " << image->kind << " 1\n</AIM Spin-Free Image>\n";
+    }
+    const bool imageTwoBlocks = imageFile && hasExtendedMOArchive;
+    const int32_t scalarActive = imageTwoBlocks
+        ? std::find_if(snap.twoRDMs.begin(), snap.twoRDMs.end(),
+              [](const RDM2Block &blk) { return isSpinFreeImage(blk.spinComponent); })->nActive
+        : snap.nActive;
+    if ((!snap.isSpinor || imageTwoBlocks) &&
+        std::any_of(snap.twoRDMs.begin(), snap.twoRDMs.end(), scalarTwo) && scalarActive > 0 &&
         hasRealRdmBlocks(snap.twoRDMs)) {
-      os << "<Active 2-RDMs>\n " << snap.nActive << "\n";
-      for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
+      os << "<Active 2-RDMs>\n " << scalarActive << "\n";
+      if (imageTwoBlocks) {
+        for (int32_t k = 1; k <= scalarActive; ++k) os << " " << k;
+      } else {
+        for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
+      }
       os << "\n";
-      for (size_t ordinal = 0; ordinal < snap.twoRDMs.size(); ++ordinal) {
-        const auto &blk = snap.twoRDMs[ordinal];
-        os << "<2RDM Block>\n " << (ordinal + 1u) << "\n";
+      size_t imageOrdinal = 0;
+      for (size_t position = 0; position < snap.twoRDMs.size(); ++position) {
+        const auto &blk = snap.twoRDMs[position];
+        if (!scalarTwo(blk)) continue;  // the raw and the spinor blocks are not legacy scalar blocks
+        os << "<2RDM Block>\n " << (imageTwoBlocks ? ++imageOrdinal : pairWfxOrdinal(snap, blk, position)) << "\n";
         os << std::setprecision(16) << std::scientific;
         for (size_t i = 0; i < blk.re.size(); ++i) {
           os << " " << std::setw(23) << blk.re[i];
@@ -632,14 +705,16 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
         os << "</2RDM Block>\n";
       }
       os << "</Active 2-RDMs>\n";
-      os << "<AIM Active 2-RDM Provenance>\n"
-         << "<basis_scope>\n active_space\n</basis_scope>\n"
+      if (!snap.isSpinor) os << "<AIM Active 2-RDM Provenance>\n"
+         << "<basis_scope>\n " << (hasCoupledClusterPair(snap) ? "full_space" : "active_space") << "\n</basis_scope>\n"
          << "<full_space_reconstruction_supported>\n "
          << (fullPairReconstructionSupported ? 1 : 0)
          << "\n</full_space_reconstruction_supported>\n"
          << "<reconstruction>\n "
          << (fullPairReconstructionSupported
-                 ? "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified"
+                 ? (hasCoupledClusterPair(snap)
+                        ? "full-space coupled-cluster pair: Hermitian part of the unrelaxed density, trace, partial trace and symmetries verified against the matching 1-RDM"
+                        : "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified")
                  : "not established; active-space tensor only")
          << "\n</reconstruction>\n</AIM Active 2-RDM Provenance>\n";
     }
@@ -710,6 +785,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       os << "<Kramers State Specific Spinor 1-RDMs>\n";
       for (size_t ordinal = 0; ordinal < snap.oneRDMs.size(); ++ordinal) {
         const auto &blk = snap.oneRDMs[ordinal];
+        if (isSpinFreeImage(blk.spinComponent)) continue;  // legacy scalar blocks
         os << "<KRDM Block>\n " << (ordinal + 1u) << " " << blk.kind << " " << blk.dimension << "\n";
         writeRealArray(os, "Real Part", blk.re, 5);
         writeRealArray(os, "Imag Part", blk.im, 5);
@@ -723,22 +799,25 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
       os << "<Active Spinor Map>\n";
       for (int32_t idx0 : snap.activeIndices0) os << " " << (idx0 + 1);
       os << "\n</Active Spinor Map>\n";
-      for (size_t ordinal = 0; ordinal < snap.twoRDMs.size(); ++ordinal) {
-        const auto &blk = snap.twoRDMs[ordinal];
-        os << "<K2RDM Block>\n " << (ordinal + 1u) << " " << blk.kind << " " << blk.nActive << "\n";
+      for (size_t position = 0; position < snap.twoRDMs.size(); ++position) {
+        const auto &blk = snap.twoRDMs[position];
+        if (isRawPairKind(blk.kind) || isSpinFreeImage(blk.spinComponent)) continue;  // archive record only / scalar image
+        os << "<K2RDM Block>\n " << pairWfxOrdinal(snap, blk, position) << " " << blk.kind << " " << blk.nActive << "\n";
         writeRealArray(os, "Real Part", blk.re, 5);
         writeRealArray(os, "Imag Part", blk.im, 5);
         os << "</K2RDM Block>\n";
       }
       os << "</Kramers State Specific Active 2-RDMs>\n";
       os << "<AIM Active 2-RDM Provenance>\n"
-         << "<basis_scope>\n active_space\n</basis_scope>\n"
+         << "<basis_scope>\n " << (hasCoupledClusterPair(snap) ? "full_space" : "active_space") << "\n</basis_scope>\n"
          << "<full_space_reconstruction_supported>\n "
          << (fullPairReconstructionSupported ? 1 : 0)
          << "\n</full_space_reconstruction_supported>\n"
          << "<reconstruction>\n "
          << (fullPairReconstructionSupported
-                 ? "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified"
+                 ? (hasCoupledClusterPair(snap)
+                        ? "full-space coupled-cluster pair: Hermitian part of the unrelaxed density, trace, partial trace and symmetries verified against the matching 1-RDM"
+                        : "fixed inactive determinant plus matching active 1-RDM and contracted active 2-RDM verified")
                  : "not established; active-space tensor only")
          << "\n</reconstruction>\n</AIM Active 2-RDM Provenance>\n";
     }

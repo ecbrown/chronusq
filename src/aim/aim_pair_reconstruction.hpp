@@ -560,9 +560,112 @@ inline bool canReconstructSpinorFullPair(
   return true;
 }
 
+/* The coupled-cluster density kinds (CONVENTIONS.md 4.9) and the kinds of their raw, unsymmetrised pair densities. */
+inline bool isCoupledClusterKind(const std::string &kind) {
+  return kind == "CC_LAMBDA_UNRELAXED" || kind == "EOM_CC_UNRELAXED";
+}
+
+/* The spin-free scalar image of a two-component state is a legacy-block-only companion of the spinor blocks of the same
+ * state (written as <State Specific 1-RDMs>, <Active 2-RDMs> and declared by <AIM Spin-Free Image>): no archive record, no
+ * catalog link, no coverage entry, no dataset of the AIM-H5 file belongs to it. */
+inline bool isSpinFreeImage(const std::string &spinComponent) { return spinComponent == "spin_free_image"; }
+
+inline bool isRawPairKind(const std::string &kind) {
+  static const std::string suffix = "_RAW";
+  return kind.size() > suffix.size() &&
+      kind.compare(kind.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+/* The ordinal a pair block carries in the file. The legacy <2RDM Block> and <K2RDM Block> sequences are matched to the
+ * state by the ordinal of its one-particle density block, so that a coupled-cluster pair, written for the selected
+ * state only, takes the ordinal of that state's one-particle block of the same kind. Every other pair block counts. */
+inline int32_t pairWfxOrdinal(const WavefunctionSnapshot &snap, const RDM2Block &block, size_t position) {
+  if (isCoupledClusterKind(block.kind))
+    for (size_t i = 0; i < snap.oneRDMs.size(); ++i)
+      if (snap.oneRDMs[i].stateId == block.stateId && snap.oneRDMs[i].kind == block.kind &&
+          !isSpinFreeImage(snap.oneRDMs[i].spinComponent))
+        return static_cast<int32_t>(i + 1u);
+  return static_cast<int32_t>(position + 1u);
+}
+
+/* The pair density of a coupled-cluster state: the Hermitian part of the unrelaxed density over every orbital of the
+ * state (the whole space is "active": there is no inactive determinant to reconstruct). It is certified when the state
+ * is solved, its one-particle density of the same kind is stored with the same dimension, and the stored tensor has the
+ * trace N(N-1), the partial trace (N-1) times that one-particle density, and the symmetries of an expectation value
+ * (exchange of the two particles; Hermiticity, which the Hermitian part has exactly). The check says nothing of
+ * N-representability, which a coupled-cluster density does not have. */
+inline bool canUseCoupledClusterPair(const WavefunctionSnapshot &snap, const RDM2Block &pair) {
+  if (!isCoupledClusterKind(pair.kind) || pair.basisScope != "full_space" || pair.stateId < 0 || pair.nActive <= 0 ||
+      isSpinFreeImage(pair.spinComponent) || snap.isKSDFT || snap.isFourComp ||
+      (snap.isSpinor ? pair.spinComponent != "spinor"
+                     : (pair.spinComponent != "spin_summed" && !pair.spinComponent.empty())))
+    return false;
+  const auto state = std::find_if(
+      snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [&pair](const StateIdentityRecord &entry) {
+        return entry.stateId == pair.stateId && entry.solved && entry.densityKind == pair.kind;
+      });
+  if (state == snap.stateIdentities.end()) return false;
+  const auto one = std::find_if(
+      snap.oneRDMs.begin(), snap.oneRDMs.end(),
+      [&pair](const RDM1Block &entry) {
+        return entry.stateId == pair.stateId && entry.kind == pair.kind && !isSpinFreeImage(entry.spinComponent);
+      });
+  if (one == snap.oneRDMs.end() || one->dimension != pair.nActive || snap.nActive != pair.nActive ||
+      snap.activeIndices0.size() != static_cast<size_t>(pair.nActive) || snap.nFixedInactiveOrbitals != 0)
+    return false;
+  const size_t n = static_cast<size_t>(pair.nActive);
+  if (n > std::numeric_limits<size_t>::max() / n || n * n > std::numeric_limits<size_t>::max() / (n * n)) return false;
+  const size_t n2 = n * n, n4 = n2 * n2;
+  if (one->re.size() != n2 || pair.re.size() != n4 || (!one->im.empty() && one->im.size() != n2) ||
+      (!pair.im.empty() && pair.im.size() != n4) || (snap.isSpinor && (pair.im.empty() || one->im.empty())))
+    return false;
+  for (double x : pair.re) if (!std::isfinite(x)) return false;
+  for (double x : pair.im) if (!std::isfinite(x)) return false;
+  auto oneRe = [&](size_t i) { return one->re[i]; };
+  auto oneIm = [&](size_t i) { return one->im.empty() ? 0.0 : one->im[i]; };
+  auto pairRe = [&](size_t i) { return pair.re[i]; };
+  auto pairIm = [&](size_t i) { return pair.im.empty() ? 0.0 : pair.im[i]; };
+  const double electrons = static_cast<double>(snap.nElectrons);
+  double trRe = 0.0, trIm = 0.0, nTrace = 0.0;
+  for (size_t p = 0; p < n; ++p) {
+    nTrace += oneRe(p * n + p);
+    for (size_t r = 0; r < n; ++r) {
+      trRe += pairRe(((p * n + p) * n + r) * n + r);
+      trIm += pairIm(((p * n + p) * n + r) * n + r);
+    }
+  }
+  if (!pairReconstructionClose(nTrace, electrons) ||
+      !pairReconstructionClose(trRe, electrons * (electrons - 1.0)) || std::abs(trIm) > 1.0e-6) return false;
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q) {
+      double cRe = 0.0, cIm = 0.0;
+      for (size_t r = 0; r < n; ++r) {
+        cRe += pairRe(((p * n + q) * n + r) * n + r);
+        cIm += pairIm(((p * n + q) * n + r) * n + r);
+      }
+      const double scale = std::max(1.0, std::hypot((electrons - 1.0) * oneRe(p * n + q),
+                                                    (electrons - 1.0) * oneIm(p * n + q)));
+      if (std::hypot(cRe - (electrons - 1.0) * oneRe(p * n + q), cIm - (electrons - 1.0) * oneIm(p * n + q)) >
+          1.0e-6 * scale) return false;
+    }
+  for (size_t p = 0; p < n; ++p)
+    for (size_t q = 0; q < n; ++q)
+      for (size_t r = 0; r < n; ++r)
+        for (size_t t = 0; t < n; ++t) {
+          const size_t pqrs = ((p * n + q) * n + r) * n + t, rspq = ((r * n + t) * n + p) * n + q,
+                       qpsr = ((q * n + p) * n + t) * n + r;
+          if (!pairReconstructionCloseComplex(pairRe(pqrs), pairIm(pqrs), pairRe(rspq), pairIm(rspq)) ||
+              !pairReconstructionCloseComplex(pairRe(pqrs), pairIm(pqrs), pairRe(qpsr), -pairIm(qpsr)))
+            return false;
+        }
+  return true;
+}
+
 inline bool hasCertifiedScalarFullPair(
     const WavefunctionSnapshot &snap, const RDM2Block &pair) {
   if (!pair.fullSpaceReconstructionSupported) return false;
+  if (isCoupledClusterKind(pair.kind)) return canUseCoupledClusterPair(snap, pair);
   if (pair.kind == "HF_DETERMINANT" && pair.basisScope == "full_space")
     return canReconstructFullHFDeterminantPair(snap, pair);
   return canReconstructScalarFullPair(snap, pair);
@@ -571,6 +674,7 @@ inline bool hasCertifiedScalarFullPair(
 inline bool hasCertifiedFullPair(
     const WavefunctionSnapshot &snap, const RDM2Block &pair) {
   if (!pair.fullSpaceReconstructionSupported) return false;
+  if (isCoupledClusterKind(pair.kind)) return canUseCoupledClusterPair(snap, pair);
   if (snap.isSpinor) return canReconstructSpinorFullPair(snap, pair);
   return hasCertifiedScalarFullPair(snap, pair);
 }
@@ -588,8 +692,8 @@ inline bool hasCertifiedSelectedScalarFullPair(const WavefunctionSnapshot &snap)
   const auto pair = std::find_if(
       snap.twoRDMs.begin(), snap.twoRDMs.end(),
       [&snap](const RDM2Block &entry) {
-        return entry.stateId == snap.selectedStateId &&
-            (entry.kind == "CI_UNRELAXED" ||
+        return entry.stateId == snap.selectedStateId && !isSpinFreeImage(entry.spinComponent) &&
+            (entry.kind == "CI_UNRELAXED" || isCoupledClusterKind(entry.kind) ||
              (entry.kind == "HF_DETERMINANT" && entry.basisScope == "full_space"));
       });
   return pair != snap.twoRDMs.end() && hasCertifiedScalarFullPair(snap, *pair);
@@ -608,8 +712,8 @@ inline bool hasCertifiedSelectedFullPair(const WavefunctionSnapshot &snap) {
   const auto pair = std::find_if(
       snap.twoRDMs.begin(), snap.twoRDMs.end(),
       [&snap](const RDM2Block &entry) {
-        return entry.stateId == snap.selectedStateId &&
-            (entry.kind == "CI_UNRELAXED" ||
+        return entry.stateId == snap.selectedStateId && !isSpinFreeImage(entry.spinComponent) &&
+            (entry.kind == "CI_UNRELAXED" || isCoupledClusterKind(entry.kind) ||
              (entry.kind == "HF_DETERMINANT" && entry.basisScope == "full_space"));
       });
   return pair != snap.twoRDMs.end() && hasCertifiedFullPair(snap, *pair);

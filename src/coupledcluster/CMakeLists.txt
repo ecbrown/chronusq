@@ -22,6 +22,8 @@
 #
 if(CQ_HAS_TA)
   target_sources( cq PRIVATE TAManager.cxx
+                aim_cc_pair.cxx
+                ccsd_pair_impl.cxx
                 cvseomccsd_impl.cxx
                 eomccsd_impl.cxx
                 eomrccsd_impl.cxx

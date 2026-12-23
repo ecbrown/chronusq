@@ -26,6 +26,7 @@
 
 #include <physcon.hpp>
 #include <coupledcluster/EOMCCSD.hpp>
+#include <coupledcluster/CCSDPair.hpp>
 
 namespace ChronusQ{
 
@@ -614,11 +615,18 @@ namespace ChronusQ{
     }
   }
 
+  /*
+   *  The two-particle density of the same state is formed from the same amplitudes (CCSDPair.hpp) and kept for the
+   *  exporter: the Lambda and T amplitudes of the ground state, the left and right vectors of a root.
+   */
   template <typename MatsT>
   bool EOMCCSD<MatsT>::aimGroundStateDensity(aim::CoupledClusterStateExport &out) {
     initializeDensity();
     std::array<MatsT, 3> mu = calcGroundDipole();
     gatherAIMDensity(out, mu);
+    ccpair::storeGroundStatePair<MatsT>(
+        T1_, T2_, this->Lg_->get_tensor("OneBody"), this->Lg_->get_tensor("TwoBody"),
+        this->ccSettings_.frozen_occupied.size(), this->ccSettings_.frozen_virtual.size(), false, out.gamma);
     return true;
   }
 
@@ -627,6 +635,13 @@ namespace ChronusQ{
     initializeDensity();
     std::array<MatsT, 3> mu = calcExcited2ExcitedTransitionDipole(root, root);
     gatherAIMDensity(out, mu);
+    MBExpansionSet<MatsT> &Reom = *std::dynamic_pointer_cast<MBExpansionSet<MatsT>>(this->R_);
+    MBExpansionSet<MatsT> &Leom = *std::dynamic_pointer_cast<MBExpansionSet<MatsT>>(this->L_);
+    ccpair::storeEomStatePair<MatsT>(
+        static_cast<int64_t>(root), T1_, T2_,
+        Reom.get(root).zeroBody(), Reom.get(root).get_tensor("OneBody"), Reom.get(root).get_tensor("TwoBody"),
+        Leom.get(root).zeroBody(), Leom.get(root).get_tensor("OneBody"), Leom.get(root).get_tensor("TwoBody"),
+        this->ccSettings_.frozen_occupied.size(), this->ccSettings_.frozen_virtual.size(), false, out.gamma);
     return true;
   }
 
