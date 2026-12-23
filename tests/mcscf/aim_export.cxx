@@ -17,6 +17,8 @@
 
 #include <aim/aim_export.hpp>
 #include <chronusq_config.hpp>
+#include <dft.hpp>
+#include <gauxcutils.hpp>
 #include "../../src/aim/aim_native_operator.hpp"
 #include "../../src/aim/aim_pair_reconstruction.hpp"
 #include "../../src/aim/aim_wfx_natural_orbitals.hpp"
@@ -2043,3 +2045,405 @@ TEST(AIM_EXPORT_DENSITY_ONLY, natural_orbitals_of_a_read_real_density_carry_the_
 TEST(AIM_EXPORT_DENSITY_ONLY, natural_orbitals_of_a_read_complex_density_carry_the_density_exactly) {
   expectDensityNaturalOrbitals<dcomplex>(true);
 }
+
+// ---------------------------------------------------------------------------------------
+// Exchange-correlation functional definition of a Kohn-Sham state
+// (<AIM Exchange-Correlation Functional Definition>, /system/xc_definition)
+// ---------------------------------------------------------------------------------------
+#if defined(CQ_ENABLE_AIM_WFX) && defined(CQ_ENABLE_AIM_H5)
+namespace {
+
+// A B3LYP whose libxc mixture was changed after construction (the exchange weight 0.72 -> 0.70): a fresh
+// libxc handle, which the expansion reads, holds the defaults, so the definition cannot reproduce this object.
+struct TunedB3LYP : public ChronusQ::B3LYP {
+  void tune() {
+    double ext[3] = {0.20, 0.70, 0.81};
+    xc_func_set_ext_params(&functional_, ext);
+  }
+};
+
+XCFunctionalDefinition b3lypLikeDefinition() {
+  XCFunctionalDefinition d;
+  d.present = true;
+  d.name = "B3LYP";
+  d.evaluator = "libxc 7.0.0";
+  d.spinForm = "collinear";
+  d.exactExchange = {0.2, 0.0, 0.0};
+  d.exchangeInTwoElectron = 1;
+  d.quadrature = "in-house Becke-partitioned grid, 99 radial x 302 angular points per atom";
+  d.components = {{1, 0.08, "XC_LDA_X"}, {106, 0.72, "XC_GGA_X_B88"},
+                  {8, 0.19, "XC_LDA_C_VWN_RPA"}, {131, 0.81, "XC_GGA_C_LYP"}};
+  return d;
+}
+
+double parseReal(const std::string &text) { return std::strtod(text.c_str(), nullptr); }
+
+XCDefinitionSource inHouse(const std::vector<std::shared_ptr<ChronusQ::DFTFunctional>> &list,
+                           const std::string &shortName) {
+  XCDefinitionSource source;
+  source.functionals = &list;
+  source.shortName = shortName;
+  source.nRad = 99;
+  source.nAng = 302;
+  source.epsilon = 1.0e-12;
+  return source;
+}
+
+XCFunctionalDefinition describeGauXC(const std::string &name, ExchCXX::Backend backend, ExchCXX::Spin spin,
+                                     ExchCXX::HybCoeffs hyb, const std::string &custom = {}) {
+  ChronusQ::GauXCUtils g;
+  g.xcDescribed = true;
+  g.xcFunctionalName = name;
+  g.xcBackend = backend;
+  g.xcSpin = spin;
+  g.hybridCoefficients = hyb;
+  g.xHFX = hyb.alpha;
+  g.xcCustomKernels = custom;
+  g.xcQuadrature = "GauXC UltraFineGrid, 99 radial x 590 angular points per atom";
+  XCDefinitionSource source;
+  source.useGauXC = true;
+  source.gauxc = &g;
+  return buildXCFunctionalDefinition(source);
+}
+
+} // namespace
+
+TEST(AIM_EXPORT_XC_DEFINITION, writes_the_record_to_wfx_and_aimh5_with_the_same_numbers) {
+  const std::string path = (std::filesystem::current_path() / "aim_export_xc_definition.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.isKSDFT = true;
+  snap.pairUnavailable = true;
+  snap.nativeEnergy = waterLikeManifest();
+  snap.xcDefinition = b3lypLikeDefinition();
+  const std::string wfx = formatWfxString(snap);
+  const std::string open = "<AIM Exchange-Correlation Functional Definition>\n";
+  const std::string close = "</AIM Exchange-Correlation Functional Definition>";
+  ASSERT_EQ(countTag(wfx, "<AIM Exchange-Correlation Functional Definition>"), 1u);
+  const std::string body = between(wfx, open, close);
+  ASSERT_FALSE(body.empty());
+  EXPECT_EQ(body.rfind(" VERSION 1\n NAME B3LYP\n EVALUATOR libxc 7.0.0\n SPIN_FORM collinear\n", 0), 0u) << body;
+  EXPECT_NE(body.find(" EXCHANGE_IN_TWO_ELECTRON 1\n QUADRATURE in-house Becke-partitioned grid"), std::string::npos);
+  const auto real17 = [](double value) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.17e", value);
+    return std::string(text);
+  };
+  EXPECT_NE(body.find(" COMPONENT 106 " + real17(0.72) + " XC_GGA_X_B88\n"), std::string::npos) << body;
+  EXPECT_NE(body.find(" COMPONENT 131 " + real17(0.81) + " XC_GGA_C_LYP\n"), std::string::npos) << body;
+  EXPECT_NE(body.find(" EXACT_EXCHANGE " + real17(0.2) + " " + real17(0.0) + " " + real17(0.0) + "\n"),
+            std::string::npos) << body;
+  // the block follows the energy manifest, which it is compared with
+  EXPECT_LT(wfx.find("</AIM Native Energy Terms>"), wfx.find(open));
+  // the pair density stays declared unavailable
+  EXPECT_NE(wfx.find("<AIM Pair Density Unavailable>"), std::string::npos);
+
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  H5Handle group(H5Gopen2(file.id, "/system/xc_definition", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(group.id, 0);
+  int32_t version = 0, inTwoElectron = 0;
+  ASSERT_TRUE(readH5Scalar(group.id, "version", H5T_NATIVE_INT32, version));
+  ASSERT_TRUE(readH5Scalar(group.id, "exchange_in_two_electron", H5T_NATIVE_INT32, inTwoElectron));
+  EXPECT_EQ(version, 1);
+  EXPECT_EQ(inTwoElectron, 1);
+  std::string name, evaluator, spinForm, quadrature;
+  ASSERT_TRUE(readH5String(group.id, "name", name));
+  ASSERT_TRUE(readH5String(group.id, "evaluator", evaluator));
+  ASSERT_TRUE(readH5String(group.id, "spin_form", spinForm));
+  ASSERT_TRUE(readH5String(group.id, "quadrature", quadrature));
+  EXPECT_EQ(name, "B3LYP");
+  EXPECT_EQ(evaluator, "libxc 7.0.0");
+  EXPECT_EQ(spinForm, "collinear");
+  EXPECT_EQ(quadrature, snap.xcDefinition.quadrature);
+  std::vector<double> exactExchange, coefficients;
+  std::vector<int32_t> numbers;
+  std::vector<std::string> names;
+  ASSERT_TRUE(readH5Doubles(group.id, "exact_exchange", exactExchange));
+  ASSERT_TRUE(readH5Doubles(group.id, "component_coefficient", coefficients));
+  ASSERT_TRUE(readH5Ints(group.id, "component_libxc_id", numbers));
+  ASSERT_TRUE(readH5Strings(group.id, "component_name", names));
+  EXPECT_EQ(exactExchange, (std::vector<double>{0.2, 0.0, 0.0}));
+  EXPECT_EQ(numbers, (std::vector<int32_t>{1, 106, 8, 131}));
+  EXPECT_EQ(names, (std::vector<std::string>{"XC_LDA_X", "XC_GGA_X_B88", "XC_LDA_C_VWN_RPA", "XC_GGA_C_LYP"}));
+  ASSERT_EQ(coefficients.size(), 4u);
+  // the WFX text and the AIM-H5 dataset hold the same doubles, to the last bit
+  std::istringstream lines(body);
+  std::string line;
+  size_t k = 0;
+  while (std::getline(lines, line)) {
+    if (line.rfind(" COMPONENT ", 0) != 0) continue;
+    std::istringstream fields(line.substr(11));
+    int number = 0;
+    std::string value, componentName;
+    fields >> number >> value >> componentName;
+    ASSERT_LT(k, coefficients.size());
+    EXPECT_EQ(number, numbers[k]);
+    EXPECT_EQ(parseReal(value), coefficients[k]) << line;
+    EXPECT_EQ(componentName, names[k]);
+    ++k;
+  }
+  EXPECT_EQ(k, 4u);
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, writes_nothing_while_the_definition_is_withheld) {
+  const std::string path = (std::filesystem::current_path() / "aim_export_xc_definition_withheld.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  auto snap = makeSparseStateSnapshot();
+  snap.isKSDFT = true;
+  snap.pairUnavailable = true;
+  snap.xcDefinition = b3lypLikeDefinition();
+  snap.xcDefinition.present = false;
+  snap.xcDefinition.withheldReason = "the expanded definition differs from the evaluated functionals";
+  EXPECT_EQ(formatWfxString(snap).find("Exchange-Correlation Functional Definition"), std::string::npos);
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/xc_definition", H5P_DEFAULT), 0);
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, writes_the_record_where_the_native_energy_manifest_is_withheld) {
+  const std::string path = (std::filesystem::current_path() / "aim_export_xc_definition_no_manifest.aimh5").string();
+  std::error_code removeError;
+  std::filesystem::remove(path, removeError);
+  RemoveAtExit cleanup{path};
+
+  // an X2C state: two-component, so noncollinear; its manifest is withheld because the one-electron operator
+  // is not T + V_ne, and the record is written all the same
+  auto snap = makeSparseStateSnapshot();
+  snap.isKSDFT = true;
+  snap.pairUnavailable = true;
+  snap.nativeEnergy.withheldReason = "X2C one-electron operator: not a kinetic plus nuclear-attraction operator";
+  snap.xcDefinition = b3lypLikeDefinition();
+  snap.xcDefinition.spinForm = "noncollinear";
+  const std::string wfx = formatWfxString(snap);
+  EXPECT_EQ(wfx.find("<AIM Native Energy Terms>"), std::string::npos);
+  ASSERT_EQ(countTag(wfx, "<AIM Exchange-Correlation Functional Definition>"), 1u);
+  const std::string body = between(wfx, "<AIM Exchange-Correlation Functional Definition>\n",
+                                   "</AIM Exchange-Correlation Functional Definition>");
+  EXPECT_NE(body.find(" SPIN_FORM noncollinear\n"), std::string::npos) << body;
+  EXPECT_NE(body.find(" COMPONENT 131 "), std::string::npos) << body;
+
+  ASSERT_TRUE(writeH5File(path, snap));
+  H5Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  ASSERT_GE(file.id, 0);
+  EXPECT_EQ(H5Lexists(file.id, "/system/native_energy_terms", H5P_DEFAULT), 0);
+  H5Handle group(H5Gopen2(file.id, "/system/xc_definition", H5P_DEFAULT), H5Gclose);
+  ASSERT_GE(group.id, 0);
+  std::string spinForm;
+  ASSERT_TRUE(readH5String(group.id, "spin_form", spinForm));
+  EXPECT_EQ(spinForm, "noncollinear");
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, withholds_the_record_of_a_collinear_state_with_a_non_standard_operator) {
+  using ChronusQ::HamiltonianOptions;
+  using ChronusQ::X2C_TYPE;
+  HamiltonianOptions standard;
+  EXPECT_TRUE(nonStandardOneElectronOperator(standard).empty());
+  EXPECT_TRUE(xcDefinitionOperatorWithholdReason(true, nonStandardOneElectronOperator(standard)).empty());
+  EXPECT_TRUE(xcDefinitionOperatorWithholdReason(false, nonStandardOneElectronOperator(standard)).empty());
+
+  // spin-free X2C and the perturbative corrections: no file record declares the operator of a collinear state,
+  // so it gets no functional record; a noncollinear state declares it by <Relativistic Hamiltonian> and keeps it
+  HamiltonianOptions x2c;
+  x2c.x2cType = X2C_TYPE::ONEE;
+  HamiltonianOptions scalar;
+  scalar.PerturbativeScalarRelativity = true;
+  HamiltonianOptions spinOrbit;
+  spinOrbit.PerturbativeSpinOrbit = true;
+  for (const HamiltonianOptions *h : {&x2c, &scalar, &spinOrbit}) {
+    const std::string nonStandard = nonStandardOneElectronOperator(*h);
+    ASSERT_FALSE(nonStandard.empty());
+    EXPECT_EQ(xcDefinitionOperatorWithholdReason(true, nonStandard),
+              "non-standard one-electron operator not declared in the file");
+    EXPECT_TRUE(xcDefinitionOperatorWithholdReason(false, nonStandard).empty());
+  }
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, in_house_functionals_expand_into_their_libxc_leaves) {
+  using namespace ChronusQ;
+  {
+    std::vector<std::shared_ptr<DFTFunctional>> list{std::make_shared<B3LYP>()};
+    const auto d = buildXCFunctionalDefinition(inHouse(list, "RB3LYP"));
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_EQ(d.name, "B3LYP");
+    EXPECT_EQ(d.spinForm, "collinear");
+    EXPECT_EQ(d.evaluator.rfind("libxc ", 0), 0u) << d.evaluator;
+    EXPECT_EQ(d.exchangeInTwoElectron, 1);
+    EXPECT_EQ(d.exactExchange[0], list.back()->xHFX);
+    EXPECT_NEAR(d.exactExchange[0], 0.2, 1.0e-15);
+    EXPECT_EQ(d.exactExchange[1], 0.0);
+    EXPECT_EQ(d.exactExchange[2], 0.0);
+    ASSERT_EQ(d.components.size(), 4u);
+    const int32_t numbers[4] = {1, 106, 8, 131};
+    const double coefficients[4] = {0.08, 0.72, 0.19, 0.81};
+    const char *names[4] = {"XC_LDA_X", "XC_GGA_X_B88", "XC_LDA_C_VWN_RPA", "XC_GGA_C_LYP"};
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(d.components[i].libxcNumber, numbers[i]);
+      EXPECT_NEAR(d.components[i].coefficient, coefficients[i], 1.0e-14);
+      EXPECT_EQ(d.components[i].name, names[i]);
+    }
+  }
+  {
+    // LSDA of the in-house engine: Slater exchange and VWN with the RPA parameters
+    std::vector<std::shared_ptr<DFTFunctional>> list{std::make_shared<SlaterExchange>(), std::make_shared<VWNV>()};
+    const auto d = buildXCFunctionalDefinition(inHouse(list, "ULSDA"));
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_EQ(d.name, "LSDA");
+    EXPECT_EQ(d.exactExchange[0], 0.0);
+    ASSERT_EQ(d.components.size(), 2u);
+    EXPECT_EQ(d.components[0].libxcNumber, 1);
+    EXPECT_EQ(d.components[1].libxcNumber, 8);
+    EXPECT_EQ(d.components[0].coefficient, 1.0);
+    EXPECT_EQ(d.components[1].coefficient, 1.0);
+  }
+  {
+    // the true VWN fit V of the SVWN5 keyword is another functional than the RPA one
+    std::vector<std::shared_ptr<DFTFunctional>> list{std::make_shared<SlaterExchange>(), std::make_shared<VWNV_G>()};
+    const auto d = buildXCFunctionalDefinition(inHouse(list, "RSVWN5"));
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    ASSERT_EQ(d.components.size(), 2u);
+    EXPECT_EQ(d.components[1].libxcNumber, 7);
+  }
+  {
+    // the exchange fraction is that of the last functional, as KohnSham::formFock takes it
+    std::vector<std::shared_ptr<DFTFunctional>> list{std::make_shared<PBE0>()};
+    const auto d = buildXCFunctionalDefinition(inHouse(list, "RPBE0"));
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_NEAR(d.exactExchange[0], 0.25, 1.0e-15);
+    ASSERT_EQ(d.components.size(), 2u);
+    EXPECT_EQ(d.components[0].libxcNumber, 101);
+    EXPECT_NEAR(d.components[0].coefficient, 0.75, 1.0e-15);
+    EXPECT_EQ(d.components[1].libxcNumber, 130);
+  }
+  {
+    // the noncollinear flag follows the caller: a generalized or two-component state
+    std::vector<std::shared_ptr<DFTFunctional>> list{std::make_shared<BEightyEight>(), std::make_shared<LYP>()};
+    XCDefinitionSource source = inHouse(list, "GBLYP");
+    source.collinear = false;
+    const auto d = buildXCFunctionalDefinition(source);
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_EQ(d.spinForm, "noncollinear");
+    EXPECT_EQ(d.name, "BLYP");
+  }
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, refuses_a_functional_the_expansion_cannot_reproduce) {
+  using namespace ChronusQ;
+  auto tuned = std::make_shared<TunedB3LYP>();
+  tuned->tune();
+  std::vector<std::shared_ptr<DFTFunctional>> list{tuned};
+  const auto d = buildXCFunctionalDefinition(inHouse(list, "RB3LYP"));
+  EXPECT_FALSE(d.present);
+  EXPECT_NE(d.withheldReason.find("differs from the evaluated functionals"), std::string::npos) << d.withheldReason;
+  EXPECT_TRUE(d.components.empty());
+
+  std::vector<std::shared_ptr<DFTFunctional>> none;
+  const auto empty = buildXCFunctionalDefinition(inHouse(none, "RB3LYP"));
+  EXPECT_FALSE(empty.present);
+  EXPECT_FALSE(empty.withheldReason.empty());
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, gauxc_table_is_checked_against_the_exchcxx_functional) {
+  using ExchCXX::Backend;
+  using ExchCXX::HybCoeffs;
+  using ExchCXX::Spin;
+  {
+    const auto d = describeGauXC("B3LYP", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.2, 0.0, 0.0});
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_EQ(d.name, "B3LYP");
+    EXPECT_EQ(d.evaluator.rfind("exchcxx-libxc ", 0), 0u) << d.evaluator;
+    EXPECT_EQ(d.exactExchange[0], 0.2);
+    ASSERT_EQ(d.components.size(), 4u);
+    const int32_t numbers[4] = {1, 106, 8, 131};
+    for (size_t i = 0; i < 4; ++i) EXPECT_EQ(d.components[i].libxcNumber, numbers[i]);
+    EXPECT_EQ(d.components[2].name, "XC_LDA_C_VWN_RPA");
+  }
+  {
+    // the exact-exchange coefficient of the integrator must be the one of the table
+    const auto d = describeGauXC("B3LYP", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.25, 0.0, 0.0});
+    EXPECT_FALSE(d.present);
+    EXPECT_NE(d.withheldReason.find("exact-exchange coefficients"), std::string::npos) << d.withheldReason;
+  }
+  {
+    // ExchCXX LDA is Slater exchange alone; SVWN5 is Slater with the RPA-parameter VWN (Kernel::VWN5)
+    const auto lda = describeGauXC("LDA", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.0, 0.0, 0.0});
+    ASSERT_TRUE(lda.present) << lda.withheldReason;
+    ASSERT_EQ(lda.components.size(), 1u);
+    EXPECT_EQ(lda.components[0].libxcNumber, 1);
+    const auto svwn = describeGauXC("SVWN5", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.0, 0.0, 0.0});
+    ASSERT_TRUE(svwn.present) << svwn.withheldReason;
+    ASSERT_EQ(svwn.components.size(), 2u);
+    EXPECT_EQ(svwn.components[1].libxcNumber, 8);
+  }
+  {
+    const auto d = describeGauXC("PBE0", Backend::libxc, Spin::Polarized, HybCoeffs{0.25, 0.0, 0.0});
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    ASSERT_EQ(d.components.size(), 2u);
+    EXPECT_EQ(d.components[0].libxcNumber, 101);
+    EXPECT_EQ(d.components[0].coefficient, 0.75);
+    EXPECT_EQ(d.components[1].libxcNumber, 130);
+  }
+  {
+    // a custom functional is the kernel list of the input
+    const auto d = describeGauXC("CUSTOM", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.2, 0.0, 0.0},
+                                 "SLATEREXCHANGE 0.08\nB88 0.72\nVWN5 0.19\nLYP 0.81\n");
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    ASSERT_EQ(d.components.size(), 4u);
+    EXPECT_EQ(d.components[1].libxcNumber, 106);
+    EXPECT_EQ(d.components[1].coefficient, 0.72);
+    const auto bad = describeGauXC("CUSTOM", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.2, 0.0, 0.0},
+                                   "NOSUCHKERNEL 1.0\n");
+    EXPECT_FALSE(bad.present);
+    EXPECT_FALSE(bad.withheldReason.empty());
+  }
+  {
+    const auto d = describeGauXC("NOSUCHFUNCTIONAL", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.0, 0.0, 0.0});
+    EXPECT_FALSE(d.present);
+    EXPECT_NE(d.withheldReason.find("no entry in the export table"), std::string::npos) << d.withheldReason;
+  }
+}
+
+TEST(AIM_EXPORT_XC_DEFINITION, range_separated_builtin_kernels_keep_their_name_and_the_real_triple) {
+  using ExchCXX::Backend;
+  using ExchCXX::HybCoeffs;
+  using ExchCXX::Spin;
+  {
+    const auto d = describeGauXC("CAMB3LYP", Backend::builtin, Spin::Unpolarized, HybCoeffs{0.65, -0.46, 0.33});
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    EXPECT_EQ(d.evaluator, "exchcxx-builtin");
+    EXPECT_EQ(d.exactExchange[0], 0.65);
+    EXPECT_EQ(d.exactExchange[1], -0.46);
+    EXPECT_EQ(d.exactExchange[2], 0.33);
+    ASSERT_EQ(d.components.size(), 4u);
+    EXPECT_EQ(d.components[1].libxcNumber, 0);       // ITYH_X_033 has no libxc number
+    EXPECT_EQ(d.components[1].name, "ITYH_X_033");
+    EXPECT_EQ(d.components[1].coefficient, 0.46);
+    EXPECT_EQ(d.components[2].libxcNumber, 7);       // the builtin VWN kernel is the libxc VWN fit V
+    EXPECT_EQ(d.components[2].name, "XC_LDA_C_VWN");
+  }
+  {
+    const auto d = describeGauXC("HSE06", Backend::builtin, Spin::Unpolarized, HybCoeffs{0.0, 0.25, 0.11});
+    ASSERT_TRUE(d.present) << d.withheldReason;
+    ASSERT_EQ(d.components.size(), 3u);
+    EXPECT_EQ(d.components[1].libxcNumber, 0);
+    EXPECT_EQ(d.components[1].name, "HSE06_wPBEh_X");
+    EXPECT_EQ(d.components[1].coefficient, -0.25);
+    EXPECT_EQ(d.exactExchange[1], 0.25);
+    EXPECT_EQ(d.exactExchange[2], 0.11);
+  }
+  {
+    // the libxc backend of ExchCXX has no kernel for CAM-B3LYP: the exception is caught and the record withheld
+    const auto d = describeGauXC("CAMB3LYP", Backend::libxc, Spin::Unpolarized, HybCoeffs{0.65, -0.46, 0.33});
+    EXPECT_FALSE(d.present);
+    EXPECT_FALSE(d.withheldReason.empty());
+  }
+}
+#endif

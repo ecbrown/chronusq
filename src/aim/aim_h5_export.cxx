@@ -144,6 +144,31 @@ bool writeH5File(const std::string &path, const WavefunctionSnapshot &snap) {
     d.two_electron_approximation_auxiliary_bases = approximationAuxiliaryBases.data();
     d.two_electron_approximation_robust = approximationRobust.data();
   }
+  // Exchange-correlation functional definition of a Kohn-Sham state
+  std::vector<int32_t> xcComponentNumbers;
+  std::vector<double> xcComponentCoefficients;
+  std::vector<const char *> xcComponentNames;
+  if (snap.xcDefinition.present && !snap.xcDefinition.components.empty()) {
+    if (snap.xcDefinition.components.size() > kXCDefinitionMaxComponents) return false;
+    for (const auto &component : snap.xcDefinition.components) {
+      if (component.name.empty() || component.name.size() >= kXCDefinitionNameWidth) return false;
+      xcComponentNumbers.push_back(component.libxcNumber);
+      xcComponentCoefficients.push_back(component.coefficient);
+      xcComponentNames.push_back(component.name.c_str());
+    }
+    d.has_xc_definition = 1;
+    d.xc_definition_version = snap.xcDefinition.version;
+    d.xc_definition_name = snap.xcDefinition.name.c_str();
+    d.xc_definition_evaluator = snap.xcDefinition.evaluator.c_str();
+    d.xc_definition_spin_form = snap.xcDefinition.spinForm.c_str();
+    d.xc_definition_quadrature = snap.xcDefinition.quadrature.empty() ? nullptr : snap.xcDefinition.quadrature.c_str();
+    for (size_t k = 0; k < 3; ++k) d.xc_definition_exact_exchange[k] = snap.xcDefinition.exactExchange[k];
+    d.xc_definition_exchange_in_two_electron = snap.xcDefinition.exchangeInTwoElectron;
+    d.n_xc_definition_components = static_cast<int32_t>(xcComponentNumbers.size());
+    d.xc_definition_component_libxc_id = xcComponentNumbers.data();
+    d.xc_definition_component_coefficient = xcComponentCoefficients.data();
+    d.xc_definition_component_name = xcComponentNames.data();
+  }
   d.native_4c_operator_metadata = snap.native4cOperatorMetadata.empty()
       ? nullptr : snap.native4cOperatorMetadata.c_str();
   splitLxyz(snap.largePrims, llx, lly, llz);

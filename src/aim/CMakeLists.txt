@@ -18,7 +18,7 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
 if(CQ_ENABLE_AIM_WFX)
-  target_sources(cq PRIVATE aim_wfx_format.cxx aim_wfx_export.cxx)
+  target_sources(cq PRIVATE aim_wfx_format.cxx aim_wfx_export.cxx aim_xc_definition.cxx)
 endif()
 
 if(CQ_ENABLE_AIM_H5)

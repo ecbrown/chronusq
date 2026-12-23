@@ -49,6 +49,16 @@ namespace ChronusQ {
       // Get xHFX from GauXC functional definition or input.
       double xHFX = 0.;
 
+      // What the AIM export needs to describe the functional the integrator was built with
+      // (<AIM Exchange-Correlation Functional Definition>). The integrator does not expose its kernel
+      // list, so the inputs are kept here by GauXCOptions::buildGauXCUtils. New data members stay last.
+      bool             xcDescribed = false; ///< set by the single-subsystem builder only
+      std::string      xcFunctionalName;    ///< GauXCOptions::funcName, e.g. B3LYP or CUSTOM
+      ExchCXX::Backend xcBackend = ExchCXX::Backend::libxc;
+      ExchCXX::Spin    xcSpin    = ExchCXX::Spin::Unpolarized;
+      std::string      xcCustomKernels;     ///< GAUXC/FUNCTIONAL text of a CUSTOM functional
+      std::string      xcQuadrature;        ///< the molecular grid in words, without markup characters
+
       // Default ctors
       GauXCUtils() = default;
       GauXCUtils( GauXCUtils && )      = default;

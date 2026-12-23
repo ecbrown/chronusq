@@ -125,9 +125,43 @@ or one-body integration does not make the pair density exact.
   provider-independent eigensolver cutoff). Missing or 2c complex cross-species
   RDMs are withheld with an explicit reason rather than synthesized.
 - **Kohn-Sham DFT and RI/Cholesky states:** KS-DFT does not receive an exact
-  integral-class record because exchange-correlation is not an integral class.
-  RI/Cholesky states record their runtime two-electron approximation and
-  withhold exact native energy manifests.
+  integral-class record because exchange-correlation is not an integral class,
+  and its pair density stays declared unavailable. A converged Kohn-Sham state
+  (restricted, unrestricted, generalized, two- or four-component) also exports
+  the functional that produced its exchange-correlation term:
+  `<AIM Exchange-Correlation Functional Definition>` in the WFX and
+  `/system/xc_definition` in the `.aimh5` (see `HOST_SYNC_SPEC.md` of AIM, section
+  "Kohn-Sham exchange-correlation definition"). The record lists the leaf libxc
+  functionals with their coefficients, the exact-exchange operator
+  `[alpha + beta erfc(omega r)]/r` and the energy-term convention (the manifest's
+  `two_electron` holds the Coulomb and exact-exchange energies, its
+  `exchange_correlation` the semilocal part). It is read from the objects that
+  evaluated the energy: the libxc functionals of the in-house engine, or the
+  ExchCXX kernel table that `GauXCOptions::buildGauXCUtils` stores for the GauXC
+  engine. Before it is written the expanded definition is evaluated at a probe set
+  of spin-resolved densities and compared with the functional ChronusQ evaluated
+  (relative difference at most 1e-10); a definition that does not reproduce it is
+  withheld and the reason is printed with the `[AIM]` prefix. Generalized,
+  two-component and four-component Kohn-Sham states export `SPIN_FORM
+  noncollinear`. NEO subsystems, correlated references, Hartree-Fock states,
+  time-dependent frames and unconverged or skipped (energy-only) SCF export no
+  record. The record does not depend on the energy manifest: a Kohn-Sham state with an
+  X2C or other one-electron operator, an applied magnetic field, a GIAO basis or
+  RI/Cholesky integrals carries it too, even where its manifest is withheld; the
+  operator, field and approximation are declared by their own records, not by this one.
+  The exception is a collinear state with a non-standard one-electron operator (spin-free
+  X2C, perturbative corrections): no record declares that operator for a one-component
+  state, so the record is withheld and the reason is printed with the `[AIM]` prefix.
+  Kernels of the
+  ExchCXX builtin backend that have no libxc number (the screened and
+  long-range-corrected exchange kernels of CAM-B3LYP, HSE06, LC-wPBE, LRC-wPBE)
+  are written with number 0 and their ExchCXX name.
+  RI/Cholesky states record their runtime two-electron approximation in
+  `<AIM Two-Electron Approximation>`. A Hartree-Fock RI/Cholesky state withholds its
+  exact native energy manifest. A Kohn-Sham RI/Cholesky state exports its manifest and
+  its functional record: `two_electron` (Coulomb plus exact exchange) is evaluated with
+  the approximated integrals, and the declared approximation keeps that term unresolved
+  in the audit instead of failing it.
 
 ## Optional in-process AIM route
 

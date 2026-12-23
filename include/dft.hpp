@@ -130,6 +130,15 @@ namespace ChronusQ {
 
     bool isEPC() { return this->isEPC_; }
 
+    /**
+     *  \brief Number of the libxc functional behind this object (xc_functional_get_number), or 0
+     *  for an object that wraps no libxc functional (the EPC kernels, whose libxc handle is never
+     *  initialised). The AIM export reads it to describe the functional that was evaluated.
+     */
+    int libxcNumber() const {
+      return isEPC_ ? 0 : xc_func_info_get_number(functional_.info);
+    }
+
   }; // class DFTFunctional
 
 

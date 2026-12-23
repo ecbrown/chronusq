@@ -1490,13 +1490,17 @@ void populateTwoCompChargeNaturalOrbitals(
  * SingleSlater::computeEnergy (one-body, many-body and nuclear-repulsion energies), the
  * Kohn-Sham exchange-correlation energy, the applied-field dipole term of QuantumBase::computeEnergy
  * and, when built in, the D3 dispersion energy. The manifest is withheld unless these terms add up
- * to the total energy ChronusQ reports. */
+ * to the total energy ChronusQ reports. A Hartree-Fock state with RI/Cholesky integrals is withheld: an
+ * exact-integral evaluation cannot reproduce its energy. A Kohn-Sham state with RI/Cholesky integrals
+ * (kohnSham) keeps its manifest, because <AIM Two-Electron Approximation> declares the approximation, which
+ * leaves the two-electron term unresolved in the audit instead of failing it. */
 template <typename MatsT, typename IntsT>
 std::string nativeEnergyWithholdReason(
-    const SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta) {
+    const SingleSlater<MatsT, IntsT> &ss, const WavefunctionSnapshot &snap, const ExportMetadata &meta,
+    bool kohnSham = false) {
   if (meta.isTDFrame) return "time-dependent frame: the energy is not stationary";
   if (!meta.sourceCalculationCompleted) return "source calculation was not asserted complete";
-  if (ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI))
+  if (!kohnSham && ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI))
     return "RI/Cholesky two-electron integrals: an exact-integral evaluation cannot reproduce the energy";
   if (ss.fockBuilder) {
     const auto &hamiltonian = ss.fockBuilder->hamiltonianOptions_;
@@ -1521,7 +1525,7 @@ NativeEnergyManifest scfEnergyManifest(
   recordTwoElectronApproximationProvenance<IntsT>(
       snap, ss.aoints_ ? ss.aoints_->TPI : nullptr);
   NativeEnergyManifest m;
-  m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta);
+  m.withheldReason = nativeEnergyWithholdReason(ss, snap, meta, dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss) != nullptr);
   if (!m.withheldReason.empty()) return m;
   double xc = 0.0;
   if (auto *ks = dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss)) xc = ks->XCEnergy;
@@ -1538,6 +1542,51 @@ NativeEnergyManifest scfEnergyManifest(
   if (ss.d3Utils) parts.push_back({"dispersion_d3", ss.d3Utils->result().energy});
 #endif
   return makeNativeEnergyManifest("SCF", parts, ss.getTotalEnergy());
+}
+
+/* The exchange-correlation functional of a converged Kohn-Sham state (<AIM Exchange-Correlation Functional
+ * Definition>), read from the objects that evaluated the energy: the libxc functionals of the in-house
+ * engine, or the ExchCXX description stored by the GauXC builder. It is written for the stationary state of a
+ * converged, not energy-only SCF whether or not the native energy manifest is written: the record says which
+ * functional was evaluated, nothing about the one-electron operator, the integrals or the energy terms. A
+ * state with an X2C or other one-electron operator, an applied field or a GIAO basis, or RI or Cholesky
+ * integrals therefore carries it too; the reader finds those from the Hamiltonian, field, GIAO and
+ * <AIM Two-Electron Approximation> records. The exception is a collinear state with a non-standard
+ * one-electron operator: the file declares that operator only for noncollinear states (<Relativistic
+ * Hamiltonian>), so the record is withheld. It is not written for a multicomponent subsystem, a correlated
+ * reference or a Hartree-Fock state, which never reach this function, nor for a time-dependent frame, an
+ * unconverged or skipped SCF. A definition that the probe-point check (aim_xc_definition.cxx) does not
+ * reproduce is withheld with its reason. */
+template <typename MatsT, typename IntsT>
+void attachKohnShamFunctionalDefinition(
+    WavefunctionSnapshot &snap, SingleSlater<MatsT, IntsT> &ss, const ExportMetadata &meta) {
+  snap.xcDefinition = XCFunctionalDefinition{};
+  auto *ks = dynamic_cast<KohnSham<MatsT, IntsT> *>(&ss);
+  if (!ks || !snap.isKSDFT) return;
+  auto withhold = [&snap](const std::string &why) { snap.xcDefinition.withheldReason = why; };
+  if (meta.isTDFrame) return withhold("time-dependent frame: the state is not stationary");
+  if (!meta.sourceCalculationCompleted || !meta.sourceCalculationConverged || meta.sourceCalculationSkipped)
+    return withhold("the SCF is not a completed, converged calculation");
+  /* SCF/ALG = SKIP sets energyOnly (the input never selects _SKIP_SCF): the density is the guess, not a
+   * converged Kohn-Sham state, whatever the driver reports */
+  if (ss.scfControls.energyOnly)
+    return withhold("energy-only SCF (SCF/ALG = SKIP): the density is a guess, not a converged Kohn-Sham state");
+  const bool collinear = ss.nC == 1 && !(ss.onePDM && ss.onePDM->hasXY());
+  if (ss.fockBuilder) {
+    const std::string operatorReason = xcDefinitionOperatorWithholdReason(
+        collinear, nonStandardOneElectronOperator(ss.fockBuilder->hamiltonianOptions_));
+    if (!operatorReason.empty()) return withhold(operatorReason);
+  }
+  XCDefinitionSource source;
+  source.useGauXC = ks->intParam.useGauXC;
+  source.collinear = collinear;
+  source.shortName = ss.refShortName_;
+  source.functionals = &ks->functionals;
+  source.gauxc = ss.gauxcUtils.get();
+  source.nRad = ks->intParam.nRad;
+  source.nAng = ks->intParam.nAng;
+  source.epsilon = ks->intParam.epsilon;
+  snap.xcDefinition = buildXCFunctionalDefinition(source);
 }
 
 /* One-electron energy of a correlated root: the trace of the root's AO density with the core
@@ -3504,12 +3553,16 @@ WavefunctionSnapshot extractSnapshotFromSingleSlater(
     populateMultiParticleSingleSlaterTyped(snap, *p, pert, meta);
   else if (auto *p = dynamic_cast<MultiParticleSS<dcomplex, dcomplex> *>(&ss))
     populateMultiParticleSingleSlaterTyped(snap, *p, pert, meta);
-  else if (auto *p = dynamic_cast<SingleSlater<double, double> *>(&ss))
+  else if (auto *p = dynamic_cast<SingleSlater<double, double> *>(&ss)) {
     populateSingleSlaterTyped(snap, *p, pert, meta);
-  else if (auto *p = dynamic_cast<SingleSlater<dcomplex, double> *>(&ss))
+    attachKohnShamFunctionalDefinition(snap, *p, meta);
+  } else if (auto *p = dynamic_cast<SingleSlater<dcomplex, double> *>(&ss)) {
     populateSingleSlaterTyped(snap, *p, pert, meta);
-  else if (auto *p = dynamic_cast<SingleSlater<dcomplex, dcomplex> *>(&ss))
+    attachKohnShamFunctionalDefinition(snap, *p, meta);
+  } else if (auto *p = dynamic_cast<SingleSlater<dcomplex, dcomplex> *>(&ss)) {
     populateSingleSlaterTyped(snap, *p, pert, meta);
+    attachKohnShamFunctionalDefinition(snap, *p, meta);
+  }
   finalizeStateRdmLinks(snap);
   /* The state text is capped, and the notes finalizeStateRdmLinks appends to a spinor state replace
    * the whole text with a bare "omitted" marker when they do not fit. A skipped SCF must never lose
@@ -3573,6 +3626,10 @@ void reportWithheldNativeData(const WavefunctionSnapshot &snap, const ExportMeta
   if (!snap.nativeEnergy.present && !snap.nativeEnergy.withheldReason.empty())
     std::fprintf(stderr, "[AIM] native energy manifest not exported: %s\n",
                  snap.nativeEnergy.withheldReason.c_str());
+  if (snap.isKSDFT && snap.quantumSpecies.empty() && !snap.xcDefinition.present &&
+      !snap.xcDefinition.withheldReason.empty())
+    std::fprintf(stderr, "[AIM] exchange-correlation functional definition not exported: %s\n",
+                 snap.xcDefinition.withheldReason.c_str());
 }
 
 void maybeRunDirectExport(

@@ -653,6 +653,40 @@ static int write_native_energy_terms(hid_t g_sys, const cq_aimh5_data *d) {
     return ok;
 }
 
+/* /system/xc_definition: the exchange-correlation functional of a Kohn-Sham state, from AIM-WFX-3.0
+ * <AIM Exchange-Correlation Functional Definition>. */
+static int write_xc_definition(hid_t g_sys, const cq_aimh5_data *d) {
+    enum { NAME_WIDTH = 48, MAX_COMPONENTS = 16 };
+    const int32_t n = d->n_xc_definition_components;
+    if (n <= 0 || n > MAX_COMPONENTS || !d->xc_definition_component_libxc_id ||
+        !d->xc_definition_component_coefficient || !d->xc_definition_component_name ||
+        !d->xc_definition_name || !d->xc_definition_evaluator || !d->xc_definition_spin_form) return 0;
+    char names[MAX_COMPONENTS * NAME_WIDTH];
+    memset(names, 0, sizeof(names));
+    for (int32_t k = 0; k < n; ++k) {
+        const char *name = d->xc_definition_component_name[k];
+        const size_t len = name ? strlen(name) : 0u;
+        if (len == 0u || len >= NAME_WIDTH || strchr(name, ' ')) return 0;
+        memcpy(names + (size_t)k * NAME_WIDTH, name, len);
+    }
+    hid_t g = H5Gcreate2(g_sys, "xc_definition", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (g < 0) return 0;
+    hsize_t dn[1] = {(hsize_t)n}, d3[1] = {3};
+    int ok = h5_put_i32_scalar(g, "version", d->xc_definition_version) &&
+             h5_put_str_scalar(g, "name", d->xc_definition_name) &&
+             h5_put_str_scalar(g, "evaluator", d->xc_definition_evaluator) &&
+             h5_put_str_scalar(g, "spin_form", d->xc_definition_spin_form) &&
+             h5_put_f64_arr(g, "exact_exchange", 1, d3, d->xc_definition_exact_exchange) &&
+             h5_put_i32_scalar(g, "exchange_in_two_electron", d->xc_definition_exchange_in_two_electron) &&
+             h5_put_i32_arr(g, "component_libxc_id", 1, dn, d->xc_definition_component_libxc_id) &&
+             h5_put_f64_arr(g, "component_coefficient", 1, dn, d->xc_definition_component_coefficient) &&
+             h5_put_str_arr(g, "component_name", (size_t)n, NAME_WIDTH, names);
+    if (ok && d->xc_definition_quadrature && d->xc_definition_quadrature[0])
+        ok = h5_put_str_scalar(g, "quadrature", d->xc_definition_quadrature);
+    H5Gclose(g);
+    return ok;
+}
+
 /* /system/two_electron_approximation: records from AIM-WFX-3.0 <AIM Two-Electron Approximation>. */
 static int copy_approximation_field(char *dst, size_t width, const char *src) {
     if (!src) return 1;
@@ -882,6 +916,7 @@ static int write_dataset_locked(hid_t fid, const cq_aimh5_data *d) {
                                    d->small_small_model && d->small_small_model[0] ? d->small_small_model : "NONE");
         }
         if (ok && d->n_native_energy_terms > 0) ok = write_native_energy_terms(g_sys, d);
+        if (ok && d->has_xc_definition) ok = write_xc_definition(g_sys, d);
         if (ok) ok = write_two_electron_approximations(g_sys, d);
         if (ok && d->native_4c_operator_metadata && d->native_4c_operator_metadata[0])
             ok = h5_put_str_scalar(g_sys, "native_4c_operator_metadata",

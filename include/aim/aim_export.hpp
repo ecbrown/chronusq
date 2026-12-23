@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include <aim/aim_xc_definition.hpp>
+
 namespace ChronusQ {
 
   class SingleSlaterBase;
@@ -333,6 +335,10 @@ namespace ChronusQ {
       double timeAU = 0.0;
       int32_t timeStepIndex = 0;
       bool isTDFrame = false;
+
+      // Exchange-correlation functional of a Kohn-Sham state (<AIM Exchange-Correlation Functional
+      // Definition>, /system/xc_definition); appended last, absent unless present is set
+      XCFunctionalDefinition xcDefinition;
     };
 
     struct ExportMetadata {

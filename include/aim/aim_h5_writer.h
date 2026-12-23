@@ -303,6 +303,23 @@ typedef struct cq_aimh5_data {
     const char *const *two_electron_approximation_methods;
     const char *const *two_electron_approximation_auxiliary_bases;
     const int32_t *two_electron_approximation_robust;
+
+    /* Exchange-correlation functional definition of a Kohn-Sham state (/system/xc_definition), matching
+     * AIM-WFX-3.0 <AIM Exchange-Correlation Functional Definition>; written only when has_xc_definition
+     * is set. Each component is a libxc functional number (0: a host kernel without one), its
+     * coefficient and its name (at most 47 bytes, no blanks). New members stay last. */
+    int32_t has_xc_definition;
+    int32_t xc_definition_version;
+    const char *xc_definition_name;
+    const char *xc_definition_evaluator;
+    const char *xc_definition_spin_form;  /* "collinear" or "noncollinear" */
+    const char *xc_definition_quadrature; /* nullable */
+    double xc_definition_exact_exchange[3]; /* alpha, beta, omega: [alpha + beta erfc(omega r)] / r */
+    int32_t xc_definition_exchange_in_two_electron;
+    int32_t n_xc_definition_components;
+    const int32_t *xc_definition_component_libxc_id;     /* [n_xc_definition_components] */
+    const double *xc_definition_component_coefficient;   /* [n_xc_definition_components] */
+    const char *const *xc_definition_component_name;     /* [n_xc_definition_components] */
 } cq_aimh5_data;
 
 /* Returns 0 on success, non-zero on HDF5 or argument error. */

@@ -218,6 +218,49 @@ namespace ChronusQ {
     return gauxcOpts;
   } //CQGauXCOptions
 
+  namespace {
+
+    /* The molecular grid of a GauXC run in words, for the AIM Kohn-Sham export record. The text holds no
+     * markup characters and no line break. */
+    std::string describeGauXCGrid(const GauXCOptions &o) {
+      std::string text = "GauXC ";
+      if( o.custom_grid )
+        text += "custom grid, " + std::to_string(o.nrad.get()) + " radial x " +
+                std::to_string(o.nang.get()) + " angular points per atom";
+      else switch( o.grid ) {
+        case GauXC::AtomicGridSizeDefault::FineGrid:      text += "FineGrid, 75 radial x 302 angular points per atom"; break;
+        case GauXC::AtomicGridSizeDefault::UltraFineGrid: text += "UltraFineGrid, 99 radial x 590 angular points per atom"; break;
+        case GauXC::AtomicGridSizeDefault::SuperFineGrid: text += "SuperFineGrid, 175 (Z below 2) or 250 (Z from 2) radial x 974 angular points per atom"; break;
+        case GauXC::AtomicGridSizeDefault::GM3:           text += "GM3 grid, 35 radial x 110 angular points per atom"; break;
+        case GauXC::AtomicGridSizeDefault::GM5:           text += "GM5 grid, 50 radial x 302 angular points per atom"; break;
+        default:                                          text += "default grid"; break;
+      }
+      text += ", ";
+      switch( o.pruningScheme ) {
+        case GauXC::PruningScheme::Unpruned: text += "unpruned"; break;
+        case GauXC::PruningScheme::Robust:   text += "robust pruning"; break;
+        case GauXC::PruningScheme::Treutler: text += "Treutler pruning"; break;
+        default:                             text += "pruning unspecified"; break;
+      }
+      text += ", ";
+      switch( o.xcWeightAlg ) {
+        case GauXC::XCWeightAlg::Becke: text += "Becke weights"; break;
+        case GauXC::XCWeightAlg::SSF:   text += "SSF weights"; break;
+        case GauXC::XCWeightAlg::LKO:   text += "LKO weights"; break;
+        default:                        text += "weights unspecified"; break;
+      }
+      text += ", ";
+      switch( o.radialQuad ) {
+        case GauXC::RadialQuad::MuraKnowles:       text += "Mura-Knowles radial quadrature"; break;
+        case GauXC::RadialQuad::MurrayHandyLaming: text += "Murray-Handy-Laming radial quadrature"; break;
+        case GauXC::RadialQuad::TreutlerAhlrichs:  text += "Treutler-Ahlrichs radial quadrature"; break;
+        default:                                   text += "radial quadrature unspecified"; break;
+      }
+      return text;
+    }
+
+  } // anonymous namespace
+
   /**
    *
    * Construct GauXCUtils object from parsed options
@@ -297,6 +340,14 @@ namespace ChronusQ {
 
       gauxcUtils->xHFX = hyb_coeffs.alpha;
       gauxcUtils->hybridCoefficients = hyb_coeffs;
+
+      // What the AIM Kohn-Sham export record needs: the integrator does not expose its kernel list
+      gauxcUtils->xcFunctionalName = funcName;
+      gauxcUtils->xcBackend        = xcBackend;
+      gauxcUtils->xcSpin           = xcSpin;
+      gauxcUtils->xcCustomKernels  = kernels;
+      gauxcUtils->xcQuadrature     = describeGauXCGrid(*this);
+      gauxcUtils->xcDescribed      = true;
 
       gauxcUtils->integrator_pointer = integrator_factory.get_shared_instance(func, lb);
       

@@ -441,6 +441,32 @@ void writeNativeEnergyTerms(std::ostringstream &os, const WavefunctionSnapshot &
   os << "</AIM Native Energy Terms>\n";
 }
 
+/* <AIM Exchange-Correlation Functional Definition>: the functional that produced the exchange-correlation
+ * energy of a Kohn-Sham state (the leaf libxc functionals, the exact-exchange operator and the energy-term
+ * convention). Written only for a state whose definition was derived from the evaluated objects and checked
+ * against them (aim_xc_definition.cxx). */
+void writeXCFunctionalDefinition(std::ostringstream &os, const WavefunctionSnapshot &snap) {
+  const XCFunctionalDefinition &d = snap.xcDefinition;
+  if (!d.present || d.components.empty()) return;
+  auto real = [](double value) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.17e", value);
+    return std::string(text);
+  };
+  os << "<AIM Exchange-Correlation Functional Definition>\n VERSION " << d.version << "\n";
+  if (!d.name.empty()) os << " NAME " << d.name << "\n";
+  os << " EVALUATOR " << d.evaluator << "\n"
+     << " SPIN_FORM " << d.spinForm << "\n"
+     << " EXACT_EXCHANGE " << real(d.exactExchange[0]) << " " << real(d.exactExchange[1]) << " "
+     << real(d.exactExchange[2]) << "\n"
+     << " EXCHANGE_IN_TWO_ELECTRON " << d.exchangeInTwoElectron << "\n";
+  if (!d.quadrature.empty()) os << " QUADRATURE " << d.quadrature << "\n";
+  for (const auto &component : d.components)
+    os << " COMPONENT " << component.libxcNumber << " " << real(component.coefficient) << " "
+       << component.name << "\n";
+  os << "</AIM Exchange-Correlation Functional Definition>\n";
+}
+
 bool isSingleLineApproximationText(const std::string &value, size_t capacity) {
   return !value.empty() && value.size() < capacity &&
          value.find_first_of("\r\n") == std::string::npos;
@@ -604,6 +630,7 @@ std::string formatSingleWfxBody(const WavefunctionSnapshot &snap) {
     }
   }
   writeNativeEnergyTerms(os, snap);
+  writeXCFunctionalDefinition(os, snap);
   writeTwoElectronApproximations(os, snap);
   if (snap.hasScfDensityConvergence && std::isfinite(snap.scfDensityConvergence) &&
       snap.scfDensityConvergence > 0.0) {
