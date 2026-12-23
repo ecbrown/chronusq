@@ -350,7 +350,9 @@ namespace ChronusQ {
        * convergence stays false unless the host reports it. */
       bool sourceCalculationCompleted = false;
       bool sourceCalculationConverged = false;
-      /* True when SCF/ALG=SKIP left the supplied orbitals or density as an initial guess. */
+      /* True when SCF/ALG=SKIP kept a density guess (see singleSlaterScfSkippedOnDensityGuess): the
+       * exported state is that density, not a solution. The SCF entry points set it; a snapshot
+       * extracted without it is exported as a solved state. */
       bool sourceCalculationSkipped = false;
     };
 
@@ -431,6 +433,13 @@ namespace ChronusQ {
                                                        bool scfWasSkipped) noexcept {
       return driverReportedConverged && !scfWasSkipped;
     }
+
+    /* True when SCF/ALG=SKIP kept a density guess (SCF/GUESS=READDEN): the run evaluated the energy of
+     * the density it read, formed no orbitals and iterated nothing. The input parser expresses ALG=SKIP
+     * as energyOnly (the enumerator _SKIP_SCF is never assigned), and energyOnly alone does not mean
+     * skipped: the final step of a stepwise NEO optimization and X2C.FOCK set it as well, so the guess
+     * decides and the multicomponent states, which form their orbitals in every step, are left out. */
+    bool singleSlaterScfSkippedOnDensityGuess(const SingleSlaterBase &ss);
 
     void autoExportMCWaveFunction(MCWaveFunctionBase &mcwfn, const EMPerturbation &pert,
                                   const std::string &stem, const std::string &densityKind = "");

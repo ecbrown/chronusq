@@ -520,7 +520,7 @@ namespace ChronusQ {
                 (jobType == JobType::CI || jobType == JobType::PT || jobType == JobType::RT);
             if (!postScfExportsSameStem) {
               /* ConventionalSCFNew::run raises on iterative non-convergence; SKIP only preserves a guess. */
-              const bool scfWasSkipped = ss->scfControls.scfAlg == _SKIP_SCF;
+              const bool scfWasSkipped = aim::singleSlaterScfSkippedOnDensityGuess(*ss);
               aim::autoExportSingleSlater(
                   *ss, emPert, inFileName, false, 0.0, 0,
                   aim::singleSlaterExportConverged(true, scfWasSkipped));

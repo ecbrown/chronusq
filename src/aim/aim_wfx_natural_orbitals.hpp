@@ -28,6 +28,7 @@
 #include <complex>
 #include <cstddef>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace ChronusQ::aim {
@@ -410,6 +411,168 @@ inline bool makeUnrestrictedTDChannelNaturalOrbitals(
 
   occupationsOut = std::move(occKept);
   aoCoeffsOut = std::move(cKept);
+  return true;
+}
+
+/* Conjugate of a real or a complex coefficient, so that one routine serves a real density (kept in
+ * real arithmetic, with real orbitals) and a complex one. */
+inline double naturalOrbitalConj(double x) { return x; }
+inline dcomplex naturalOrbitalConj(dcomplex x) { return std::conj(x); }
+
+/* Every eigenpair of one Hermitian density matrix D in the metric M of its basis: the natural orbitals
+ * C (columns, M-orthonormal) and their occupations n, with D = C diag(n) C^H, in descending order of
+ * occupation. Nothing is dropped: the caller picks the occupied part. */
+template <typename ScalarT>
+struct DensityNaturalOrbitals {
+  std::vector<double> occupations;       // n entries, descending, clamped to [0, maxOccupation]
+  std::vector<ScalarT> coefficients;     // n x n, column-major; column k belongs to occupations[k]
+  double trace = 0.0;                    // sum of the occupations: the electrons the density holds
+  double minEigenvalue = 0.0;            // the extreme eigenvalues before clamping
+  double maxEigenvalue = 0.0;
+  double maxDensityResidual = 0.0;       // max |C diag(eigenvalue) C^H - D|
+  double maxOrthonormalityDefect = 0.0;  // max |C^H M C - 1|
+};
+
+/* Natural orbitals of the density D (n x n, column-major) in the metric M (n x n, positive definite):
+ *   M = V s V^H,  X = M^{1/2},  X D X = U w U^H,  C = M^{-1/2} U.
+ * The routine is for a density that is read, not one that was solved for, so it states its
+ * findings instead of repairing them: a density or metric that is not Hermitian, an eigenvalue
+ * outside [0, maxOccupation] by more than 1e-7, a decomposition that does not reproduce D, or
+ * orbitals that are not M-orthonormal make it return false with the reason in `why`. Eigenvalues
+ * inside that margin are clamped to the range (an occupation moves by at most 1e-7). The trace is
+ * returned for the caller to compare with the electron count of the molecule; occupations are
+ * never scaled to a target. */
+template <typename ScalarT>
+bool makeDensityNaturalOrbitals(
+    size_t n, const std::vector<ScalarT> &metric, const std::vector<ScalarT> &density,
+    double maxOccupation, DensityNaturalOrbitals<ScalarT> &out, std::string *why = nullptr) {
+  constexpr double hermiticityTolerance = 1.0e-9;
+  constexpr double occupationBoundTolerance = 1.0e-7;
+  constexpr double reconstructionTolerance = 1.0e-8;
+  constexpr double orthonormalityTolerance = 1.0e-8;
+  out = DensityNaturalOrbitals<ScalarT>{};
+  auto fail = [&why](const char *reason) {
+    if (why) *why = reason;
+    return false;
+  };
+  if (n == 0u || n > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      n > std::numeric_limits<size_t>::max() / n || metric.size() != n * n ||
+      density.size() != n * n || !(maxOccupation > 0.0) || !std::isfinite(maxOccupation))
+    return fail("the metric and density do not have matching square dimensions");
+
+  std::vector<ScalarT> metricHermitian(n * n), pMat(n * n);
+  double sScale = 1.0, pScale = 1.0, sDefect = 0.0, pDefect = 0.0;
+  for (size_t j = 0; j < n; ++j)
+    for (size_t i = 0; i < n; ++i) {
+      const ScalarT s = metric[i + j * n], sT = naturalOrbitalConj(metric[j + i * n]);
+      const ScalarT p = density[i + j * n], pT = naturalOrbitalConj(density[j + i * n]);
+      if (!std::isfinite(std::abs(s)) || !std::isfinite(std::abs(p)))
+        return fail("the metric or the density holds a value that is not finite");
+      sScale = std::max(sScale, static_cast<double>(std::abs(s)));
+      pScale = std::max(pScale, static_cast<double>(std::abs(p)));
+      sDefect = std::max(sDefect, static_cast<double>(std::abs(s - sT)));
+      pDefect = std::max(pDefect, static_cast<double>(std::abs(p - pT)));
+      metricHermitian[i + j * n] = ScalarT(0.5) * (s + sT);
+      pMat[i + j * n] = ScalarT(0.5) * (p + pT);
+    }
+  if (sDefect > hermiticityTolerance * sScale) return fail("the metric is not Hermitian");
+  if (pDefect > hermiticityTolerance * pScale) return fail("the density is not Hermitian");
+
+  std::vector<ScalarT> sVec = metricHermitian;
+  std::vector<double> sEig(n, 0.0);
+  if (HermitianEigen('V', 'U', static_cast<int>(n), sVec.data(), static_cast<int>(n), sEig.data()) != 0)
+    return fail("the metric could not be diagonalized");
+  if (!std::isfinite(sEig.front()) || !std::isfinite(sEig.back()) || !(sEig.back() > 0.0) ||
+      !(sEig.front() > std::numeric_limits<double>::epsilon() * static_cast<double>(n) * sEig.back()))
+    return fail("the metric is not positive definite");
+
+  std::vector<ScalarT> sHalf(n * n, ScalarT(0.0)), sInvHalf(n * n, ScalarT(0.0));
+  for (size_t k = 0; k < n; ++k) {
+    const double sq = std::sqrt(sEig[k]);
+    const double inv = 1.0 / sq;
+    for (size_t j = 0; j < n; ++j) {
+      const ScalarT vjConj = naturalOrbitalConj(sVec[j + k * n]);
+      for (size_t i = 0; i < n; ++i) {
+        const ScalarT term = sVec[i + k * n] * vjConj;
+        sHalf[i + j * n] += sq * term;
+        sInvHalf[i + j * n] += inv * term;
+      }
+    }
+  }
+
+  std::vector<ScalarT> tmp(n * n, ScalarT(0.0)), orthDensity(n * n, ScalarT(0.0));
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, n, n, n, ScalarT(1.0),
+             sHalf.data(), n, pMat.data(), n, ScalarT(0.0), tmp.data(), n);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, n, n, n, ScalarT(1.0),
+             tmp.data(), n, sHalf.data(), n, ScalarT(0.0), orthDensity.data(), n);
+  std::vector<ScalarT> u = orthDensity;
+  std::vector<double> w(n, 0.0);
+  if (HermitianEigen('V', 'U', static_cast<int>(n), u.data(), static_cast<int>(n), w.data()) != 0)
+    return fail("the density could not be diagonalized");
+  if (!std::isfinite(w.front()) || !std::isfinite(w.back()))
+    return fail("an occupation is not finite");
+
+  /* The decomposition must reproduce the density it came from (in the orthonormal basis). */
+  double orthScale = 1.0, residual = 0.0;
+  for (const ScalarT &x : orthDensity) orthScale = std::max(orthScale, static_cast<double>(std::abs(x)));
+  for (size_t j = 0; j < n; ++j)
+    for (size_t i = 0; i < n; ++i) {
+      ScalarT rebuilt = ScalarT(0.0);
+      for (size_t k = 0; k < n; ++k) rebuilt += u[i + k * n] * w[k] * naturalOrbitalConj(u[j + k * n]);
+      residual = std::max(residual, static_cast<double>(std::abs(rebuilt - orthDensity[i + j * n])));
+    }
+  if (!(residual <= reconstructionTolerance * orthScale))
+    return fail("the eigenvectors do not reproduce the density");
+
+  out.minEigenvalue = w.front();
+  out.maxEigenvalue = w.back();
+  if (out.minEigenvalue < -occupationBoundTolerance ||
+      out.maxEigenvalue > maxOccupation + occupationBoundTolerance)
+    return fail("an occupation lies outside the range [0, maximum occupation]");
+
+  std::vector<ScalarT> cAscending(n * n, ScalarT(0.0));
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, n, n, n, ScalarT(1.0),
+             sInvHalf.data(), n, u.data(), n, ScalarT(0.0), cAscending.data(), n);
+
+  out.occupations.assign(n, 0.0);
+  out.coefficients.assign(n * n, ScalarT(0.0));
+  std::vector<double> eigenvalueDescending(n, 0.0);
+  for (size_t descending = 0; descending < n; ++descending) {
+    const size_t k = n - 1u - descending;
+    eigenvalueDescending[descending] = w[k];
+    out.occupations[descending] = std::clamp(w[k], 0.0, maxOccupation);
+    out.trace += out.occupations[descending];
+    std::copy(cAscending.begin() + static_cast<std::ptrdiff_t>(k * n),
+              cAscending.begin() + static_cast<std::ptrdiff_t>((k + 1u) * n),
+              out.coefficients.begin() + static_cast<std::ptrdiff_t>(descending * n));
+  }
+
+  /* C^H M C = 1, and C diag(eigenvalue) C^H = D in the original basis: the proofs that these
+   * are the natural orbitals of the density and not merely some unitary frame. */
+  std::vector<ScalarT> mc(n * n, ScalarT(0.0)), gram(n * n, ScalarT(0.0));
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::NoTrans, n, n, n, ScalarT(1.0),
+             metricHermitian.data(), n, out.coefficients.data(), n, ScalarT(0.0), mc.data(), n);
+  blas::gemm(blas::Layout::ColMajor, blas::Op::ConjTrans, blas::Op::NoTrans, n, n, n, ScalarT(1.0),
+             out.coefficients.data(), n, mc.data(), n, ScalarT(0.0), gram.data(), n);
+  for (size_t j = 0; j < n; ++j)
+    for (size_t i = 0; i < n; ++i)
+      out.maxOrthonormalityDefect = std::max(out.maxOrthonormalityDefect,
+          static_cast<double>(std::abs(gram[i + j * n] - ScalarT(i == j ? 1.0 : 0.0))));
+  if (!(out.maxOrthonormalityDefect <= orthonormalityTolerance))
+    return fail("the orbitals are not orthonormal in the metric");
+
+  std::vector<ScalarT> weighted(n * n, ScalarT(0.0)), rebuiltAO(n * n, ScalarT(0.0));
+  for (size_t k = 0; k < n; ++k)
+    for (size_t i = 0; i < n; ++i)
+      weighted[i + k * n] = out.coefficients[i + k * n] * eigenvalueDescending[k];
+  blas::gemm(blas::Layout::ColMajor, blas::Op::NoTrans, blas::Op::ConjTrans, n, n, n, ScalarT(1.0),
+             weighted.data(), n, out.coefficients.data(), n, ScalarT(0.0), rebuiltAO.data(), n);
+  for (size_t j = 0; j < n; ++j)
+    for (size_t i = 0; i < n; ++i)
+      out.maxDensityResidual = std::max(out.maxDensityResidual,
+          static_cast<double>(std::abs(rebuiltAO[i + j * n] - pMat[i + j * n])));
+  if (!(out.maxDensityResidual <= reconstructionTolerance * pScale))
+    return fail("the natural orbitals do not reproduce the density");
   return true;
 }
 

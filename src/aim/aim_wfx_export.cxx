@@ -682,6 +682,10 @@ StateIdentityRecord makeCorrelatedStateIdentity(
   return record;
 }
 
+/* What a state records when SCF/ALG=SKIP kept the density it was given. */
+constexpr const char *kSkippedScfDataStatus =
+    "SCF skipped; exported density is an initial guess, not a stationary state";
+
 void appendPrimaryStateIdentity(WavefunctionSnapshot &snap, const ExportMetadata &meta,
                                 double energyHartree) {
   StateIdentityRecord record;
@@ -708,7 +712,7 @@ void appendPrimaryStateIdentity(WavefunctionSnapshot &snap, const ExportMetadata
     appendDataStatus(record, "source calculation completion was not asserted; state remains unresolved");
   if (!record.hasEnergy) appendDataStatus(record, "state energy unavailable");
   if (meta.sourceCalculationSkipped) {
-    record.dataStatus = "SCF skipped; exported density is an initial guess, not a stationary state";
+    record.dataStatus = kSkippedScfDataStatus;
   } else if (record.solved && !record.converged) {
     appendDataStatus(record, "source calculation convergence was not established");
   }
@@ -1272,6 +1276,13 @@ inline double imVal(const MatsT &x) {
   else return 0.0;
 }
 
+/* Complex conjugate that keeps the scalar type: std::conj of a double is a complex number. */
+template <typename MatsT>
+inline MatsT conjVal(const MatsT &x) {
+  if constexpr (std::is_same_v<MatsT, dcomplex>) return std::conj(x);
+  else return x;
+}
+
 void fillGeometryAndFields(
     WavefunctionSnapshot &snap,
     WaveFunctionBase &wf,
@@ -1339,11 +1350,14 @@ void fillGeometryAndFields(
   snap.hasExtFieldFrame = meta.isTDFrame || eNorm > 0.0 || bNorm > 0.0 || snap.londonGIAO;
 }
 
+/* `C` holds the spinors of the exported 1-RDM block, one per column (the MO coefficients of the state, or
+ * the natural spinors of a density that was read). */
 template <typename MatsT, typename IntsT>
 void populateTwoCompChargeNaturalOrbitals(
     WavefunctionSnapshot &snap,
     SingleSlater<MatsT, IntsT> &ss,
-    const UnfoldedBasisData &ubasis) {
+    const UnfoldedBasisData &ubasis,
+    const cqmatrix::Matrix<MatsT> &C) {
   // The real spatial projection below requires real-valued basis functions.
   // The native spinors and their complex 1-RDM remain available for London AOs.
   if (ss.nC != 2 || snap.londonGIAO || snap.oneRDMs.empty() || !ss.aoints_ || !ss.aoints_->overlap) return;
@@ -1357,7 +1371,6 @@ void populateTwoCompChargeNaturalOrbitals(
       (!rdm1.im.empty() && rdm1.im.size() != rdm1.re.size())) return;
 
   // Build C_alpha, C_beta (NB x nSpinor, ColMajor) and spinor 1-RDM D_MO (nSpinor x nSpinor).
-  const auto &C = ss.mo[0];
   std::vector<dcomplex> Ca(NB * nSpinor), Cb(NB * nSpinor), Dmo(nSpinor * nSpinor);
   for (size_t p = 0; p < nSpinor; ++p) {
     for (size_t mu = 0; mu < NB; ++mu) {
@@ -1465,6 +1478,14 @@ void populateTwoCompChargeNaturalOrbitals(
   }
 }
 
+template <typename MatsT, typename IntsT>
+void populateTwoCompChargeNaturalOrbitals(
+    WavefunctionSnapshot &snap,
+    SingleSlater<MatsT, IntsT> &ss,
+    const UnfoldedBasisData &ubasis) {
+  populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis, ss.mo[0]);
+}
+
 /* Native energy terms of a single-determinant state, from the quantities ChronusQ adds up itself:
  * SingleSlater::computeEnergy (one-body, many-body and nuclear-repulsion energies), the
  * Kohn-Sham exchange-correlation energy, the applied-field dipole term of QuantumBase::computeEnergy
@@ -1478,8 +1499,16 @@ std::string nativeEnergyWithholdReason(
   if (ss.aoints_ && usesApproximateTwoElectronIntegrals<IntsT>(ss.aoints_->TPI))
     return "RI/Cholesky two-electron integrals: an exact-integral evaluation cannot reproduce the energy";
   if (ss.fockBuilder) {
-    const std::string oneElectron = nonStandardOneElectronOperator(ss.fockBuilder->hamiltonianOptions_);
+    const auto &hamiltonian = ss.fockBuilder->hamiltonianOptions_;
+    const std::string oneElectron = nonStandardOneElectronOperator(hamiltonian);
     if (!oneElectron.empty()) return oneElectron + ": not a kinetic plus nuclear-attraction operator";
+    /* X2CTYPE=SPINFREE of a four-component reference leaves x2cType at OFF (the parser resets it
+     * for every four-component reference), so only the one-electron flags show the spin-free
+     * operator. Its one-electron energy is not that of the Dirac operator a consumer evaluates. */
+    if (ss.nC == 4) {
+      const std::string spinFree = nonStandardFourComponentOneElectronOperator(hamiltonian);
+      if (!spinFree.empty()) return spinFree;
+    }
   }
   if (snap.londonGIAO || snap.bFieldAU[0] != 0.0 || snap.bFieldAU[1] != 0.0 || snap.bFieldAU[2] != 0.0)
     return "magnetic field or GIAO basis: the energy decomposition is not described";
@@ -1559,9 +1588,17 @@ bool postHFOneElectronEnergy(PostHartreeFock<MatsT, IntsT> &posthf, size_t root,
   tmpPDM.clear();
   for (size_t i = fourCompOffset; i < fourCompOffset + nCoreO; ++i)
     tmpPDM(i, i) = MatsT(fc);
+  /* PostHartreeFock::rdm2pdm places the conjugate of the MO-basis 1-RDM (SetMat 'R') before the
+   * transformation to the AO basis; the density the host builds from a root is
+   * C conj(oneRDM) C^H. For a real 1-RDM the conjugate changes nothing; for a complex spinor
+   * 1-RDM, without it the manifest holds the one-electron energy of the transposed density
+   * instead of the host's, 1e-6 to 1e-4 Eh for the Al 6-31G four-component DAS-RASCI roots (the
+   * serial and parallel runs of one input differed by up to 1.2e-4 Eh, and agree to 3e-11 Eh with
+   * it). */
   for (size_t p = 0; p < nCorrO; ++p)
     for (size_t q = 0; q < nCorrO; ++q)
-      tmpPDM(fourCompOffset + nCoreO + p, fourCompOffset + nCoreO + q) = (*posthf.oneRDM[root])(p, q);
+      tmpPDM(fourCompOffset + nCoreO + p, fourCompOffset + nCoreO + q) =
+          conjVal((*posthf.oneRDM[root])(p, q));
   tmpPDM = tmpPDM.transform('C', ref.mo[0].pointer(), nAO, nAO);
 
   const size_t hDim = ref.coreH->S().dimension();
@@ -1657,6 +1694,329 @@ void attachCorrelatedEnergyManifest(
       total);
 }
 
+/* Large and small alpha/beta components of spinor `s` of the snapshot, from the coefficients of its
+ * AO rows. coefficient(row) is the coefficient of AO row `row` in the ChronusQ layout of a spinor:
+ * 2c = [alpha NB | beta NB]; 4c = [large alpha NB | small alpha NB | large beta NB | small beta NB].
+ * The small components follow from the restricted kinetic balance. */
+template <typename MatsT, typename Coefficient>
+void fillSpinorComponents(
+    WavefunctionSnapshot &snap, const UnfoldedBasisData &ubasis, int nC, size_t NB, int32_t s,
+    const Coefficient &coefficient) {
+  const int32_t nPrimL = snap.largePrims.nPrimitives;
+  const int32_t nPrimS = snap.smallPrims.nPrimitives;
+  const double inv2c = 1.0 / (2.0 * snap.speedOfLightAU);
+
+  // Large alpha/beta rows: 2c = [0..NB-1], [NB..2NB-1]; 4c = [0..NB-1], [2NB..3NB-1]
+  const size_t laRowOff = 0;
+  const size_t lbRowOff = (nC == 4) ? (2 * NB) : NB;
+  for (const auto &map : ubasis.aoToLarge) {
+    const MatsT ca = coefficient(laRowOff + map.aoIdx);
+    const MatsT cb = coefficient(lbRowOff + map.aoIdx);
+    double *dst = &snap.largeAlphaBetaReIm[(static_cast<size_t>(s) * nPrimL + map.primIdx) * 4];
+    dst[0] += reVal(ca) * map.weight;
+    dst[1] += imVal(ca) * map.weight;
+    dst[2] += reVal(cb) * map.weight;
+    dst[3] += imVal(cb) * map.weight;
+  }
+
+  // 4c Small alpha/beta via RKB sigma.p/(2c):
+  // psi_S_a = (-i/2c)[d_z chi^Sa + (d_x - i d_y) chi^Sb]
+  // psi_S_b = (-i/2c)[(d_x + i d_y) chi^Sa - d_z chi^Sb]
+  if (nC == 4 && nPrimS > 0) {
+    std::vector<double> csaRe(nPrimL, 0.0), csaIm(nPrimL, 0.0);
+    std::vector<double> csbRe(nPrimL, 0.0), csbIm(nPrimL, 0.0);
+    for (const auto &map : ubasis.aoToLarge) {
+      const MatsT csa = coefficient(NB + map.aoIdx);
+      const MatsT csb = coefficient(3 * NB + map.aoIdx);
+      csaRe[map.primIdx] += reVal(csa) * map.weight;
+      csaIm[map.primIdx] += imVal(csa) * map.weight;
+      csbRe[map.primIdx] += reVal(csb) * map.weight;
+      csbIm[map.primIdx] += imVal(csb) * map.weight;
+    }
+    for (const auto &d : ubasis.rkbDerivs) {
+      const double A = csaRe[d.largeIdx] * d.coeff * inv2c;
+      const double B = csaIm[d.largeIdx] * d.coeff * inv2c;
+      const double E = csbRe[d.largeIdx] * d.coeff * inv2c;
+      const double F = csbIm[d.largeIdx] * d.coeff * inv2c;
+      double *dst = &snap.smallAlphaBetaReIm[(static_cast<size_t>(s) * nPrimS + d.smallIdx) * 4];
+      if (d.axis == 0) {
+        // (-i)(E+iF) -> S_a; (-i)(A+iB) -> S_b
+        dst[0] +=  F; dst[1] += -E;
+        dst[2] +=  B; dst[3] += -A;
+      } else if (d.axis == 1) {
+        // (-)(E+iF) -> S_a; (+)(A+iB) -> S_b
+        dst[0] += -E; dst[1] += -F;
+        dst[2] +=  A; dst[3] +=  B;
+      } else {
+        // (-i)(A+iB) -> S_a; (+i)(E+iF) -> S_b
+        dst[0] +=  B; dst[1] += -A;
+        dst[2] += -F; dst[3] +=  E;
+      }
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * A density that was read and never solved for.
+ *
+ * SCF/ALG=SKIP with SCF/GUESS=READDEN loads the AO density and runs no iteration. The orbital
+ * optimizer forms no orbitals for a density guess (OrbitalOptimizerNew::run skips formDensity at
+ * iteration 0), so the orbital arrays of the wavefunction are only allocated, never filled, and
+ * the usual exporters would write them. The state is exported as what it is: the natural orbitals
+ * of the density that was read, with the eigenvalues of that density as occupations. They
+ * reproduce the density, and with it the energies ChronusQ evaluated from it (the one-electron
+ * energy to 1e-13 Eh for one component, to 3e-9 Eh for four: the stored four-component density is
+ * idempotent only to 1e-10 in its metric, and the occupations above 1 that this leaves are
+ * clamped to 1). They are not canonical orbitals, so no orbital energies are written (the
+ * spinor energies of a two- or four-component file are zeros, which the format cannot omit), and
+ * the state carries no pair density because nothing establishes one for a density that was not
+ * solved for.
+ *
+ * The occupations are never scaled to the electron count of the molecule. A density projected
+ * from another basis does not hold that many electrons (its trace in the new basis is not the
+ * electron count), and AIM refuses a file whose occupations disagree with <Number of Electrons>
+ * (aim_wfx_parse.c) or whose spinor 1-RDM trace does (aim_wfx_4c.c). Such a state is withheld,
+ * with the reason on stderr, instead of being written as a file that the reader rejects.
+ * ------------------------------------------------------------------------------------------- */
+constexpr double kDensityOnlyScalarElectronTolerance = 1.0e-3;  // |sum(occupations) - N|, scalar layout
+constexpr double kDensityOnlySpinorElectronTolerance = 1.0e-8;  // relative, spinor layout (1-RDM trace)
+constexpr double kDensityOnlyOccupationFloor = 1.0e-12;
+
+template <typename MatsT, typename IntsT>
+inline MatsT densityScalar(const IntsT &x) {
+  if constexpr (std::is_same_v<MatsT, dcomplex>) return dcomplex(reVal(x), imVal(x));
+  else return static_cast<MatsT>(reVal(x));
+}
+
+/* The metric of the ChronusQ orbital space of `ss`: S for one component, S (+) S for two, and
+ * S (+) T/(2c^2) (+) S (+) T/(2c^2) for the large and small alpha and beta blocks of four (the
+ * metric PostHartreeFock::pdm2rdm transforms with). */
+template <typename MatsT, typename IntsT>
+bool buildOrbitalMetric(SingleSlater<MatsT, IntsT> &ss, std::vector<MatsT> &metric) {
+  const size_t NB = ss.nAlphaOrbital();
+  const size_t nC = static_cast<size_t>(ss.nC);
+  if (!ss.aoints_ || !ss.aoints_->overlap || (nC == 4 && !ss.aoints_->kinetic) ||
+      (nC != 1 && nC != 2 && nC != 4) || NB == 0u ||
+      NB > static_cast<size_t>(std::numeric_limits<int>::max()) / nC)
+    return false;
+  const size_t dim = nC * NB;
+  metric.assign(dim * dim, MatsT(0.0));
+  const auto &S = ss.aoints_->overlap->matrix();
+  if (S.dimension() != NB) return false;
+  auto put = [&](size_t offset, const cqmatrix::Matrix<IntsT> &block, double scale) {
+    for (size_t nu = 0; nu < NB; ++nu)
+      for (size_t mu = 0; mu < NB; ++mu)
+        metric[(offset + mu) + (offset + nu) * dim] = scale * densityScalar<MatsT>(block(mu, nu));
+  };
+  put(0, S, 1.0);
+  if (nC == 2) put(NB, S, 1.0);
+  if (nC == 4) {
+    const auto &T = ss.aoints_->kinetic->matrix();
+    if (T.dimension() != NB) return false;
+    const double c = SpeedOfLight();
+    put(NB, T, 1.0 / (2.0 * c * c));
+    put(2 * NB, S, 1.0);
+    put(3 * NB, T, 1.0 / (2.0 * c * c));
+  }
+  return true;
+}
+
+template <typename MatsT, typename IntsT>
+void populateDensityOnlySingleSlater(
+    WavefunctionSnapshot &snap,
+    SingleSlater<MatsT, IntsT> &ss,
+    const ExportMetadata &meta,
+    const UnfoldedBasisData &ubasis) {
+  const size_t NB = ss.nAlphaOrbital();
+  const size_t nC = static_cast<size_t>(ss.nC);
+  const size_t dim = nC * NB;
+  const int32_t nPrimL = snap.largePrims.nPrimitives;
+  const int32_t nPrimS = snap.smallPrims.nPrimitives;
+
+  auto withhold = [&snap](const std::string &why) {
+    snap.basisExportValid = false;
+    std::fprintf(stderr,
+        "[AIM] density read with SCF/ALG=SKIP not exported (natural orbitals unavailable): %s\n",
+        why.c_str());
+  };
+  if (!ubasis.valid || NB == 0u || nPrimL <= 0 || snap.londonGIAO || !ss.onePDM)
+    return withhold("the unrolled basis or the AO density needed to form the natural orbitals is not available");
+  if (ss.nC == 1 && !ss.iCS && !ss.onePDM->hasZ())
+    return withhold("an unrestricted density without its spin component");
+
+  std::vector<MatsT> metric;
+  if (!buildOrbitalMetric(ss, metric)) return withhold("the orbital metric could not be built");
+
+  std::string why;
+  auto naturalOrbitals = [&](const std::vector<MatsT> &density, double maxOccupation,
+                             const std::vector<MatsT> &channelMetric, size_t channelDim,
+                             DensityNaturalOrbitals<MatsT> &result) {
+    if (makeDensityNaturalOrbitals<MatsT>(channelDim, channelMetric, density, maxOccupation, result, &why))
+      return true;
+    if (result.minEigenvalue != 0.0 || result.maxEigenvalue != 0.0) {
+      char range[128];
+      std::snprintf(range, sizeof(range), " (eigenvalues from %.6e to %.10f, maximum occupation %g)",
+                    result.minEigenvalue, result.maxEigenvalue, maxOccupation);
+      why += range;
+    }
+    withhold(why);
+    return false;
+  };
+  auto electronCountMatches = [&](double held, const char *what) {
+    const bool spinor = nC > 1u;
+    const double tolerance = spinor
+        ? kDensityOnlySpinorElectronTolerance * std::max(1.0, static_cast<double>(snap.nElectrons))
+        : kDensityOnlyScalarElectronTolerance;
+    if (std::abs(held - static_cast<double>(snap.nElectrons)) <= tolerance) return true;
+    char text[256];
+    std::snprintf(text, sizeof(text),
+                  "the %s holds %.10f electrons and the molecule has %d (a density projected from another basis or "
+                  "converted from another reference does not keep the electron count); the reader enforces %.1e",
+                  what, held, static_cast<int>(snap.nElectrons), tolerance);
+    withhold(text);
+    return false;
+  };
+
+  /* The first `keep` natural orbitals of `no`, taken from AO rows firstRow..firstRow+NB-1, as
+   * orbitals firstOut.. of the scalar primary block (coefficients on the unrolled large primitives). */
+  auto scalarCoefficients = [&](const DensityNaturalOrbitals<MatsT> &no, size_t keep, size_t firstRow,
+                                size_t firstOut) {
+    for (size_t k = 0; k < keep; ++k)
+      for (const auto &map : ubasis.aoToLarge) {
+        const MatsT c = no.coefficients[(firstRow + static_cast<size_t>(map.aoIdx)) + k * dim];
+        snap.moPrimRe[(firstOut + k) * static_cast<size_t>(nPrimL) + map.primIdx] += reVal(c) * map.weight;
+        if (snap.isComplex)
+          snap.moPrimIm[(firstOut + k) * static_cast<size_t>(nPrimL) + map.primIdx] += imVal(c) * map.weight;
+      }
+  };
+  auto occupiedCount = [](const DensityNaturalOrbitals<MatsT> &no) {
+    size_t keep = 0;
+    while (keep < no.occupations.size() && no.occupations[keep] > kDensityOnlyOccupationFloor) ++keep;
+    return keep;
+  };
+
+  std::shared_ptr<cqmatrix::Matrix<MatsT>> twoComponentOrbitals;
+  if (nC == 1u) {
+    const auto &Ds = ss.onePDM->S();
+    if (Ds.dimension() != NB) return withhold("the AO density and the basis disagree in dimension");
+    std::vector<MatsT> total(NB * NB), alpha(NB * NB), beta(NB * NB);
+    for (size_t nu = 0; nu < NB; ++nu)
+      for (size_t mu = 0; mu < NB; ++mu) {
+        const MatsT d = Ds(mu, nu);
+        total[mu + nu * NB] = d;
+        if (!ss.iCS) {
+          const MatsT z = ss.onePDM->Z()(mu, nu);
+          alpha[mu + nu * NB] = MatsT(0.5) * (d + z);
+          beta[mu + nu * NB] = MatsT(0.5) * (d - z);
+        }
+      }
+    if (ss.iCS) {
+      DensityNaturalOrbitals<MatsT> no;
+      if (!naturalOrbitals(total, 2.0, metric, NB, no)) return;
+      if (!electronCountMatches(no.trace, "restricted density")) return;
+      const size_t keep = occupiedCount(no);
+      if (keep == 0u) return withhold("the density holds no occupied natural orbital");
+      snap.nMO = static_cast<int32_t>(keep);
+      snap.nExtMO = static_cast<int32_t>(NB);
+      snap.moOcc.assign(no.occupations.begin(), no.occupations.begin() + static_cast<std::ptrdiff_t>(keep));
+      snap.moEnergies.clear();
+      snap.moSpin.assign(keep, "Alpha and Beta");
+      snap.moPrimRe.assign(keep * static_cast<size_t>(nPrimL), 0.0);
+      snap.moPrimIm.clear();
+      if (snap.isComplex) snap.moPrimIm.assign(keep * static_cast<size_t>(nPrimL), 0.0);
+      scalarCoefficients(no, keep, 0u, 0u);
+    } else {
+      DensityNaturalOrbitals<MatsT> noAlpha, noBeta;
+      if (!naturalOrbitals(alpha, 1.0, metric, NB, noAlpha) || !naturalOrbitals(beta, 1.0, metric, NB, noBeta))
+        return;
+      if (!electronCountMatches(noAlpha.trace + noBeta.trace, "unrestricted density")) return;
+      const size_t keepA = occupiedCount(noAlpha), keepB = occupiedCount(noBeta);
+      if (keepA + keepB == 0u) return withhold("the density holds no occupied natural orbital");
+      snap.nMO = static_cast<int32_t>(keepA + keepB);
+      snap.nExtMO = static_cast<int32_t>(2u * NB);
+      snap.moOcc.assign(keepA + keepB, 0.0);
+      std::copy(noAlpha.occupations.begin(), noAlpha.occupations.begin() + static_cast<std::ptrdiff_t>(keepA),
+                snap.moOcc.begin());
+      std::copy(noBeta.occupations.begin(), noBeta.occupations.begin() + static_cast<std::ptrdiff_t>(keepB),
+                snap.moOcc.begin() + static_cast<std::ptrdiff_t>(keepA));
+      snap.moEnergies.clear();
+      snap.moSpin.assign(keepA, "Alpha");
+      snap.moSpin.insert(snap.moSpin.end(), keepB, "Beta");
+      snap.moPrimRe.assign((keepA + keepB) * static_cast<size_t>(nPrimL), 0.0);
+      snap.moPrimIm.clear();
+      if (snap.isComplex) snap.moPrimIm.assign((keepA + keepB) * static_cast<size_t>(nPrimL), 0.0);
+      scalarCoefficients(noAlpha, keepA, 0u, 0u);
+      scalarCoefficients(noBeta, keepB, 0u, keepA);
+    }
+    clearIfZero(snap.moPrimIm);
+  } else {
+    /* Two- and four-component: the spinors of the state are the natural spinors of the full
+     * spinor density, at most one electron each. */
+    const auto gathered = ss.onePDM->template spinGather<MatsT>();
+    if (gathered.dimension() != dim) return withhold("the AO density and the basis disagree in dimension");
+    std::vector<MatsT> density(dim * dim);
+    for (size_t nu = 0; nu < dim; ++nu)
+      for (size_t mu = 0; mu < dim; ++mu) density[mu + nu * dim] = gathered(mu, nu);
+    DensityNaturalOrbitals<MatsT> no;
+    if (!naturalOrbitals(density, 1.0, metric, dim, no)) return;
+    if (!electronCountMatches(no.trace, nC == 2u ? "two-component spinor density" : "four-component spinor density"))
+      return;
+
+    const size_t nSpinor = 2u * NB;
+    snap.nSpinors = static_cast<int32_t>(nSpinor);
+    snap.nKramersPairs = static_cast<int32_t>(nSpinor / 2u);
+    snap.pairIndex0.resize(nSpinor);
+    snap.kramersPartner.resize(nSpinor);
+    snap.spinorEnergies.assign(nSpinor, 0.0);
+    snap.spinorOcc.assign(nSpinor, 0.0);
+    snap.shellClass.assign(nSpinor, 0);
+    snap.largeAlphaBetaReIm.assign(nSpinor * static_cast<size_t>(nPrimL) * 4u, 0.0);
+    if (nC == 4u && nPrimS > 0)
+      snap.smallAlphaBetaReIm.assign(nSpinor * static_cast<size_t>(nPrimS) * 4u, 0.0);
+    for (size_t s = 0; s < nSpinor; ++s) {
+      snap.pairIndex0[s] = static_cast<int32_t>(s / 2u);
+      snap.kramersPartner[s] = (s % 2u == 0u) ? 1 : -1;
+      snap.spinorOcc[s] = no.occupations[s];
+      fillSpinorComponents<MatsT>(snap, ubasis, ss.nC, NB, static_cast<int32_t>(s),
+                                  [&](size_t row) { return no.coefficients[row + s * dim]; });
+    }
+    /* Four components: the spinors beyond the first 2NB would be the negative-energy continuum. A
+     * density that reaches there is not an electronic density of the no-pair state. */
+    for (size_t s = nSpinor; s < no.occupations.size(); ++s)
+      if (no.occupations[s] > kDensityOnlyOccupationFloor)
+        return withhold("the density holds occupation beyond the first 2NB natural spinors");
+
+    RDM1Block rdm1;
+    rdm1.stateIndex0 = 0;
+    rdm1.stateId = 0;
+    rdm1.kind = meta.densityKind.empty() ? "SCF" : meta.densityKind;
+    rdm1.spinComponent = "spinor";
+    rdm1.dimension = static_cast<int32_t>(nSpinor);
+    rdm1.re.assign(nSpinor * nSpinor, 0.0);
+    rdm1.im.assign(nSpinor * nSpinor, 0.0);
+    for (size_t p = 0; p < nSpinor; ++p) rdm1.re[p * nSpinor + p] = snap.spinorOcc[p];
+    snap.oneRDMs.push_back(std::move(rdm1));
+
+    if (nC == 2u) {
+      twoComponentOrbitals = std::make_shared<cqmatrix::Matrix<MatsT>>(dim);
+      for (size_t q = 0; q < dim; ++q)
+        for (size_t p = 0; p < dim; ++p) (*twoComponentOrbitals)(p, q) = no.coefficients[p + q * dim];
+    }
+  }
+
+  /* Nothing here establishes a pair density: the occupations are fractional in general, and a
+   * determinant would be a claim about a state that was not solved for. */
+  snap.pairUnavailable = true;
+  appendPrimaryStateIdentity(snap, meta, ss.getTotalEnergy());
+  const auto primary = std::find_if(snap.stateIdentities.begin(), snap.stateIdentities.end(),
+      [](const StateIdentityRecord &entry) { return entry.stateId == 0; });
+  if (primary != snap.stateIdentities.end())
+    appendDataStatus(*primary, "density natural orbitals; no orbital energies");
+  snap.nativeEnergy = scfEnergyManifest(ss, snap, meta);
+  if (nC == 2u && twoComponentOrbitals)
+    populateTwoCompChargeNaturalOrbitals(snap, ss, ubasis, *twoComponentOrbitals);
+}
+
 template <typename MatsT, typename IntsT>
 void populateSingleSlaterTyped(
     WavefunctionSnapshot &snap,
@@ -1712,6 +2072,12 @@ void populateSingleSlaterTyped(
   const int32_t nPrimL = snap.largePrims.nPrimitives;
   const int32_t nPrimS = snap.smallPrims.nPrimitives;
   snap.isComplex = std::is_same_v<MatsT, dcomplex>;
+
+  /* SCF/ALG=SKIP on a density guess: there are no orbitals to export, only the density. */
+  if (meta.sourceCalculationSkipped && !meta.isTDFrame && singleSlaterScfSkippedOnDensityGuess(ss)) {
+    populateDensityOnlySingleSlater(snap, ss, meta, ubasis);
+    return;
+  }
 
   if (ss.nC == 1) {
     const int32_t nOccTotal = ss.iCS ? static_cast<int32_t>(ss.nOA)
@@ -2069,63 +2435,14 @@ void populateSingleSlaterTyped(
   if (ss.nC == 4 && nPrimS > 0)
     snap.smallAlphaBetaReIm.assign(static_cast<size_t>(nElecMO) * nPrimS * 4, 0.0);
 
-  const double inv2c = 1.0 / (2.0 * snap.speedOfLightAU);
-
   for (int32_t s = 0; s < nElecMO; ++s) {
     const size_t col = fourCompOff + static_cast<size_t>(s);
     snap.pairIndex0[s] = s / 2;
     snap.kramersPartner[s] = (s % 2 == 0) ? 1 : -1;
     snap.spinorEnergies[s] = ss.eps1 ? ss.eps1[col] : 0.0;
     snap.spinorOcc[s] = (static_cast<size_t>(s) < ss.nO) ? 1.0 : 0.0;
-
-    // Large alpha/beta rows: 2c = [0..NB-1], [NB..2NB-1]; 4c = [0..NB-1], [2NB..3NB-1]
-    const size_t laRowOff = 0;
-    const size_t lbRowOff = (ss.nC == 4) ? (2 * NB) : NB;
-    for (const auto &map : ubasis.aoToLarge) {
-      const MatsT ca = ss.mo[0](laRowOff + map.aoIdx, col);
-      const MatsT cb = ss.mo[0](lbRowOff + map.aoIdx, col);
-      double *dst = &snap.largeAlphaBetaReIm[(static_cast<size_t>(s) * nPrimL + map.primIdx) * 4];
-      dst[0] += reVal(ca) * map.weight;
-      dst[1] += imVal(ca) * map.weight;
-      dst[2] += reVal(cb) * map.weight;
-      dst[3] += imVal(cb) * map.weight;
-    }
-
-    // 4c Small alpha/beta via RKB sigma.p/(2c):
-    // psi_S_a = (-i/2c)[d_z chi^Sa + (d_x - i d_y) chi^Sb]
-    // psi_S_b = (-i/2c)[(d_x + i d_y) chi^Sa - d_z chi^Sb]
-    if (ss.nC == 4 && nPrimS > 0) {
-      std::vector<double> csaRe(nPrimL, 0.0), csaIm(nPrimL, 0.0);
-      std::vector<double> csbRe(nPrimL, 0.0), csbIm(nPrimL, 0.0);
-      for (const auto &map : ubasis.aoToLarge) {
-        const MatsT csa = ss.mo[0](NB + map.aoIdx, col);
-        const MatsT csb = ss.mo[0](3 * NB + map.aoIdx, col);
-        csaRe[map.primIdx] += reVal(csa) * map.weight;
-        csaIm[map.primIdx] += imVal(csa) * map.weight;
-        csbRe[map.primIdx] += reVal(csb) * map.weight;
-        csbIm[map.primIdx] += imVal(csb) * map.weight;
-      }
-      for (const auto &d : ubasis.rkbDerivs) {
-        const double A = csaRe[d.largeIdx] * d.coeff * inv2c;
-        const double B = csaIm[d.largeIdx] * d.coeff * inv2c;
-        const double E = csbRe[d.largeIdx] * d.coeff * inv2c;
-        const double F = csbIm[d.largeIdx] * d.coeff * inv2c;
-        double *dst = &snap.smallAlphaBetaReIm[(static_cast<size_t>(s) * nPrimS + d.smallIdx) * 4];
-        if (d.axis == 0) {
-          // (-i)(E+iF) -> S_a; (-i)(A+iB) -> S_b
-          dst[0] +=  F; dst[1] += -E;
-          dst[2] +=  B; dst[3] += -A;
-        } else if (d.axis == 1) {
-          // (-)(E+iF) -> S_a; (+)(A+iB) -> S_b
-          dst[0] += -E; dst[1] += -F;
-          dst[2] +=  A; dst[3] +=  B;
-        } else {
-          // (-i)(A+iB) -> S_a; (+i)(E+iF) -> S_b
-          dst[0] +=  B; dst[1] += -A;
-          dst[2] += -F; dst[3] +=  E;
-        }
-      }
-    }
+    fillSpinorComponents<MatsT>(snap, ubasis, ss.nC, NB, s,
+                                [&](size_t row) { return ss.mo[0](row, col); });
   }
 
   RDM1Block rdm1;
@@ -3169,6 +3486,15 @@ void attachNative4cOperatorMetadata(WavefunctionSnapshot &snap) {
   snap.native4cOperatorMetadata = metadata.str();
 }
 
+bool singleSlaterScfSkippedOnDensityGuess(const SingleSlaterBase &ss) {
+  /* The parser turns SCF/ALG=SKIP into the conventional algorithm with energyOnly set (the
+   * enumerator _SKIP_SCF is never assigned), and energyOnly is also set for the final step of a
+   * stepwise NEO optimization and for X2C.FOCK. A density guess is what leaves no orbitals behind.
+   * The multicomponent (NEO) states form their own orbitals in every step. */
+  return ss.scfControls.energyOnly && ss.scfControls.guess == READDEN &&
+         dynamic_cast<const MultiParticleSSBase *>(&ss) == nullptr;
+}
+
 WavefunctionSnapshot extractSnapshotFromSingleSlater(
     SingleSlaterBase &ss, const EMPerturbation &pert, const ExportMetadata &meta) {
   WavefunctionSnapshot snap;
@@ -3185,6 +3511,12 @@ WavefunctionSnapshot extractSnapshotFromSingleSlater(
   else if (auto *p = dynamic_cast<SingleSlater<dcomplex, dcomplex> *>(&ss))
     populateSingleSlaterTyped(snap, *p, pert, meta);
   finalizeStateRdmLinks(snap);
+  /* The state text is capped, and the notes finalizeStateRdmLinks appends to a spinor state replace
+   * the whole text with a bare "omitted" marker when they do not fit. A skipped SCF must never lose
+   * the statement that its density is not a stationary state. */
+  if (meta.sourceCalculationSkipped && !meta.isTDFrame)
+    for (auto &state : snap.stateIdentities)
+      if (state.stateId == 0) prioritizeDataStatus(state, kSkippedScfDataStatus);
   attachNative4cOperatorMetadata(snap);
   return snap;
 }
@@ -3312,7 +3644,7 @@ void autoExportSingleSlater(
   meta.timeAU = timeAU;
   meta.timeStepIndex = timeStepIndex;
   meta.sourceCalculationCompleted = true;
-  meta.sourceCalculationSkipped = !isTDFrame && ss.scfControls.scfAlg == _SKIP_SCF;
+  meta.sourceCalculationSkipped = !isTDFrame && singleSlaterScfSkippedOnDensityGuess(ss);
   meta.sourceCalculationConverged =
       singleSlaterExportConverged(sourceCalculationConverged, meta.sourceCalculationSkipped);
   auto snap = extractSnapshotFromSingleSlater(ss, pert, meta);

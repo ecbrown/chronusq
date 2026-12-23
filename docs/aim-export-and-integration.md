@@ -73,7 +73,36 @@ or one-body integration does not make the pair density exact.
 - **One-component open-shell determinants (`UHF`, `ROHF`):** Exact determinant
   exchange is carried natively by the spin-labeled `Alpha`/`Beta` primary
   orbitals rather than a fabricated spin-summed rank-2 archive tensor.
-  Unconverged or skipped SCF (`SCF/ALG=SKIP`) marks `pairUnavailable = true`.
+  An unconverged SCF, and a skipped SCF on a density guess (`SCF/ALG=SKIP` with
+  `SCF/GUESS=READDEN`, below), mark `pairUnavailable = true`.
+- **A density read with `SCF/ALG=SKIP` (`SCF/GUESS=READDEN`):** The run evaluates
+  the energy of the density it read and forms no orbitals, so the orbital arrays
+  of the wavefunction are never filled. The exporter writes the natural orbitals
+  of that density, with the eigenvalues of the density as occupations (at most 2
+  for a restricted state, at most 1 per spin channel or spinor otherwise; nothing
+  is scaled to the electron count), no orbital energies and no pair density
+  (`pairUnavailable = true`). The state is solved, not converged, and carries the
+  data status `SCF skipped; exported density is an initial guess, not a
+  stationary state`. The natural orbitals reproduce the density, and with it the
+  one-electron energy ChronusQ evaluated from it, to `1e-13` Eh for one component
+  and to about `3e-9` Eh for four components (occupations above 1 by `1e-10`, left
+  by the stored density, are clamped to 1); spinor files carry zero spinor energies.
+  A density that does not hold the electron count of the molecule (a density
+  projected from another basis, or converted from another reference) is withheld,
+  with the reason on standard error: AIM refuses a scalar file whose occupations
+  differ from `<Number of Electrons>` by more than `1e-3` and a spinor file
+  whose 1-RDM trace differs by `1e-8` relative or more, and a projected
+  four-component density can have negative occupations. Only a density guess is
+  marked as skipped: `SCF/ALG=SKIP` with `GUESS=READMO`, `FCHKMO` or `CORE` still
+  exports its orbitals as a solved, converged state.
+- **Four-component states with `X2CTYPE=SPINFREE`:** The parser keeps scalar
+  relativity, clears the one-electron spin-orbit term and resets `x2cType` to
+  `OFF` for every four-component reference, so the one-electron operator is the
+  spin-free Dirac operator while `x2cType` shows nothing. The operator is labelled
+  `4C-OTHER` (a deck with full two-electron terms is no longer `4C-DC`), carries
+  no integral-class record, and the native energy manifest is withheld with the
+  reason `spin-free one-electron operator (X2CTYPE=SPINFREE): not the full Dirac
+  one-electron operator`: its one-electron energy is not the one AIM evaluates.
 - **Four-component states (`4C-DC`, `4C-DCG`, `4C-DCB`):** The native two-electron
   integral-class record is emitted only when ChronusQ's operator matches the
   four exact classes representable by AIM (`(LL|LL)`, `(LL|SS)`, `(SS|SS)`,

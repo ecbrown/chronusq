@@ -61,23 +61,39 @@ inline std::string legacyFourComponentLabel(const HamiltonianOptions &h) {
   return "4C-DC";
 }
 
+/* True when the one-electron operator of a four-component reference is the spin-free Dirac operator:
+ * scalar-relativistic terms without the one-electron spin-orbit term. X2CTYPE=SPINFREE of a
+ * four-component reference does exactly this (the parser keeps OneEScalarRelativity and clears
+ * OneESpinOrbit, and then resets x2cType to OFF for every four-component reference, so no
+ * x2cType test can see it). A nonrelativistic one-component deck has both flags clear and is not
+ * this operator; call this for four-component references only. */
+inline bool spinFreeFourComponentOneElectronOperator(const HamiltonianOptions &h) {
+  return h.OneEScalarRelativity && !h.OneESpinOrbit;
+}
+
 /* Classify the two-electron operator of a four-component SCF.
  *
  * The record is exported only when the operator is exactly a union of the four classes AIM can
  * evaluate: (LL|LL) bare Coulomb always, (LL|SS) when Dirac-Coulomb is on, (SS|SS) when SSSS is on,
  * Gaunt when Gaunt is on (with the gauge term, Breit: label 4C-DCB), each in full (type All, no
- * three/two/one-center or atomic-mean-field approximation, unit scale). Any other choice (a spin-free
- * or spin-dependent part only, an approximation, a scaled Gaunt or gauge term, a gauge term without
- * Gaunt, no bare (LL|LL) term, a non-default kinetic balance, one-center exchange) is not expressible
- * in the four flags, so no record is written and the label becomes 4C-OTHER (SF-DYALL for the
- * spin-free Dyall form): a consumer must not evaluate it as Dirac-Coulomb. Kohn-Sham states keep the
- * legacy label and carry no record because the exchange-correlation functional is not an integral class. */
+ * three/two/one-center or atomic-mean-field approximation, unit scale), and the one-electron operator
+ * is the full Dirac operator. Any other choice (a spin-free or spin-dependent part only, an
+ * approximation, a scaled Gaunt or gauge term, a gauge term without Gaunt, no bare (LL|LL) term, a
+ * non-default kinetic balance, one-center exchange, a spin-free one-electron operator) is not
+ * expressible in the four flags, so no record is written and the label becomes 4C-OTHER (SF-DYALL for
+ * the spin-free Dyall form): a consumer must not evaluate it as Dirac-Coulomb. Kohn-Sham states keep
+ * the legacy label and carry no record because the exchange-correlation functional is not an integral
+ * class, unless their one-electron operator is spin-free, which the legacy label cannot say. */
 inline FourComponentOperator describeFourComponentOperator(const HamiltonianOptions &h) {
   FourComponentOperator op;
   op.label = legacyFourComponentLabel(h);
 
   if (h.dksType != DKS_TYPE::OFF) {
     op.record.withheldReason = "Kohn-Sham state: the exchange-correlation functional is not an integral class";
+    if (spinFreeFourComponentOneElectronOperator(h)) {
+      if (op.label != "SF-DYALL") op.label = "4C-OTHER";
+      op.record.withheldReason += "; spin-free one-electron operator";
+    }
     return op;
   }
 
@@ -90,6 +106,9 @@ inline FourComponentOperator describeFourComponentOperator(const HamiltonianOpti
   // that were not reduced to their spin-free part cannot come from an input deck and is not trusted.
   if (h.SpinFree && (h.DiracCoulomb || h.DiracCoulombSSSS || h.Gaunt || h.Gauge))
     inexact.push_back("spin-free option");
+  // The one-electron operator is not an integral class of the pair interaction, but it is part of what
+  // the label claims: a deck with X2CTYPE=SPINFREE and full two-electron terms is not Dirac-Coulomb.
+  if (spinFreeFourComponentOneElectronOperator(h)) inexact.push_back("spin-free one-electron operator");
   if (!h.BareCoulomb) inexact.push_back("no bare (LL|LL) term");
   if (partial(h.DiracCoulomb, h.DiracCoulombType, h.DiracCoulombApproximationType, 1.0))
     inexact.push_back("partial or approximated (LL|SS)");
@@ -234,6 +253,16 @@ inline std::string nonStandardOneElectronOperator(const HamiltonianOptions &h) {
   if (h.x2cType != X2C_TYPE::OFF) return "X2C one-electron operator";
   if (h.PerturbativeScalarRelativity) return "perturbative scalar-relativistic one-electron correction";
   if (h.PerturbativeSpinOrbit) return "perturbative spin-orbit one-electron correction";
+  return {};
+}
+
+/* Why the one-electron energy of a four-component state cannot be checked against the Dirac one-electron
+ * operator AIM evaluates, or an empty string when it can. Not part of nonStandardOneElectronOperator,
+ * whose reason is worded for the nonrelativistic kinetic plus nuclear-attraction operator and which
+ * has no way to tell a one-component deck from a four-component one. */
+inline std::string nonStandardFourComponentOneElectronOperator(const HamiltonianOptions &h) {
+  if (spinFreeFourComponentOneElectronOperator(h))
+    return "spin-free one-electron operator (X2CTYPE=SPINFREE): not the full Dirac one-electron operator";
   return {};
 }
 

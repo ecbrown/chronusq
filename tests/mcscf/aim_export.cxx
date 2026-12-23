@@ -35,6 +35,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(CQ_ENABLE_AIM_H5)
@@ -736,6 +737,69 @@ TEST(AIM_EXPORT_NATIVE_OPERATOR, withholds_the_description_of_operators_the_four
   HamiltonianOptions dks = fourComponentDeck(true, true, true, false);
   dks.dksType = DKS_TYPE::FULL;
   expectWithheldOperator(dks, "4C-DCG", "Kohn-Sham keeps the legacy label and has no class description");
+}
+
+// X2CTYPE=SPINFREE on a four-component reference clears OneESpinOrbit and keeps OneEScalarRelativity;
+// the parser then resets x2cType to OFF, so only the two one-electron flags show the operator.
+static HamiltonianOptions spinFreeOneElectronDeck(bool dirac, bool ssss, bool gaunt, bool gauge) {
+  HamiltonianOptions h = fourComponentDeck(dirac, ssss, gaunt, gauge);
+  h.OneEScalarRelativity = true;
+  h.OneESpinOrbit = false;
+  h.x2cType = ChronusQ::X2C_TYPE::OFF;
+  return h;
+}
+
+TEST(AIM_EXPORT_NATIVE_OPERATOR, labels_the_spin_free_one_electron_operator_and_withholds_its_energy) {
+  // The full Dirac one-electron operator, as the parser builds it for a four-component reference.
+  HamiltonianOptions dirac = fourComponentDeck(true, true, false, false);
+  dirac.OneEScalarRelativity = true;
+  dirac.OneESpinOrbit = true;
+  EXPECT_FALSE(spinFreeFourComponentOneElectronOperator(dirac));
+  EXPECT_TRUE(nonStandardFourComponentOneElectronOperator(dirac).empty());
+  expectExactOperator(dirac, "4C-DC", {1, 1, 1, 0}, "full Dirac one-electron operator keeps its class record");
+
+  // A nonrelativistic one-component deck has both flags clear and is not the spin-free Dirac operator.
+  HamiltonianOptions oneComponent = fourComponentDeck(false, false, false, false);
+  oneComponent.OneEScalarRelativity = false;
+  oneComponent.OneESpinOrbit = false;
+  EXPECT_FALSE(spinFreeFourComponentOneElectronOperator(oneComponent));
+
+  // Spin-free one-electron operator with the complete two-electron terms: not Dirac-Coulomb.
+  HamiltonianOptions fullTwoElectron = spinFreeOneElectronDeck(true, true, false, false);
+  EXPECT_TRUE(spinFreeFourComponentOneElectronOperator(fullTwoElectron));
+  expectWithheldOperator(fullTwoElectron, "4C-OTHER", "spin-free one-electron operator, full two-electron terms");
+  EXPECT_NE(describeFourComponentOperator(fullTwoElectron).record.withheldReason.find(
+                "spin-free one-electron operator"), std::string::npos);
+  const std::string manifestReason = nonStandardFourComponentOneElectronOperator(fullTwoElectron);
+  EXPECT_NE(manifestReason.find("spin-free one-electron operator"), std::string::npos);
+  EXPECT_NE(manifestReason.find("X2CTYPE=SPINFREE"), std::string::npos);
+
+  // The U90+ decks: spin-free one-electron operator and spin-free two-electron terms.
+  HamiltonianOptions u90 = spinFreeOneElectronDeck(true, true, false, false);
+  u90.SpinFree = true;
+  u90.DiracCoulombType = TYPE_4C::SpinFree;
+  u90.SSSSType = TYPE_4C::SpinFree;
+  expectWithheldOperator(u90, "4C-OTHER", "spin-free one- and two-electron terms");
+  const std::string reasons = describeFourComponentOperator(u90).record.withheldReason;
+  EXPECT_NE(reasons.find("spin-free one-electron operator"), std::string::npos);
+
+  // The spin-free Dyall form keeps its label, and a Kohn-Sham state loses the legacy label only
+  // because of the one-electron operator.
+  HamiltonianOptions dyall = spinFreeOneElectronDeck(true, true, false, false);
+  dyall.SpinFree = true;
+  dyall.BareCoulomb = false;
+  expectWithheldOperator(dyall, "SF-DYALL", "spin-free Dyall form keeps its label");
+  HamiltonianOptions dksSpinFree = spinFreeOneElectronDeck(true, true, true, false);
+  dksSpinFree.dksType = DKS_TYPE::FULL;
+  expectWithheldOperator(dksSpinFree, "4C-OTHER", "Kohn-Sham state with a spin-free one-electron operator");
+  HamiltonianOptions dksFull = fourComponentDeck(true, true, true, false);
+  dksFull.dksType = DKS_TYPE::FULL;
+  dksFull.OneEScalarRelativity = true;
+  dksFull.OneESpinOrbit = true;
+  expectWithheldOperator(dksFull, "4C-DCG", "Kohn-Sham state with the full operator keeps the legacy label");
+
+  // The scalar and X2C reasons of nonStandardOneElectronOperator are untouched by the four-component test.
+  EXPECT_TRUE(nonStandardOneElectronOperator(u90).empty());
 }
 
 TEST(AIM_EXPORT_NATIVE_OPERATOR, builds_the_energy_manifest_only_from_terms_that_add_up) {
@@ -1845,3 +1909,137 @@ TEST(AIM_EXPORT_SPINOR_PAIR,
   if (wh) { EXPECT_NEAR(aim_wfn_nelec(wh), 3.0, 1.0e-8); aim_wfn_destroy(wh); }
 }
 #endif
+
+// ---------------------------------------------------------------------------------------
+// Natural orbitals of a density that was read (SCF/ALG=SKIP with SCF/GUESS=READDEN)
+// ---------------------------------------------------------------------------------------
+
+namespace {
+
+// A fixed, well conditioned, symmetric positive-definite metric and an M-orthonormal basis built from it.
+template <typename ScalarT>
+struct DensityFixture {
+  size_t n = 5;
+  std::vector<ScalarT> metric;
+  std::vector<ScalarT> orthonormal;  // columns, C^H M C = 1
+
+  explicit DensityFixture(bool complexValues) : metric(25), orthonormal(25) {
+    for (size_t j = 0; j < n; ++j)
+      for (size_t i = 0; i < n; ++i) {
+        const double distance = static_cast<double>(i > j ? i - j : j - i);
+        const double value = i == j ? 1.0 : 0.35 / (1.0 + distance);
+        ScalarT x = ScalarT(value);
+        if constexpr (std::is_same_v<ScalarT, dcomplex>) {
+          if (complexValues && i != j)
+            x = dcomplex(value, (i < j ? 1.0 : -1.0) * 0.08 / (1.0 + distance));
+        }
+        metric[i + j * n] = x;
+      }
+    // Gram-Schmidt of the unit vectors in the metric, from a deterministic, non-diagonal start.
+    for (size_t k = 0; k < n; ++k) {
+      std::vector<ScalarT> v(n, ScalarT(0.0));
+      for (size_t i = 0; i < n; ++i)
+        v[i] = ScalarT(((i + 2u * k) % n == 0 ? 1.0 : 0.0) + 0.15 * static_cast<double>((i + 1u) * (k + 2u) % 7u));
+      for (size_t m = 0; m < k; ++m) {
+        ScalarT overlap = ScalarT(0.0);
+        for (size_t a = 0; a < n; ++a)
+          for (size_t b = 0; b < n; ++b)
+            overlap += naturalOrbitalConj(orthonormal[a + m * n]) * metric[a + b * n] * v[b];
+        for (size_t a = 0; a < n; ++a) v[a] -= overlap * orthonormal[a + m * n];
+      }
+      double norm2 = 0.0;
+      for (size_t a = 0; a < n; ++a)
+        for (size_t b = 0; b < n; ++b)
+          norm2 += std::real(naturalOrbitalConj(v[a]) * metric[a + b * n] * v[b]);
+      for (size_t a = 0; a < n; ++a) orthonormal[a + k * n] = v[a] / std::sqrt(norm2);
+    }
+  }
+
+  std::vector<ScalarT> density(const std::vector<double> &occupations) const {
+    std::vector<ScalarT> d(n * n, ScalarT(0.0));
+    for (size_t k = 0; k < occupations.size(); ++k)
+      for (size_t j = 0; j < n; ++j)
+        for (size_t i = 0; i < n; ++i)
+          d[i + j * n] += occupations[k] * orthonormal[i + k * n] * naturalOrbitalConj(orthonormal[j + k * n]);
+    return d;
+  }
+};
+
+template <typename ScalarT>
+void expectDensityNaturalOrbitals(bool complexValues) {
+  const DensityFixture<ScalarT> fixture(complexValues);
+  const size_t n = fixture.n;
+
+  // An idempotent closed-shell density (a converged determinant), the READDEN restart case.
+  {
+    const auto density = fixture.density({2.0, 2.0, 0.0, 0.0, 0.0});
+    DensityNaturalOrbitals<ScalarT> no;
+    std::string why;
+    ASSERT_TRUE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, density, 2.0, no, &why)) << why;
+    ASSERT_EQ(no.occupations.size(), n);
+    EXPECT_NEAR(no.occupations[0], 2.0, 1.0e-12);
+    EXPECT_NEAR(no.occupations[1], 2.0, 1.0e-12);
+    for (size_t k = 2; k < n; ++k) EXPECT_NEAR(no.occupations[k], 0.0, 1.0e-12);
+    EXPECT_NEAR(no.trace, 4.0, 1.0e-12);
+    EXPECT_LT(no.maxOrthonormalityDefect, 1.0e-12);
+    EXPECT_LT(no.maxDensityResidual, 1.0e-12);
+  }
+
+  // A fractional density (a read density that is not idempotent): the eigenvalues are the
+  // occupations, in descending order, and the trace is whatever the density holds.
+  {
+    const std::vector<double> occupations = {1.75, 0.94, 0.31, 0.0125, 0.0};
+    const auto density = fixture.density(occupations);
+    DensityNaturalOrbitals<ScalarT> no;
+    std::string why;
+    ASSERT_TRUE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, density, 2.0, no, &why)) << why;
+    for (size_t k = 0; k < n; ++k) EXPECT_NEAR(no.occupations[k], occupations[k], 1.0e-11) << k;
+    EXPECT_NEAR(no.trace, std::accumulate(occupations.begin(), occupations.end(), 0.0), 1.0e-11);
+    // C diag(n) C^H reproduces the density exactly: the natural orbitals carry the whole of it.
+    for (size_t j = 0; j < n; ++j)
+      for (size_t i = 0; i < n; ++i) {
+        ScalarT rebuilt = ScalarT(0.0);
+        for (size_t k = 0; k < n; ++k)
+          rebuilt += no.coefficients[i + k * n] * no.occupations[k] * naturalOrbitalConj(no.coefficients[j + k * n]);
+        EXPECT_NEAR(std::abs(rebuilt - density[i + j * n]), 0.0, 1.0e-11);
+      }
+  }
+
+  // A density that does not hold the molecule's electrons is reported with its own trace, never scaled.
+  {
+    const auto density = fixture.density({0.9987, 0.9987, 0.0, 0.0, 0.0});
+    DensityNaturalOrbitals<ScalarT> no;
+    ASSERT_TRUE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, density, 1.0, no));
+    EXPECT_NEAR(no.trace, 2.0 * 0.9987, 1.0e-12);
+  }
+
+  // Refusals: an occupation above the range, a density that is not Hermitian, and a metric that is not positive.
+  {
+    DensityNaturalOrbitals<ScalarT> no;
+    std::string why;
+    EXPECT_FALSE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, fixture.density({1.5, 0.5, 0.0, 0.0, 0.0}), 1.0, no, &why));
+    EXPECT_NE(why.find("range"), std::string::npos) << why;
+
+    auto skewed = fixture.density({1.0, 1.0, 0.0, 0.0, 0.0});
+    skewed[1] += ScalarT(0.01);
+    EXPECT_FALSE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, skewed, 1.0, no, &why));
+    EXPECT_NE(why.find("Hermitian"), std::string::npos) << why;
+
+    auto indefinite = fixture.metric;
+    indefinite[0] = ScalarT(-1.0);
+    EXPECT_FALSE(makeDensityNaturalOrbitals<ScalarT>(n, indefinite, fixture.density({1.0, 0.0, 0.0, 0.0, 0.0}), 1.0, no, &why));
+    EXPECT_NE(why.find("positive"), std::string::npos) << why;
+
+    EXPECT_FALSE(makeDensityNaturalOrbitals<ScalarT>(n, fixture.metric, std::vector<ScalarT>(3), 1.0, no, &why));
+  }
+}
+
+} // namespace
+
+TEST(AIM_EXPORT_DENSITY_ONLY, natural_orbitals_of_a_read_real_density_carry_the_density_exactly) {
+  expectDensityNaturalOrbitals<double>(false);
+}
+
+TEST(AIM_EXPORT_DENSITY_ONLY, natural_orbitals_of_a_read_complex_density_carry_the_density_exactly) {
+  expectDensityNaturalOrbitals<dcomplex>(true);
+}
