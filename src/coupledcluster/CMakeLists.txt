@@ -20,9 +20,14 @@
 # Contact the Developers:
 #   E-Mail: xsli@uw.edu
 #
+# The store of unrelaxed pair densities of the AIM export has no TiledArray dependency: aim_wfx_export.cxx calls it in every
+# configuration that exports, so it is built whether or not coupled cluster is.
+if(CQ_ENABLE_AIM_WFX OR CQ_HAS_TA)
+  target_sources( cq PRIVATE aim_cc_pair.cxx )
+endif()
+
 if(CQ_HAS_TA)
   target_sources( cq PRIVATE TAManager.cxx
-                aim_cc_pair.cxx
                 ccsd_pair_impl.cxx
                 cvseomccsd_impl.cxx
                 eomccsd_impl.cxx
