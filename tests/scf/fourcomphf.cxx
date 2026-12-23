@@ -115,20 +115,20 @@ TEST( FOURCHF, UPu_184_plus_P_srDCGGS_finitenuc_direct ) {
 
 // };
 
-// Water DC-HF/cc-pVDZ with RHF guess (READDEN)
+// Water DC-HF/cc-pVDZ with RHF guess (READDEN), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_RHFGuess_READDEN ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN_SCF",
     "water_cc-pVDZ_DC-HF_RHFGuess_READDEN.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_RHF.scr.bin" );
 
 };
 
-// Water DC-HF/cc-pVDZ with RHF guess (READMO)
+// Water DC-HF/cc-pVDZ with RHF guess (READMO), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_RHFGuess_READMO ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO_SCF",
     "water_cc-pVDZ_DC-HF_RHFGuess_READMO.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_RHF.scr.bin" );
@@ -145,20 +145,20 @@ TEST( FOURCHF, Water_ccpVDZ_DCHF_srX2CRHFGuess_READMO ) {
 
 };
 
-// Water DC-HF/cc-pVDZ with ROHF guess (READDEN)
+// Water DC-HF/cc-pVDZ with ROHF guess (READDEN), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_ROHFGuess_READDEN ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN_SCF",
     "water_cc-pVDZ_DC-HF_ROHFGuess_READDEN.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_ROHF.scr.bin" );
 
 };
 
-// Water DC-HF/cc-pVDZ with ROHF guess (READMO)
+// Water DC-HF/cc-pVDZ with ROHF guess (READMO), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_ROHFGuess_READMO ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO_SCF",
     "water_cc-pVDZ_DC-HF_ROHFGuess_READMO.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_ROHF.scr.bin" );
@@ -175,20 +175,20 @@ TEST( FOURCHF, Water_ccpVDZ_DCHF_srX2CROHFGuess_READMO ) {
 
 };
 
-// Water DC-HF/cc-pVDZ with UHF guess (READDEN)
+// Water DC-HF/cc-pVDZ with UHF guess (READDEN), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_UHFGuess_READDEN ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN_SCF",
     "water_cc-pVDZ_DC-HF_UHFGuess_READDEN.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_UHF.scr.bin" );
 
 };
 
-// Water DC-HF/cc-pVDZ with UHF guess (READMO)
+// Water DC-HF/cc-pVDZ with UHF guess (READMO), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_UHFGuess_READMO ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO_SCF",
     "water_cc-pVDZ_DC-HF_UHFGuess_READMO.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_UHF.scr.bin" );
@@ -205,17 +205,37 @@ TEST( FOURCHF, Water_ccpVDZ_DCHF_srX2CUHFGuess_READMO ) {
 
 };
 
-// Water DC-HF/cc-pVDZ with GHF guess (READMO)
+// Water DC-HF/cc-pVDZ with GHF guess (READMO), SCF from the kinetically balanced guess
 TEST( FOURCHF, Water_ccpVDZ_DCHF_GHFGuess_READMO ) {
 
-  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO",
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO_SCF",
     "water_cc-pVDZ_DC-HF_GHFGuess_READMO.bin.ref",1e-6,
     false, false, false, false, false, true, false,
     "water_cc-pVDZ_GHF.scr.bin" );
 
 };
 
-// Water DC-HF/cc-pVDZ with X2C guess (READDEN)
+// Water DC-HF/cc-pVDZ with RHF guess (READDEN), energy of the kinetically balanced guess (no SCF)
+TEST( FOURCHF, Water_ccpVDZ_DCHF_RHFGuess_READDEN_NoSCF ) {
+
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN",
+    "water_cc-pVDZ_DC-HF_RHFGuess_READDEN_NoSCF.bin.ref",1e-6,
+    false, false, false, false, false, true, false,
+    "water_cc-pVDZ_RHF.scr.bin" );
+
+};
+
+// Water DC-HF/cc-pVDZ with RHF guess (READMO), energy of the kinetically balanced guess (no SCF)
+TEST( FOURCHF, Water_ccpVDZ_DCHF_RHFGuess_READMO_NoSCF ) {
+
+  CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READMO",
+    "water_cc-pVDZ_DC-HF_RHFGuess_READMO_NoSCF.bin.ref",1e-6,
+    false, false, false, false, false, true, false,
+    "water_cc-pVDZ_RHF.scr.bin" );
+
+};
+
+// Water DC-HF/cc-pVDZ with X2C guess (READDEN), energy of the back transformed density
 TEST( FOURCHF, Water_ccpVDZ_DCHF_X2CGuess_READDEN ) {
 
   CQSCFTEST( "scf/serial/fourcomp/water_cc-pVDZ_DC-HF_READDEN",

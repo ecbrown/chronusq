@@ -414,6 +414,8 @@ namespace ChronusQ {
       if( not guessBasisSet ) {
         // Guess 1PDM same size as calculation 1PDM
         if( scr1PDMSize == NB ) *this->onePDM = *onePDMtmp;
+        // 1c/2c guess 1PDM for a 4c calculation: needs the large-small blocks
+        else if( this->nC == 4 and 2*scr1PDMSize == NB ) convert1PDMto4C(*onePDMtmp, scrBin);
         // Guess 1PDM smaller than 1PDM
         else if( scr1PDMSize < NB ){
             auto p1Comps = this->onePDM->SZYXPointers();
@@ -928,7 +930,10 @@ namespace ChronusQ {
     // Read in U matrices
     std::string prefix = "X2C/";
 
+    // A scratch file from a 1c/2c calculation without X2C has no U matrices;
+    // test for them first, so that a missing dataset is not reported as an I/O error
     try{
+      if( not scrBin.exists(prefix + "UL") ) throw std::runtime_error("no UL");
       scrBin.readData(prefix + "UL", readUL);
     } catch (...) {
       std::cout << "    * Cannot find " + prefix + "UL on scratch file!" << std::endl;
@@ -936,6 +941,7 @@ namespace ChronusQ {
     }
 
     try{
+      if( not scrBin.exists(prefix + "US") ) throw std::runtime_error("no US");
       scrBin.readData(prefix + "US", readUS);
     } catch (...) {
       std::cout << "    * Cannot find " + prefix + "US on scratch file!" << std::endl;
@@ -987,18 +993,221 @@ namespace ChronusQ {
 
     } else {
 
-      std::cout << "    * WARNING: Small component guess set to zero" << std::endl;
+      std::cout << "    * Small component guess from kinetic balance" << std::endl;
 
       // 2c for plus large alpha
       SetMat('N',scrMOSize/2,scrMOSize,MatsT(1.),inputMO[0].pointer(),scrMOSize,outputMO[0].pointer()+NBC2/2,NBC);
       // 2c for plus large beta
       SetMat('N',scrMOSize/2,scrMOSize,MatsT(1.),inputMO[0].pointer()+scrMOSize/2,scrMOSize,outputMO[0].pointer()+NBC2/2+NBC/2,NBC);
 
+      // Small components of the plus spinors, orthonormalized in the 4c metric
+      kineticBalanceMOs(outputMO[0]);
+
     }
 
     CQMemManager::get().free(readUL,readUS);
 
   } // SingleSlater<MatsT,IntsT>::convert2CUto4CU
+
+  /**
+   *  \brief Adds kinetically balanced small components to 4-component
+   *  plus-energy spinors that only have large components
+   *
+   *  4c MOs are stored as alpha-large, alpha-small, beta-large, beta-small,
+   *  negative-energy spinors first. The small component basis is the
+   *  restricted-kinetic-balance basis (sigma.p chi_mu)/2c, so the small
+   *  component (sigma.p/2c) phi_L of a large component phi_L has the
+   *  coefficients of phi_L: the small coefficients of a spin channel copy the
+   *  large ones. Without them the spinors have no large-small coherence, and
+   *  the density has none of the kinetic energy, which is carried by the
+   *  large-small block of the 4c core Hamiltonian.
+   *
+   *  The balanced spinors are then orthonormalized in the 4c metric
+   *  diag(S, T/2c^2) (T = kinetic energy). The Gram matrix is factorized
+   *  as L L^H and the spinors become C L^-H. That keeps the span of the
+   *  leading k spinors for every k, so the occupied space, and with it the
+   *  density, is fixed by the large components alone.
+   *
+   *  \param [in/out] mo4c  4c MO coefficients; the plus-energy block, columns
+   *                        NBC/2 to NBC, holds the large components on entry
+   */
+  template <typename MatsT, typename IntsT>
+  void SingleSlater<MatsT,IntsT>::kineticBalanceMOs(cqmatrix::Matrix<MatsT>& mo4c) {
+
+    if( this->nC != 4 ) CErr("Kinetic balance is only meaningful for 4c MOs");
+    if( not orthoAB ) CErr("The 4c metric is needed to balance the small components of the guess");
+
+    const size_t NBC   = mo4c.nRows();
+    const size_t NB    = NBC/4;
+    const size_t nPlus = NBC/2;
+
+    // Plus-energy spinors
+    MatsT* plus = mo4c.pointer() + nPlus*NBC;
+
+    // Small coefficients of each spin channel = large coefficients
+    for( size_t j = 0; j < nPlus; j++ ) {
+      MatsT* spinor = plus + j*NBC;
+      std::copy_n(spinor     , NB, spinor +   NB);
+      std::copy_n(spinor+2*NB, NB, spinor + 3*NB);
+    }
+
+    // Gram matrix of the balanced spinors in the 4c metric: C^H S C = L L^H
+    cqmatrix::Matrix<MatsT> gram = orthoAB->overlapPointer()->transform('N', plus, nPlus, NBC);
+
+    int INFO = lapack::potrf(lapack::Uplo::Lower, nPlus, gram.pointer(), nPlus);
+    if( INFO != 0 ) CErr("Cholesky factorization of the kinetically balanced spinors failed");
+
+    // C -> C L^-H
+    blas::trsm(blas::Layout::ColMajor, blas::Side::Right, blas::Uplo::Lower, blas::Op::ConjTrans,
+      blas::Diag::NonUnit, NBC, nPlus, MatsT(1.), gram.pointer(), nPlus, plus, NBC);
+
+  } // SingleSlater<MatsT,IntsT>::kineticBalanceMOs
+
+  /**
+   *  \brief Converts the 1PDM of a 1-component or 2-component reference to
+   *  the 1PDM of a 4-component reference
+   *
+   *  A 1c/2c 1PDM has large components only. Padded with zeros it has no
+   *  large-small blocks and no small-small block, and the energy it gives has
+   *  none of the kinetic energy (the sigma.p coupling is in the large-small
+   *  block of the 4c core Hamiltonian). The 4c 1PDM is D_xy = U_x D U_y^H, x
+   *  and y large or small, for
+   *
+   *    - X2C scratch files (X2C/UL and X2C/US present): the picture-change
+   *      back transformation that GUESS=READMO applies to the spinors, so
+   *      both keywords start from the same state;
+   *
+   *    - any other scratch file: kinetic balance, as for the MOs in
+   *      kineticBalanceMOs. Every block is the large-large 1PDM, corrected
+   *      for the small component norm, D (1 + T' D)^-1, with T' = T/2c^2 for
+   *      each spin. For a 1PDM that is idempotent in the overlap metric this
+   *      is the projector onto the span of the balanced and orthonormalized
+   *      occupied spinors of kineticBalanceMOs.
+   *
+   *  \param [in]  inputPDM  1PDM of the 1c/2c reference, NB x NB per component
+   *  \param [in]  scrBin    Scratch file that holds inputPDM
+   */
+  template <typename MatsT, typename IntsT>
+  template <typename ScrMatsT>
+  void SingleSlater<MatsT,IntsT>::convert1PDMto4C(
+    cqmatrix::PauliSpinorMatrices<ScrMatsT>& inputPDM, SafeFile& scrBin) {
+
+    if( not orthoSpinor ) CErr("The 4c metric is needed to convert the guess density");
+
+    const size_t NB   = this->basisSet().nBasis;
+    const size_t NB2  = 2*NB;
+    const size_t NB22 = NB2*NB2;
+
+    // 4c metric per spin, diag(S,T/2c^2)
+    const MatsT* metric = orthoSpinor->overlapPointer()->pointer();
+
+    // Alpha/beta blocked large-component 1PDM of the 1c/2c reference
+    cqmatrix::Matrix<MatsT> D2 = inputPDM.template spinGather<MatsT>();
+
+    cqmatrix::PauliSpinorMatrices<MatsT> pLL(NB,true), pLS(NB,true), pSL(NB,true), pSS(NB,true);
+
+    // U matrices as in convert2CUto4CU, uncontracted basis only
+    bool hasU = scrBin.exists("X2C/UL") and scrBin.exists("X2C/US");
+    if( hasU ) {
+      auto ULdims = scrBin.getDims("X2C/UL");
+      auto USdims = scrBin.getDims("X2C/US");
+      if( ULdims.size() != 2 or ULdims[0] != NB2 or ULdims[1] != NB2 or
+          USdims.size() != 2 or USdims[0] != NB2 or USdims[1] != NB2 ) {
+        std::cout << "    * X2C/UL and X2C/US on scratch file are not 2NB x 2NB: not using them" << std::endl;
+        hasU = false;
+      }
+    } else {
+      std::cout << "    * Cannot find X2C/UL and X2C/US on scratch file!" << std::endl;
+    }
+
+    if( hasU ) {
+
+      std::cout << "    * Found X2C/UL and X2C/US on scratch file: " << scrBin.fName() << std::endl;
+
+      // Read in U matrices
+      cqmatrix::Matrix<ScrMatsT> readUL(NB2), readUS(NB2);
+      scrBin.readData("X2C/UL", readUL.pointer());
+      scrBin.readData("X2C/US", readUS.pointer());
+
+      cqmatrix::Matrix<MatsT> UL(NB2), US(NB2);
+      for( size_t i = 0; i < NB22; i++ ) {
+        UL.pointer()[i] = rough_cast<MatsT>(readUL.pointer()[i]);
+        US.pointer()[i] = rough_cast<MatsT>(readUS.pointer()[i]);
+      }
+
+      // U_x D (x = large, small), as for the spinors U phi in convert2CUto4CU
+      cqmatrix::Matrix<MatsT> UL_D(NB2), US_D(NB2), block(NB2);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::NoTrans,NB2,NB2,NB2,MatsT(1.),
+        UL.pointer(),NB2,D2.pointer(),NB2,MatsT(0.),UL_D.pointer(),NB2);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::NoTrans,NB2,NB2,NB2,MatsT(1.),
+        US.pointer(),NB2,D2.pointer(),NB2,MatsT(0.),US_D.pointer(),NB2);
+
+      // D_xy = (U_x D) U_y^H
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::ConjTrans,NB2,NB2,NB2,MatsT(1.),
+        UL_D.pointer(),NB2,UL.pointer(),NB2,MatsT(0.),block.pointer(),NB2);
+      block.spinScatter(pLL);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::ConjTrans,NB2,NB2,NB2,MatsT(1.),
+        UL_D.pointer(),NB2,US.pointer(),NB2,MatsT(0.),block.pointer(),NB2);
+      block.spinScatter(pLS);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::ConjTrans,NB2,NB2,NB2,MatsT(1.),
+        US_D.pointer(),NB2,UL.pointer(),NB2,MatsT(0.),block.pointer(),NB2);
+      block.spinScatter(pSL);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::ConjTrans,NB2,NB2,NB2,MatsT(1.),
+        US_D.pointer(),NB2,US.pointer(),NB2,MatsT(0.),block.pointer(),NB2);
+      block.spinScatter(pSS);
+
+    } else {
+
+      std::cout << "    * Small component guess from kinetic balance" << std::endl;
+
+      // T' = T/2c^2 for alpha and beta, from the small-small block of the 4c metric diag(S,T')
+      cqmatrix::Matrix<MatsT> Tp(NB2);
+      Tp.clear();
+      SetMat('N',NB,NB,MatsT(1.),metric+NB+NB*NB2,NB2,Tp.pointer(),NB2);
+      SetMat('N',NB,NB,MatsT(1.),metric+NB+NB*NB2,NB2,Tp.pointer()+NB+NB*NB2,NB2);
+
+      // X = 1 + T' D, then D (1 + T' D)^-1
+      cqmatrix::Matrix<MatsT> X(NB2), Dbal(NB2);
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::NoTrans,NB2,NB2,NB2,MatsT(1.),
+        Tp.pointer(),NB2,D2.pointer(),NB2,MatsT(0.),X.pointer(),NB2);
+      for( size_t i = 0; i < NB2; i++ ) X(i,i) += MatsT(1.);
+
+      int INFO = LUInv(NB2,X.pointer(),NB2);
+      if( INFO != 0 ) CErr("Inversion of 1 + T'D failed for the kinetically balanced guess density");
+
+      blas::gemm(blas::Layout::ColMajor,blas::Op::NoTrans,blas::Op::NoTrans,NB2,NB2,NB2,MatsT(1.),
+        D2.pointer(),NB2,X.pointer(),NB2,MatsT(0.),Dbal.pointer(),NB2);
+
+      // The result is Hermitian up to round-off
+      for( size_t j = 0; j < NB2; j++ )
+      for( size_t i = 0; i <= j; i++ ) {
+        MatsT avg = 0.5*(Dbal(i,j) + SmartConj(Dbal(j,i)));
+        Dbal(i,j) = avg;
+        Dbal(j,i) = SmartConj(avg);
+      }
+
+      // Every block of the 4c 1PDM is the balanced large-large 1PDM
+      Dbal.spinScatter(pLL);
+      pLS = pLL;
+      pSL = pLL;
+      pSS = pLL;
+
+    }
+
+    *this->onePDM = cqmatrix::PauliSpinorMatrices<MatsT>::componentGatherBuild(pLL,pLS,pSL,pSS);
+
+    // Number of electrons in the 4c metric, Tr[D S] with S = diag(S,T/2c^2)
+    MatsT nElec = 0.;
+    const MatsT* PS = this->onePDM->S().pointer();
+    for( size_t j = 0; j < NB2; j++ )
+    for( size_t i = 0; i < NB2; i++ )
+      nElec += PS[i + j*NB2] * metric[j + i*NB2];
+
+    std::ostringstream nElecStr;
+    nElecStr << std::fixed << std::setprecision(8) << std::real(nElec);
+    std::cout << "    * 4c 1PDM holds " << nElecStr.str() << " electrons in the 4c metric" << std::endl;
+
+  } // SingleSlater<MatsT,IntsT>::convert1PDMto4C
 
   template <>
   template <>

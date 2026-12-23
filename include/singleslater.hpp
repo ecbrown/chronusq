@@ -366,7 +366,9 @@ namespace ChronusQ {
     void getScr1PDM(SafeFile &, const std::shared_ptr<BasisSet>, std::string prefix = "");
     template <typename ScrMatsT>
     void getScr1PDM(SafeFile &);
-    
+    template <typename ScrMatsT>
+    void convert1PDMto4C(cqmatrix::PauliSpinorMatrices<ScrMatsT>&, SafeFile &);
+
 
     // ReadGuessMO functions
     void readSameTypeMOBin(std::string prefix = "");
@@ -385,6 +387,7 @@ namespace ChronusQ {
     void convert1CUto4CU(std::vector<cqmatrix::Matrix<ScrMatsT>>&, std::vector<cqmatrix::Matrix<MatsT>>&, SafeFile &);
     template <typename ScrMatsT>
     void convert2CUto4CU(std::vector<cqmatrix::Matrix<ScrMatsT>>&, std::vector<cqmatrix::Matrix<MatsT>>&, SafeFile &);
+    void kineticBalanceMOs(cqmatrix::Matrix<MatsT>&);
 
     // MO Projection functions
     std::tuple<std::shared_ptr<cqmatrix::Matrix<MatsT>>, std::vector<std::shared_ptr<cqmatrix::Matrix<MatsT>>>> projectMatrix( const Molecule& mol, const BasisSet& fromBasis,
