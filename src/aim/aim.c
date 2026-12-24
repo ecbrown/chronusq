@@ -457,6 +457,8 @@ typedef struct aim_scf_sym_report {
     int32_t rohf_target_aufbau_ok;    /* 1 if the certified candidate is aufbau */
     int32_t rohf_target_unrestricted_stability; /* full unrestricted orbital-Hessian classification */
     double  rohf_target_unrestricted_hessian_min; /* smallest checked unrestricted eigenvalue, Ha */
+    int32_t rohf_target_unrestricted_negative_modes; /* certified negative modes of the unrestricted Hessian (a closed-shell state:
+                                                       * the exact count up to 400 rotations) */
     int32_t rohf_target_constrained_stability; /* symmetry-preserving tangent classification; unclassified if not built */
     double  rohf_target_constrained_hessian_min; /* smallest checked invariant-tangent eigenvalue, Ha */
     double  rohf_target_energy;       /* certified full-group candidate, Ha (0 if none) */
@@ -523,6 +525,19 @@ typedef struct aim_scf_sym_report {
     char    normal_newton_detail[200];
     char    normal_newton_core_detail[200];
     char    normal_newton_fock_detail[200];
+    /* A linear molecule whose state breaks the continuous axial group (HF, CO, HCO+ and N2 in the compact basis) is one of a
+     * continuous orbit of states of equal energy, the rotations about the axis, which is a null mode of the orbital Hessian. It is
+     * returned polished to a thousandth of the declared convergence and in a canonical orientation: the rotation about the axis
+     * for which the occupied space overlaps most with a fixed reference vector of the AO basis. */
+    /* The shell that the symmetric comparison of a split state was made for (the legacy state's own, or that of a Newton state):
+     * the flag names it, whatever state is returned (the symmetric configuration that replaces a broken state has no split shell). */
+    int32_t compared_shell_members, compared_shell_occupied;
+    double  compared_shell_energy, compared_shell_spread;
+    int32_t axial_orbit;      /* 1 when the density breaks the axial group (one of a continuous orbit of equal states) */
+    int32_t axial_oriented;   /* 1 when its orientation about the axis was fixed (a verified rotation was applied) */
+    int32_t axial_polished;   /* 1 when the polish converged and replaced the state */
+    double  axial_variation;  /* range of the orientation functional over a full turn, relative; 0 for an invariant state */
+    double  axial_angle;      /* the rotation about the axis that was applied, radians in [0, 2 pi) */
     char    flag[512];          /* "" or the words of the flag; aim_last_error_detail() returns them after the call that made them */
 } aim_scf_sym_report;
 
@@ -582,6 +597,8 @@ struct aim_wfn {
     int32_t  wfx_state;
     int32_t  wfx_density_kind;
     int32_t  wfx_is_spinor; /* source was tagged 2c spinor; scalar stress operators do not cover it */
+    int32_t  wfx_spin_free_image; /* source is a 2c spinor file whose host declared the exact spin-free image of its state
+                                   * (<AIM Spin-Free Image>); the handle is the image, and its one-electron operator is T + V_ne */
     char     hamiltonian[48]; /* first word of <Relativistic Hamiltonian>, upper case; empty when none is declared */
     char     model[64];       /* <Model>, trimmed; empty when none is declared */
     aim_wfx_state_identity wfx_identity;
@@ -642,6 +659,12 @@ struct aim_wfn {
                                 * 0: none declared. The symmetry certificate tolerance is derived from it (aim_sym_state.c). */
     int32_t  pair_unavailable; /* 1: the data do not determine the pair density (AIM_XC_UNAVAILABLE) */
     char     pair_unavailable_reason[48]; /* why, when the loader knows: kohn_sham_functional, pseudopotential, ... */
+    int32_t  ks_defined;       /* 1: a Kohn-Sham model (xc_tier AIM_XC_KS_DFT): the determinant exchange of the orbitals scaled by
+                                * the exact-exchange coefficient of ks_def, and the semilocal energy density of its components
+                                * (CONVENTIONS.md 4.11.14); the pair density is a model, never an exact 2-RDM */
+    aim_ks_xc_definition ks_def;
+    int32_t  ks_xc_only;       /* 1 (a view that aim_ks_basin_xc_energies makes of a Kohn-Sham model): the energy density of the BIE
+                                * channel is the semilocal exchange-correlation energy density alone */
     uint8_t *no_spin;          /* nullable [n_no]: AIM_SPIN_ANY, _ALPHA or _BETA */
     int32_t  no_exchange;      /* 1: the occupations do not describe a determinant here, whatever they are */
     double  *mo_C_im;          /* nullable [n_no * nao]: imaginary part of complex RT-TDDFT MOs */
@@ -708,6 +731,19 @@ struct aim_wfn {
  * field of <Relativistic Hamiltonian>, <Speed of Light au>, or /system/c_au), AIM_C_AU for a state that declares none.
  * Every quantity of a loaded state that contains c uses this and never AIM_C_AU directly (CONVENTIONS.md Section 3.2). */
 static inline double aim_wfn_c_au(const aim_wfn *w) { return (w && w->c_light > 0.0) ? w->c_light : AIM_C_AU; }
+
+/* London (GIAO) orbitals in a uniform magnetic field (aim_london.c, CONVENTIONS.md Section 4.12). The orbitals of a
+ * state that declares the London flag and a nonzero field carry the phase exp(i k_mu . r) of the centre R_mu of each
+ * basis function, k_mu = -(1/2) B x (R_mu - O), and the kinetic energy of the electron (charge -1) is that of the
+ * mechanical momentum -i grad + A(r), A(r) = (1/2) B x (r - O). O is the <Field Gauge Origin> that the state declares, the
+ * origin of the frame otherwise. */
+static inline int aim_wfn_london_active(const aim_wfn *w)
+{
+    return w && w->em_london_giao && (w->ext_bfield[0] != 0.0 || w->ext_bfield[1] != 0.0 || w->ext_bfield[2] != 0.0);
+}
+/* The reason that such a state gives for the basin interaction energies and the pair density that it does not have
+ * (at most 47 characters: pair_unavailable_reason). */
+#define AIM_LONDON_BIE_CODE "magnetic_field_energy_unsupported"
 
 /* Angular momentum bounds of a primitive, lx + ly + lz. The density code (Hermite expansion of aim_md_1d_gen,
  * the R^0_{tuv} tables and the fields built on them) holds pairs up to total 12, so a primitive that carries density
@@ -1028,6 +1064,15 @@ AIM_INTERNAL int32_t aim_center_repulsion(
 /* Cross-module internal functions */
 AIM_INTERNAL void    aim_wfn_mark_pair_unavailable(aim_wfn *wfn);
 AIM_INTERNAL void    aim_wfn_mark_pair_unavailable_reason(aim_wfn *wfn, const char *reason); /* the first reason is kept */
+/* Kohn-Sham model (aim_ks_wfn.c, CONVENTIONS.md 4.11.14). aim_ks_definition_parse reads the text between the tags of
+ * `<AIM Exchange-Correlation Functional Definition>` (AIM_ERR_PARSE with aim_last_error_detail naming the line; an unknown
+ * key is kept in unknown_keys, another VERSION returns the version alone); aim_ks_definition_format returns the same text,
+ * malloc'd, one record per line, reals as %.17e. aim_ks_spin_density_point gives the spin densities and the gradient
+ * invariants of the occupied orbitals; aim_ks_energy_density_point the semilocal energy density of the definition. */
+AIM_INTERNAL int32_t aim_ks_definition_parse(const char *begin, const char *end, aim_ks_xc_definition *out);
+AIM_INTERNAL char   *aim_ks_definition_format(const aim_ks_xc_definition *def);
+AIM_INTERNAL int32_t aim_ks_spin_density_point(const aim_wfn *wfn, const double xyz[3], double rho[2], double sigma[3]);
+AIM_INTERNAL int32_t aim_ks_energy_density_point(const aim_wfn *wfn, const double xyz[3], double *e_out);
 /* aim_last_error_detail: set (printf form) by the parser that refuses an input, cleared by the entries that load or convert */
 AIM_INTERNAL void    aim_error_detail_set(const char *fmt, ...);
 AIM_INTERNAL void    aim_error_detail_clear(void);
@@ -2359,6 +2404,36 @@ AIM_INTERNAL struct aim_gasscf_ensemble_spec *aim_gasscf_ensemble_spec_clone_int
 AIM_INTERNAL void    aim_density_contract_mo_batch(
     int32_t n_mo, int32_t n_ao, int32_t n_comp,
     const double *coeff, const double *ao, double *mo_jet);
+/* The basis functions as aim_eval_ao_jet gives them for a state without London phases, and for one with them the real
+ * Gaussian factors alone, which aim_london_apply_jets completes (aim_eval_ao_jet refuses such a state). */
+AIM_INTERNAL int32_t aim_eval_ao_jet_raw(const aim_wfn *wfn, const double *xyz, int32_t deriv_order, double *ao_out);
+/* London orbitals (aim_london.c). Support: AIM_OK where the state can be evaluated, AIM_ERR_UNSUPPORTED with the reason
+ * in why (nullable) where it cannot (an effective-core density, an explicit vector potential or a pulse, a basis
+ * function with terms on more than one centre). */
+AIM_INTERNAL int32_t aim_wfn_london_supported(const aim_wfn *wfn, char *why, size_t why_cap);
+/* The vector potential A(r) = (1/2) B x (r - O) of the field of the state, in the gauge of its phases. */
+AIM_INTERNAL void    aim_london_vector_potential(const aim_wfn *wfn, const double xyz[3], double a[3]);
+/* The real and imaginary parts of the basis functions and of their derivatives to order (the layout of aim_eval_ao_jet,
+ * [comp * nao + mu]) from the real Gaussian jets ao of aim_eval_ao_jet_raw: d^a (g exp(i k.r)) = exp(i k.r) sum_b
+ * C(a, b) (i k)^(a - b) d^b g. Orders above 2 allocate; AIM_ERR_NOMEM then, with the outputs unspecified. */
+AIM_INTERNAL int32_t aim_london_apply_jets(const aim_wfn *wfn, const double xyz[3], int32_t order, const double *ao,
+                                           double *ao_re, double *ao_im);
+/* The bounds ba and the estimates ea of the rounding error of each part of aim_london_apply_jets' output, from the real jets
+ * g and their bounds bv and estimates ev (aim_ao_jet_rounding): the Leibniz sum of the bounds, and the rounding of the
+ * sum, of the argument k.r of the phase and of its sine and cosine. */
+AIM_INTERNAL int32_t aim_london_jet_bounds(const aim_wfn *wfn, const double xyz[3], int32_t order, const double *g,
+                                           const double *bv, const double *ev, double *ba, double *ea);
+/* psi = (cr + i ci) (a_re + i a_im) for count <= 32 orbitals (the rows of cr and of ci, nullable) and n_comp <= 10
+ * consecutive components of the complex jets: out_re and out_im are [count * n_comp]. */
+AIM_INTERNAL void    aim_london_contract_mo_batch(int32_t count, int32_t nao, int32_t n_comp, const double *cr,
+                                                  const double *ci, const double *a_re, const double *a_im,
+                                                  double *out_re, double *out_im);
+/* The overlap <chi_mu|chi_nu> of the London basis functions, nao x nao row-major, real and imaginary parts (analytic). */
+AIM_INTERNAL int32_t aim_london_overlap(const aim_wfn *wfn, double *s_re, double *s_im);
+/* After a state has been given its field or has been loaded: the orbitals' overlap with the London metric replaces the
+ * field-free one (norm_n and the orthonormality error, which ortho_err_out, nullable, receives), and the pair density is
+ * withheld with its reason. Nothing for a state without London phases. */
+AIM_INTERNAL int32_t aim_wfn_london_refresh(aim_wfn *wfn, double *ortho_err_out);
 AIM_INTERNAL void    aim_eval_density_point_buf(
     const aim_wfn *wfn,
     const double *xyz,
@@ -3091,6 +3166,13 @@ AIM_INTERNAL double aim_wfx_4c_density_min_alpha(const aim_wfx_4c_density *densi
 #endif
 
 
+/* The density of the small components alone, rho_S = psi_S^dagger psi_S, with gradient and Hessian by deriv_order (0 to 2). The
+ * scratch holds 80 doubles per active spinor, the size the density source declares. A state without small components has
+ * rho_S = 0. */
+AIM_INTERNAL int32_t aim_wfx_4c_density_eval_small(
+    const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order, double *scratch,
+    double *rho_out, double grad_out[3], double hess_out[9]);
+
 /* Combined 4c source + T_Dirac kinetic fast path sharing one jet pass when both match aim_wfx_4c_density.
  * Returns 1 if handled (with status in *rc_out), 0 if caller should use generic source->eval + kinetic_eval. */
 AIM_INTERNAL int aim_wfx_4c_try_eval_with_kinetic(
@@ -3362,6 +3444,9 @@ AIM_INTERNAL int32_t aim_quad_s2_rule_for_degree(
     double **dir3_out,
     double **wts_out);
 
+/* Becke's weight of the cell of centre target at r, 1 for one centre: the weight that the multicentre rules below are built for */
+AIM_INTERNAL double  aim_quad_becke_weight(int32_t nat, const double *at_xyz, int32_t target, const double r[3]);
+
 AIM_INTERNAL int32_t aim_quad_build_multicenter_grid(
     aim_ctx *ctx,
     int32_t map_kind,
@@ -3434,6 +3519,10 @@ AIM_INTERNAL char *aim_h5_read_as_wfx_buf(const char *h5_path, size_t *len_out, 
 AIM_INTERNAL int32_t aim_h5_read_completed_scene_topology(
     const char *h5_spec, aim_cp **cps_out, int32_t *n_cps_out,
     int32_t *saved_out, int32_t *eval_mode_out, int32_t *pauli_2c_out);
+/* The nuclei of a project (/geometry): atomic numbers and coordinates in bohr, newly allocated; *n_out is their count.
+ * AIM_ERR_UNSUPPORTED without HDF5 or without a geometry group. */
+AIM_INTERNAL int32_t aim_h5_read_project_nuclei(
+    const char *h5_path, int32_t *n_out, double **atomic_numbers_out, double **xyz_out);
 
 /* Cross-module helpers exposed from modular AIM core splits */
 AIM_INTERNAL void aim_eval_maxwell_point(
@@ -3504,6 +3593,12 @@ AIM_INTERNAL aim_wfn *aim_wfn_scf_shells_field(
     int32_t multiplicity,
     const double electric_field_xyz[3],
     double *scf_energy_out);
+/* The compact built-in basis of aim_wfn_from_geometry_field with an SCF target (AIM_SCF_TARGET_FULL_GROUP asks for the stationary
+ * determinant that keeps the certified group, the cylindrical state of a linear molecule, which can be a saddle). */
+AIM_INTERNAL aim_wfn *aim_wfn_from_geometry_target_field(
+    aim_ctx *ctx, int32_t n_atoms, const double *atomic_Z, const double *atom_xyz, int32_t net_charge, int32_t multiplicity,
+    aim_scf_state_target target, const double electric_field_xyz[3], double *scf_energy_out);
+
 AIM_INTERNAL aim_wfn *aim_wfn_scf_shells_target_field(
     aim_ctx *ctx,
     int32_t n_atoms,
@@ -5074,6 +5169,27 @@ typedef struct aim_4c_field_workspace {
 
 /* Zero-initialize before first use. Share the plan, with a separate workspace for each worker. */
 AIM_INTERNAL int32_t aim_4c_field_operator_supported(const aim_wfx_4c_density *density);
+/* One definition of the pair densities the field kernel contracts, shared by the project gate and
+ * the plan. It is the selected state's determinant pair density D_pq D_rs - D_ps D_rq of its
+ * 1-RDM or, when the loader accepted an exact active 2-RDM for that state, that determinant part
+ * plus the loaded active cumulant kappa (the same bilinear contraction in every C, G, R and B
+ * endpoint, volume and flux channel). It returns 1 when the pair data are available, in an
+ * exact tier, and structurally consistent (cumulant arrays and active map well formed), and 0
+ * otherwise. A state that returns 0 is refused; it is never reduced to its determinant part. */
+AIM_INTERNAL int32_t aim_4c_field_pair_density_supported(const aim_wfx_4c_density *density);
+/* Resource limits of the exact analytic molecular reference (aim_4c_mol_ref_energy and the native
+ * terms). The contraction visits one primitive-pair quartet for every pair of primitive
+ * shell-pair products that survives its screen, and holds the primitive pair density as a dense
+ * complex (2 n)^2 matrix. A zero member selects the default. Above a limit the reference is
+ * refused with AIM_ERR_UNSUPPORTED and aim_last_error_detail() names the limit; it is never
+ * replaced by quadrature or reduced in accuracy. */
+typedef struct aim_4c_ref_limits {
+    uint64_t max_quartets;
+    uint64_t max_matrix_bytes;
+} aim_4c_ref_limits;
+AIM_INTERNAL int32_t aim_4c_mol_ref_energy_limited(
+    aim_ctx *ctx, const aim_wfx_4c_density *density, uint32_t operator_flag,
+    const aim_4c_ref_limits *limits, double *energy_out);
 AIM_INTERNAL int32_t aim_4c_field_plan_init(aim_4c_field_plan *plan, const aim_wfx_4c_density *density);
 AIM_INTERNAL void aim_4c_field_plan_free(aim_4c_field_plan *plan);
 AIM_INTERNAL int32_t aim_4c_field_workspace_init(aim_4c_field_workspace *work, const aim_4c_field_plan *plan);
@@ -5515,6 +5631,11 @@ AIM_INTERNAL void aim_native_terms_text_free(aim_native_terms_text *t);
 /* Versioned native four-component DCB operator record (CONVENTIONS.md 4.11.13). */
 AIM_INTERNAL int32_t aim_wfx_parse_native_4c_operator_metadata(
     const char *begin, const char *end, aim_native_4c_operator_metadata *out);
+#ifdef AIM_HAVE_HDF5
+/* The one-electron operator record (CONVENTIONS.md 4.11.15): read whole or refused; AIM-H5 routes only. */
+AIM_INTERNAL int32_t aim_wfx_parse_one_electron_operator(
+    const char *begin, const char *end, aim_one_electron_operator *out);
+#endif
 
 /* The host operator records (<AIM Two-Electron Integral Classes>, <AIM Small-Small Model>, <AIM Small-Small Model Energy
  * Hartree>, <AIM Small Component Atomic Charges>, <AIM Native Energy Terms>) are read whole or refused: a record that is
@@ -5546,6 +5667,7 @@ AIM_INTERNAL void aim_wfx_hamiltonian(const char *buf, char *word, size_t cap);
 /* Declared nuclear charge model (CONVENTIONS.md 4.4): zeta_out[n_atoms], zero for a point nucleus. */
 AIM_INTERNAL int32_t aim_wfx_parse_nuclear_model(const char *buf, int32_t n_atoms, double *zeta_out);
 AIM_INTERNAL int aim_wfx_is_four_component(const char *buf);
+AIM_INTERNAL int aim_wfx_declares_spin_free_image(const char *buf, int32_t *kind_out, int32_t *ordinal_out);
 AIM_INTERNAL aim_em_target aim_wfx_bind_wfn_em(aim_wfn *wfn);
 AIM_INTERNAL aim_em_target aim_wfx_bind_4c_em(aim_wfx_4c_density *density);
 AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
@@ -5732,6 +5854,9 @@ AIM_INTERNAL char *aim_h5_h5_read_str_arr(hid_t loc, const char *name, size_t *n
  * and PyBERTHA. Returns 1 when the group is present, which is the declaration whatever it holds (out->n_records >= 1),
  * and 0 when it is absent. */
 AIM_INTERNAL int aim_h5_read_two_electron_approximation_group(hid_t g_sys, aim_two_electron_approximation *out);
+/* The /system/xc_definition group (CONVENTIONS.md 4.11.14): 1 when it is present and read, 0 when it is absent, -1 when it is
+ * present and malformed (a missing dataset, a count that disagrees with its arrays, a component past the limit). */
+AIM_INTERNAL int aim_h5_read_xc_definition_group(hid_t g_sys, aim_ks_xc_definition *out);
 
 AIM_INTERNAL const char *aim_h5_envelope_name(int32_t env);
 AIM_INTERNAL int32_t aim_h5_parse_envelope_name(const char *s);
@@ -15143,7 +15268,7 @@ int32_t aim_quad_s2_rule_for_degree(
  * 8. Shared Adaptive Multi-Center Becke/Treutler + Lebedev Grid Builder      *
  * -------------------------------------------------------------------------- */
 
-static double aim_quad_becke_weight(
+double aim_quad_becke_weight(
     int32_t nat, const double *at_xyz, int32_t target, const double r[3])
 {
     if (nat <= 1) return 1.0;
@@ -17029,6 +17154,16 @@ static const aim_param_spec aim_param_registry[] = {
                   0.02, 1e-4, 1.0, "0.02", "bohr",
                   "Maximum adaptive polyline step size for 3D scene bond-path curves",
                   "Smaller cap produces denser smooth U3D/SVG/WebGL spline polylines."),
+    AIM_PARAM_INT("scene.flow_directions", "--scene-flow-directions", "scene",
+                  AIM_PARAM_MIN_CLOSED | AIM_PARAM_MAX_CLOSED,
+                  72, 24, 720, "72", "directions",
+                  "Gradient lines leaving each attractor, at equal angles in the plane of the scene (rounded up to a multiple of 24)",
+                  "The presentation fan of the molecular graph, started on the attractor's site-symmetry element (or its nearest bond): 72 is a line every pi/36 (5 degrees). A multiple of 24 puts a ray at every multiple of pi/12 (0, 30, 45, 60, 90 degrees) from that element and divides every in-plane rotation order of the certified groups. Every in-plane ring critical point also gets an exact ray; a direction towards a bond critical point is drawn by its bond path."),
+    AIM_PARAM_INT("scene.flow_rings", "--scene-flow-rings", "scene",
+                  AIM_PARAM_MIN_CLOSED | AIM_PARAM_MAX_CLOSED,
+                  1, 0, 1, "1", "flag",
+                  "Add out-of-plane gradient lines (rings at +-45 degrees and the two poles) to the in-plane fan",
+                  "On by default so that a 3D scene (js, json, u3d) is not confined to one plane; `aim scene --format svg` turns it off unless it is set explicitly, since a flat figure shows the regular in-plane fan only."),
     AIM_PARAM_INT("scene.path_max_steps", "--scene-path-max-steps", "scene",
                   AIM_PARAM_MIN_CLOSED | AIM_PARAM_MAX_CLOSED,
                   1024, 16, 100000, "1024", "points",
@@ -19958,6 +20093,854 @@ int32_t aim_wfn_rdm_archive_copy(const aim_wfn *wfn, aim_rdm_archive **out)
 
 /* ==================== END src/aim_wfn_core.c ==================== */
 
+/* ==================== BEGIN src/aim_ks_dft.c ==================== */
+/*
+ * aim_ks_dft.c — Semilocal exchange-correlation energy densities of Kohn-Sham functionals, in ISO C17
+ *
+ * Each leaf functional is the published formula, evaluated for the spin-polarized density
+ * (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb); the unpolarized case is rho_a = rho_b, sigma_aa = sigma_ab = sigma_bb.
+ * The functions return the energy per particle eps (hartree); the energy density is rho eps. The libxc functional numbers
+ * are used only to name the leaves a host exports; nothing of libxc is used. The input handling follows the reference
+ * the hosts evaluate with (libxc 7), because the energy of a state is a number that has to match the host's: a point
+ * below the density threshold of a functional contributes nothing, the spin densities and the like-spin gradients are
+ * raised to the thresholds, and the cross gradient is kept within the Cauchy-Schwarz bound of the other two.
+ *
+ * Sources of the formulas:
+ *   Slater exchange with spin scaling: E_x[a,b] = (E_x[2a] + E_x[2b]) / 2, E_x[n] = -(3/4)(3/pi)^(1/3) int n^(4/3).
+ *   B88  A. D. Becke, Phys. Rev. A 38, 3098 (1988): e_x^s = e_x^LDA,s - beta rho_s^(4/3) x_s^2 / (1 + 6 beta x_s asinh x_s),
+ *        x_s = |grad rho_s| / rho_s^(4/3), beta = 0.0042.
+ *   PBE  J. P. Perdew, K. Burke, M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996): exchange F_x(s) = 1 + kappa - kappa /
+ *        (1 + mu s^2 / kappa), kappa = 0.804, mu = 0.2195149727645171; correlation e_c = e_c^PW92 + H(rs, zeta, t),
+ *        beta = 0.06672455060314922, gamma = (1 - ln 2) / pi^2.
+ *   PW92 J. P. Perdew, Y. Wang, Phys. Rev. B 45, 13244 (1992), with the parameters of the PBE correlation of the
+ *        reference implementation (A to seven digits, f''(0) = 4 / (9 (2^(1/3) - 1))).
+ *   LYP  C. Lee, W. Yang, R. G. Parr, Phys. Rev. B 37, 785 (1988), in the closed form of B. Miehlich, A. Savin, H. Stoll,
+ *        H. Preuss, Chem. Phys. Lett. 157, 200 (1989); a = 0.04918, b = 0.132, c = 0.2533, d = 0.349.
+ *   VWN  S. H. Vosko, L. Wilk, M. Nusair, Can. J. Phys. 58, 1200 (1980): eq. 4.4 with the parameters of Table 5 (RPA) and
+ *        Table 4 (Ceperley-Alder), in hartree (the paper's rydbergs halved).
+ *
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+/* (3/8)(3/pi)^(1/3) 4^(2/3): the exchange constant per spin channel, -CX rho_s^(4/3) */
+#define KS_CX        0.9305257363491000250020102180
+/* 1 / (2 (6 pi^2)^(1/3)): the reduced gradient of an exchange channel, s = KS_X2S x */
+#define KS_X2S       0.1282782438530421943003109254
+/* (3 / (4 pi))^(1/3) */
+#define KS_RS_FACTOR 0.6203504908994000166680068120
+/* (3/10)(3 pi^2)^(2/3) */
+#define KS_LYP_CF    2.8712340001881918159424966594
+/* 2^(-8/3), 2^(-8/3)/4 and 2^(-8/3)/72 */
+#define KS_LYP_AUX6  0.1574901312368591455959013259
+#define KS_LYP_AUX4  0.0393725328092147863989753314
+#define KS_LYP_AUX5  0.0021873629338452659110541850
+/* 4 / (9 (2^(1/3) - 1)) = f''(0) of the spin interpolation */
+#define KS_FPP       1.7099209341613656175639627762
+/* 1 / (2^(4/3) - 2) */
+#define KS_FZ_DEN    1.9236610509315363197594581232
+/* (1 - ln 2) / pi^2 */
+#define KS_PBE_GAMMA 0.0310906908696548950349408637
+#define KS_PBE_BETA  0.06672455060314922
+/* 4 * 2^(1/3) */
+#define KS_FOUR_2P13 5.0396841995794926590688424291
+
+/* The thresholds of the reference implementation: the density threshold of each functional; the sigma threshold is that
+ * threshold to the power 4/3; the zeta threshold is the machine epsilon of double */
+#define KS_THR_DEFAULT 1e-15
+#define KS_THR_LYP     1e-14
+#define KS_THR_PBE_C   1e-12
+#define KS_ZETA_THR    DBL_EPSILON
+
+typedef struct ks_input {
+    double ra, rb;                  /* spin densities, raised to the threshold */
+    double saa, sab, sbb;           /* gradient invariants, clamped */
+} ks_input;
+
+/* Applies the threshold rules; returns 0 when the point is below the density threshold of the functional. */
+static int ks_prepare(double thr, const double rho[2], const double sigma[3], ks_input *p)
+{
+    if (rho[0] + rho[1] < thr) return 0;
+    const double sthr2 = pow(thr, 4.0 / 3.0) * pow(thr, 4.0 / 3.0);
+    p->ra = fmax(thr, rho[0]);
+    p->rb = fmax(thr, rho[1]);
+    p->saa = fmax(sthr2, sigma[0]);
+    p->sbb = fmax(sthr2, sigma[2]);
+    const double ave = 0.5 * (p->saa + p->sbb);
+    double sab = sigma[1];
+    if (sab < -ave) sab = -ave;
+    if (sab > ave) sab = ave;
+    p->sab = sab;
+    return 1;
+}
+
+/* (1 + z)^n with the floor of the reference implementation, so that a fully polarized point stays finite */
+static double ks_opz_pow(double z, double n)
+{
+    return (1.0 + z <= KS_ZETA_THR) ? pow(KS_ZETA_THR, n) : pow(1.0 + z, n);
+}
+
+/* f(zeta) = ((1+z)^(4/3) + (1-z)^(4/3) - 2) / (2^(4/3) - 2) */
+static double ks_f_zeta(double z)
+{
+    return (ks_opz_pow(z, 4.0 / 3.0) + ks_opz_pow(-z, 4.0 / 3.0) - 2.0) * KS_FZ_DEN;
+}
+
+/* ------------------------------------------------------------------ exchange */
+
+/* One spin channel of a GGA exchange functional: e = -CX rho_s^(4/3) F(x_s), summed over the channels; per particle */
+typedef double (*ks_enhancement)(double x);
+
+static double ks_b88_f(double x)
+{
+    const double beta = 0.0042, gamma = 6.0;
+    return 1.0 + beta / KS_CX * x * x / (1.0 + gamma * beta * x * asinh(x));
+}
+
+static double ks_pbe_x_f(double x)
+{
+    const double kappa = 0.8040, mu = 0.2195149727645171;
+    const double s = KS_X2S * x;
+    return 1.0 + kappa * (1.0 - kappa / (kappa + mu * s * s));
+}
+
+static double ks_exchange_eps(const ks_input *p, ks_enhancement f, double thr)
+{
+    const double rho = p->ra + p->rb;
+    double e = 0.0;
+    for (int ch = 0; ch < 2; ++ch) {
+        const double rs_ = ch == 0 ? p->ra : p->rb;
+        const double sg = ch == 0 ? p->saa : p->sbb;
+        if (rs_ <= thr) continue; /* the channel is screened */
+        const double r43 = pow(rs_, 4.0 / 3.0);
+        const double x = f ? sqrt(sg) / r43 : 0.0;
+        e += -KS_CX * r43 * (f ? f(x) : 1.0);
+    }
+    return e / rho;
+}
+
+/* --------------------------------------------------------------------- VWN */
+
+/* VWN eq. 4.4 for one set of parameters, as a function of rs */
+static double ks_vwn_aux(double A, double b, double c, double x0, double rs)
+{
+    const double sq = sqrt(rs);
+    const double Q = sqrt(4.0 * c - b * b);
+    const double f1 = 2.0 * b / Q;
+    const double f2 = b * x0 / (x0 * x0 + b * x0 + c);
+    const double f3 = 2.0 * (2.0 * x0 + b) / Q;
+    const double fx = rs + b * sq + c;
+    return A * (log(rs / fx) + (f1 - f2 * f3) * atan(Q / (2.0 * sq + b))
+                - f2 * log((sq - x0) * (sq - x0) / fx));
+}
+
+static double ks_vwn_rpa_eps(const ks_input *p)
+{
+    const double rho = p->ra + p->rb, z = (p->ra - p->rb) / rho;
+    const double rs = KS_RS_FACTOR / cbrt(rho);
+    const double ep = ks_vwn_aux(0.0310907, 13.0720, 42.7198, -0.409286, rs);
+    const double ef = ks_vwn_aux(0.01554535, 20.1231, 101.578, -0.743294, rs);
+    const double fz = ks_f_zeta(z);
+    return ep * (1.0 - fz) + ef * fz;
+}
+
+static double ks_vwn5_eps(const ks_input *p)
+{
+    const double rho = p->ra + p->rb, z = (p->ra - p->rb) / rho;
+    const double rs = KS_RS_FACTOR / cbrt(rho);
+    const double ep = ks_vwn_aux(0.0310907, 3.72744, 12.9352, -0.10498, rs);
+    const double ef = ks_vwn_aux(0.01554535, 7.06042, 18.0578, -0.32500, rs);
+    const double ac = ks_vwn_aux(-0.0168868639403896285739799100, 1.13107, 13.0045, -0.0047584, rs);
+    const double fz = ks_f_zeta(z), z4 = z * z * z * z;
+    return ep + ac * fz * (1.0 - z4) / KS_FPP + (ef - ep) * fz * z4;
+}
+
+/* ------------------------------------------------------------------- PW92 */
+
+/* g(k, rs) of PW92 (p = 1): -2 A (1 + a1 rs) ln(1 + 1 / (2 A (b1 rs^(1/2) + b2 rs + b3 rs^(3/2) + b4 rs^2))) */
+static double ks_pw_g(int k, double rs)
+{
+    static const double A[3] = {0.0310907, 0.01554535, 0.0168869};
+    static const double a1[3] = {0.21370, 0.20548, 0.11125};
+    static const double b1[3] = {7.5957, 14.1189, 10.357};
+    static const double b2[3] = {3.5876, 6.1977, 3.6231};
+    static const double b3[3] = {1.6382, 3.3662, 0.88026};
+    static const double b4[3] = {0.49294, 0.62517, 0.49671};
+    const double sq = sqrt(rs);
+    const double q = b1[k] * sq + b2[k] * rs + b3[k] * rs * sq + b4[k] * rs * rs;
+    return -2.0 * A[k] * (1.0 + a1[k] * rs) * log(1.0 + 1.0 / (2.0 * A[k] * q));
+}
+
+static double ks_pw92_eps(double rs, double z)
+{
+    const double fz = ks_f_zeta(z), z4 = z * z * z * z;
+    const double g1 = ks_pw_g(0, rs), g2 = ks_pw_g(1, rs), g3 = ks_pw_g(2, rs);
+    return g1 + z4 * fz * (g2 - g1 + g3 / KS_FPP) - fz * g3 / KS_FPP;
+}
+
+static double ks_pbe_c_eps(const ks_input *p)
+{
+    const double rho = p->ra + p->rb, z = (p->ra - p->rb) / rho;
+    const double rs = KS_RS_FACTOR / cbrt(rho);
+    double sig = p->saa + 2.0 * p->sab + p->sbb;
+    if (sig < 0.0) sig = 0.0;
+    const double xt = sqrt(sig) / pow(rho, 4.0 / 3.0);
+    const double phi = 0.5 * (ks_opz_pow(z, 2.0 / 3.0) + ks_opz_pow(-z, 2.0 / 3.0));
+    const double t = xt / (KS_FOUR_2P13 * phi * sqrt(rs));
+    const double epw = ks_pw92_eps(rs, z);
+    const double phi3 = phi * phi * phi;
+    const double A = KS_PBE_BETA / (KS_PBE_GAMMA * (exp(-epw / (KS_PBE_GAMMA * phi3)) - 1.0));
+    const double t2 = t * t;
+    const double f1 = t2 + A * t2 * t2;
+    const double f2 = KS_PBE_BETA * f1 / (KS_PBE_GAMMA * (1.0 + A * f1));
+    return epw + KS_PBE_GAMMA * phi3 * log(1.0 + f2);
+}
+
+/* --------------------------------------------------------------------- LYP */
+
+static double ks_lyp_eps(const ks_input *p)
+{
+    const double a = 0.04918, b = 0.132, c = 0.2533, d = 0.349;
+    const double rho = p->ra + p->rb, z = (p->ra - p->rb) / rho;
+    const double rr = 1.0 / cbrt(rho);
+    double sig = p->saa + 2.0 * p->sab + p->sbb;
+    if (sig < 0.0) sig = 0.0;
+    const double r43 = pow(rho, 4.0 / 3.0);
+    const double xt = sqrt(sig) / r43;
+    const double xs0 = sqrt(p->saa) / pow(p->ra, 4.0 / 3.0);
+    const double xs1 = sqrt(p->sbb) / pow(p->rb, 4.0 / 3.0);
+    const double omega = b * exp(-c * rr) / (1.0 + d * rr);
+    const double delta = (c + d / (1.0 + d * rr)) * rr;
+    const double omz2 = 1.0 - z * z;
+    const double op83 = ks_opz_pow(z, 8.0 / 3.0), om83 = ks_opz_pow(-z, 8.0 / 3.0);
+    const double op113 = ks_opz_pow(z, 11.0 / 3.0), om113 = ks_opz_pow(-z, 11.0 / 3.0);
+    const double t1 = -omz2 / (1.0 + d * rr);
+    const double t2 = -xt * xt * (omz2 * (47.0 - 7.0 * delta) / 72.0 - 2.0 / 3.0);
+    const double t3 = -0.5 * KS_LYP_CF * omz2 * (op83 + om83);
+    const double t4 = KS_LYP_AUX4 * omz2 * (2.5 - delta / 18.0) * (xs0 * xs0 * op83 + xs1 * xs1 * om83);
+    const double t5 = KS_LYP_AUX5 * omz2 * (delta - 11.0) * (xs0 * xs0 * op113 + xs1 * xs1 * om113);
+    const double t6 = -KS_LYP_AUX6 * ((2.0 / 3.0) * (xs0 * xs0 * op83 + xs1 * xs1 * om83)
+                                       - ks_opz_pow(z, 2.0) * xs1 * xs1 * om83 / 4.0
+                                       - ks_opz_pow(-z, 2.0) * xs0 * xs0 * op83 / 4.0);
+    return a * (t1 + omega * (t2 + t3 + t4 + t5 + t6));
+}
+
+/* ------------------------------------------------------------ dispatch */
+
+const char *aim_ks_component_name(int32_t number)
+{
+    switch (number) {
+    case AIM_KS_LDA_X:         return "XC_LDA_X";
+    case AIM_KS_LDA_C_VWN:     return "XC_LDA_C_VWN";
+    case AIM_KS_LDA_C_VWN_RPA: return "XC_LDA_C_VWN_RPA";
+    case AIM_KS_GGA_X_PBE:     return "XC_GGA_X_PBE";
+    case AIM_KS_GGA_X_B88:     return "XC_GGA_X_B88";
+    case AIM_KS_GGA_C_PBE:     return "XC_GGA_C_PBE";
+    case AIM_KS_GGA_C_LYP:     return "XC_GGA_C_LYP";
+    default:                   return NULL;
+    }
+}
+
+int32_t aim_ks_component_eps(int32_t number, const double rho[2], const double sigma[3], double *eps_out)
+{
+    if (!rho || !sigma || !eps_out) return AIM_ERR_ARG;
+    if (!aim_ks_component_name(number)) return AIM_ERR_UNSUPPORTED;
+    if (!isfinite(rho[0]) || !isfinite(rho[1]) || !isfinite(sigma[0]) || !isfinite(sigma[1]) || !isfinite(sigma[2]) ||
+        rho[0] < 0.0 || rho[1] < 0.0 || sigma[0] < 0.0 || sigma[2] < 0.0) return AIM_ERR_ARG;
+    ks_input p;
+    double thr = KS_THR_DEFAULT;
+    if (number == AIM_KS_GGA_C_LYP) thr = KS_THR_LYP;
+    else if (number == AIM_KS_GGA_C_PBE) thr = KS_THR_PBE_C;
+    *eps_out = 0.0;
+    if (!ks_prepare(thr, rho, sigma, &p)) return AIM_OK;
+    double eps = 0.0;
+    switch (number) {
+    case AIM_KS_LDA_X:         eps = ks_exchange_eps(&p, NULL, thr); break;
+    case AIM_KS_GGA_X_B88:     eps = ks_exchange_eps(&p, ks_b88_f, thr); break;
+    case AIM_KS_GGA_X_PBE:     eps = ks_exchange_eps(&p, ks_pbe_x_f, thr); break;
+    case AIM_KS_LDA_C_VWN_RPA: eps = ks_vwn_rpa_eps(&p); break;
+    case AIM_KS_LDA_C_VWN:     eps = ks_vwn5_eps(&p); break;
+    case AIM_KS_GGA_C_PBE:     eps = ks_pbe_c_eps(&p); break;
+    case AIM_KS_GGA_C_LYP:     eps = ks_lyp_eps(&p); break;
+    default:                   return AIM_ERR_UNSUPPORTED;
+    }
+    if (!isfinite(eps)) return AIM_ERR_RANGE;
+    *eps_out = eps;
+    return AIM_OK;
+}
+
+int32_t aim_ks_definition_energy_density(
+    const aim_ks_xc_definition *def, const double rho[2], const double sigma[3], double *e_out)
+{
+    if (!def || !rho || !sigma || !e_out || def->n_components < 1 || def->n_components > AIM_KS_MAX_COMPONENTS)
+        return AIM_ERR_ARG;
+    double e = 0.0;
+    const double n = rho[0] + rho[1];
+    for (int32_t k = 0; k < def->n_components; ++k) {
+        double eps = 0.0;
+        const int32_t rc = aim_ks_component_eps(def->component_number[k], rho, sigma, &eps);
+        if (rc != AIM_OK) return rc;
+        e += def->component_coefficient[k] * n * eps;
+    }
+    *e_out = e;
+    return AIM_OK;
+}
+
+int32_t aim_ks_definition_support(const aim_ks_xc_definition *def, char *reason, size_t cap)
+{
+    char why[96] = "";
+    if (!def) return AIM_ERR_ARG;
+    if (def->version != 1) {
+        (void)snprintf(why, sizeof(why), "ks_definition_version_unsupported");
+    } else if (def->unknown_keys[0]) {
+        (void)snprintf(why, sizeof(why), "ks_definition_unknown_key");
+    } else if (def->noncollinear) {
+        (void)snprintf(why, sizeof(why), "ks_noncollinear_spinor_functional_unsupported");
+    } else if (def->n_components < 1 || def->n_components > AIM_KS_MAX_COMPONENTS) {
+        (void)snprintf(why, sizeof(why), "ks_definition_component_count_invalid");
+    } else if (!isfinite(def->exact_exchange[0] + def->exact_exchange[1] + def->exact_exchange[2])) {
+        (void)snprintf(why, sizeof(why), "ks_definition_exact_exchange_invalid");
+    } else if (def->exact_exchange[1] != 0.0 || def->exact_exchange[2] != 0.0) {
+        /* named before the leaves: whatever its components, an erf-attenuated exact-exchange kernel is not partitioned */
+        (void)snprintf(why, sizeof(why), "ks_range_separated_exchange_not_implemented");
+    } else {
+        for (int32_t k = 0; k < def->n_components && !why[0]; ++k) {
+            if (!aim_ks_component_name(def->component_number[k]))
+                (void)snprintf(why, sizeof(why), "ks_component_%d_not_implemented", (int)def->component_number[k]);
+            else if (!isfinite(def->component_coefficient[k]))
+                (void)snprintf(why, sizeof(why), "ks_definition_component_coefficient_invalid");
+        }
+        if (!why[0] && def->exchange_in_two_electron != 1)
+            (void)snprintf(why, sizeof(why), "ks_manifest_exchange_convention_unsupported");
+    }
+    if (reason && cap > 0) (void)snprintf(reason, cap, "%s", why);
+    return why[0] ? AIM_ERR_UNSUPPORTED : AIM_OK;
+}
+
+/* ==================== END src/aim_ks_dft.c ==================== */
+
+/* ==================== BEGIN src/aim_ks_wfn.c ==================== */
+/*
+ * aim_ks_wfn.c — The Kohn-Sham model of a determinant: the definition record, the spin densities of its orbitals, the
+ *                semilocal exchange-correlation energy density at a point, and its integral over all space
+ *
+ * A host that solved a Kohn-Sham state writes `<AIM Exchange-Correlation Functional Definition>` (CONVENTIONS.md 4.11.14,
+ * HOST_SYNC_SPEC.md). aim_wfn_set_ks_definition installs it on the determinant of the orbitals: the exchange cumulant of
+ * the determinant, each mode weight multiplied by the exact-exchange coefficient alpha, so that every pair-energy
+ * consumer (the Maxwell field energy of the basin rows, the molecular exchange energy) sees alpha times the exchange of
+ * the orbitals, and the semilocal energy density of the definition, evaluated from the occupied orbitals wherever a
+ * basin energy density is integrated (aim_jet_maxwell.c). The result is a labelled model: tier AIM_XC_KS_DFT, never the
+ * exact pair density of the state.
+ *
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ----------------------------------------------------------------- record text */
+
+static void ks_excerpt(const char *a, const char *b, char *out, size_t cap)
+{
+    size_t n = (size_t)(b - a);
+    if (n >= cap) n = cap - 1u;
+    memcpy(out, a, n);
+    out[n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        if (!isprint((unsigned char)out[i])) out[i] = ' ';
+    }
+}
+
+static int ks_ieq(const char *s, size_t n, const char *word)
+{
+    if (strlen(word) != n) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (toupper((unsigned char)s[i]) != toupper((unsigned char)word[i])) return 0;
+    }
+    return 1;
+}
+
+/* one finite decimal real in [s, s + n); the Fortran exponent letter D is read as E */
+static int ks_real(const char *s, size_t n, double *out)
+{
+    char tmp[64];
+    if (n == 0 || n >= sizeof(tmp)) return 0;
+    memcpy(tmp, s, n);
+    tmp[n] = '\0';
+    char *e = NULL;
+    const double v = aim_strtod_fortran(tmp, &e);
+    if (e == tmp || *e != '\0' || !isfinite(v)) return 0;
+    *out = v;
+    return 1;
+}
+
+/* a non-negative integer of at most nine digits */
+static int ks_uint(const char *s, size_t n, int32_t *out)
+{
+    if (n == 0 || n > 9) return 0;
+    int32_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = 10 * v + (int32_t)(s[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+typedef struct ks_line {
+    const char *key, *key_end, *val, *val_end, *line, *line_end;
+} ks_line;
+
+/* the next non-blank line of [*pp, end): its key (first token) and the rest, trimmed; 0 at the end */
+static int ks_next(const char **pp, const char *end, ks_line *ln, size_t *line_no)
+{
+    while (*pp < end) {
+        const char *le = (const char *)memchr(*pp, '\n', (size_t)(end - *pp));
+        const char *next = le ? le + 1 : end;
+        if (!le) le = end;
+        const char *k0 = *pp;
+        *pp = next;
+        ++*line_no;
+        while (k0 < le && isspace((unsigned char)*k0)) ++k0;
+        if (k0 >= le) continue;
+        const char *k1 = k0;
+        while (k1 < le && !isspace((unsigned char)*k1)) ++k1;
+        const char *v0 = k1;
+        while (v0 < le && isspace((unsigned char)*v0)) ++v0;
+        const char *v1 = le;
+        while (v1 > v0 && isspace((unsigned char)v1[-1])) --v1;
+        ln->key = k0; ln->key_end = k1; ln->val = v0; ln->val_end = v1; ln->line = k0; ln->line_end = le;
+        return 1;
+    }
+    return 0;
+}
+
+static void ks_copy_text(char *dst, size_t cap, const char *a, const char *b)
+{
+    size_t n = (size_t)(b - a);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, a, n);
+    dst[n] = '\0';
+}
+
+AIM_INTERNAL int32_t aim_ks_definition_parse(const char *begin, const char *end, aim_ks_xc_definition *out)
+{
+    if (!out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    aim_error_detail_clear();
+    if (!begin || !end || end < begin) return AIM_ERR_ARG;
+    char excerpt[96];
+
+    /* the version first: a record of another version is kept as its number and read no further */
+    {
+        const char *p = begin;
+        size_t no = 0;
+        ks_line ln;
+        int found = 0;
+        while (ks_next(&p, end, &ln, &no)) {
+            if (!ks_ieq(ln.key, (size_t)(ln.key_end - ln.key), "VERSION")) continue;
+            int32_t v = 0;
+            if (found || !ks_uint(ln.val, (size_t)(ln.val_end - ln.val), &v)) {
+                ks_excerpt(ln.line, ln.line_end, excerpt, sizeof(excerpt));
+                aim_error_detail_set("xc functional definition: line %zu \"%s\": %s", no, excerpt,
+                                     found ? "VERSION is given twice" : "VERSION is not a non-negative integer");
+                return AIM_ERR_PARSE;
+            }
+            found = 1;
+            out->version = v;
+        }
+        if (!found) {
+            aim_error_detail_set("xc functional definition: the record has no VERSION");
+            return AIM_ERR_PARSE;
+        }
+        if (out->version != 1) return AIM_OK;
+    }
+
+    enum { H_NAME, H_EVAL, H_SPIN, H_EXX, H_EXCH, H_QUAD, H_N };
+    int have[H_N] = {0};
+    const char *p = begin;
+    size_t no = 0;
+    ks_line ln;
+    while (ks_next(&p, end, &ln, &no)) {
+        const size_t klen = (size_t)(ln.key_end - ln.key), vlen = (size_t)(ln.val_end - ln.val);
+        ks_excerpt(ln.line, ln.line_end, excerpt, sizeof(excerpt));
+#define KS_FAIL(...) do { aim_error_detail_set("xc functional definition: line %zu \"%s\": " __VA_ARGS__); \
+                          return AIM_ERR_PARSE; } while (0)
+        if (ks_ieq(ln.key, klen, "VERSION")) continue;
+#define KS_ONCE(slot, key) do { if (have[slot]++) KS_FAIL(key " is given twice", no, excerpt); } while (0)
+        if (ks_ieq(ln.key, klen, "NAME")) {
+            KS_ONCE(H_NAME, "NAME");
+            ks_copy_text(out->name, sizeof(out->name), ln.val, ln.val_end);
+        } else if (ks_ieq(ln.key, klen, "EVALUATOR")) {
+            KS_ONCE(H_EVAL, "EVALUATOR");
+            if (vlen == 0) KS_FAIL("EVALUATOR has no value", no, excerpt);
+            ks_copy_text(out->evaluator, sizeof(out->evaluator), ln.val, ln.val_end);
+        } else if (ks_ieq(ln.key, klen, "SPIN_FORM")) {
+            KS_ONCE(H_SPIN, "SPIN_FORM");
+            if (ks_ieq(ln.val, vlen, "collinear")) out->noncollinear = 0;
+            else if (ks_ieq(ln.val, vlen, "noncollinear")) out->noncollinear = 1;
+            else KS_FAIL("SPIN_FORM is neither collinear nor noncollinear", no, excerpt);
+        } else if (ks_ieq(ln.key, klen, "EXACT_EXCHANGE")) {
+            KS_ONCE(H_EXX, "EXACT_EXCHANGE");
+            const char *t = ln.val;
+            for (int k = 0; k < 3; ++k) {
+                while (t < ln.val_end && isspace((unsigned char)*t)) ++t;
+                const char *t1 = t;
+                while (t1 < ln.val_end && !isspace((unsigned char)*t1)) ++t1;
+                if (!ks_real(t, (size_t)(t1 - t), &out->exact_exchange[k]))
+                    KS_FAIL("EXACT_EXCHANGE needs three finite reals", no, excerpt);
+                t = t1;
+            }
+            while (t < ln.val_end && isspace((unsigned char)*t)) ++t;
+            if (t != ln.val_end) KS_FAIL("text after the three reals of EXACT_EXCHANGE", no, excerpt);
+        } else if (ks_ieq(ln.key, klen, "EXCHANGE_IN_TWO_ELECTRON")) {
+            KS_ONCE(H_EXCH, "EXCHANGE_IN_TWO_ELECTRON");
+            if (vlen == 1 && (ln.val[0] == '0' || ln.val[0] == '1')) out->exchange_in_two_electron = ln.val[0] - '0';
+            else KS_FAIL("EXCHANGE_IN_TWO_ELECTRON is neither 0 nor 1", no, excerpt);
+        } else if (ks_ieq(ln.key, klen, "QUADRATURE")) {
+            KS_ONCE(H_QUAD, "QUADRATURE");
+            ks_copy_text(out->quadrature, sizeof(out->quadrature), ln.val, ln.val_end);
+        } else if (ks_ieq(ln.key, klen, "COMPONENT")) {
+            if (out->n_components >= AIM_KS_MAX_COMPONENTS) KS_FAIL("more than 16 components", no, excerpt);
+            const char *t = ln.val, *t1 = t;
+            while (t1 < ln.val_end && !isspace((unsigned char)*t1)) ++t1;
+            int32_t number = 0;
+            if (!ks_uint(t, (size_t)(t1 - t), &number)) KS_FAIL("COMPONENT needs a libxc number first", no, excerpt);
+            t = t1;
+            while (t < ln.val_end && isspace((unsigned char)*t)) ++t;
+            t1 = t;
+            while (t1 < ln.val_end && !isspace((unsigned char)*t1)) ++t1;
+            double coef = 0.0;
+            if (!ks_real(t, (size_t)(t1 - t), &coef)) KS_FAIL("COMPONENT needs a finite coefficient second", no, excerpt);
+            t = t1;
+            while (t < ln.val_end && isspace((unsigned char)*t)) ++t;
+            t1 = t;
+            while (t1 < ln.val_end && !isspace((unsigned char)*t1)) ++t1;
+            if (t1 == t || (size_t)(t1 - t) >= sizeof(out->component_name[0])) KS_FAIL("COMPONENT needs a name third", no, excerpt);
+            const char *t2 = t1;
+            while (t2 < ln.val_end && isspace((unsigned char)*t2)) ++t2;
+            if (t2 != ln.val_end) KS_FAIL("text after the name of a COMPONENT", no, excerpt);
+            const int32_t k = out->n_components++;
+            out->component_number[k] = number;
+            out->component_coefficient[k] = coef;
+            ks_copy_text(out->component_name[k], sizeof(out->component_name[k]), t, t1);
+        } else {
+            /* a key of a later producer: kept by name, the record loads and is refused as unsupported */
+            char key[40];
+            ks_copy_text(key, sizeof(key), ln.key, ln.key_end);
+            if (!strstr(out->unknown_keys, key)) {
+                const size_t used = strlen(out->unknown_keys);
+                if (used + strlen(key) + 2u < sizeof(out->unknown_keys))
+                    (void)snprintf(out->unknown_keys + used, sizeof(out->unknown_keys) - used, "%s%s", used ? "," : "", key);
+            }
+        }
+#undef KS_ONCE
+#undef KS_FAIL
+    }
+    const char *missing = !have[H_EVAL] ? "EVALUATOR" : !have[H_SPIN] ? "SPIN_FORM" : !have[H_EXX] ? "EXACT_EXCHANGE"
+                        : !have[H_EXCH] ? "EXCHANGE_IN_TWO_ELECTRON" : out->n_components < 1 ? "COMPONENT" : NULL;
+    if (missing) {
+        aim_error_detail_set("xc functional definition: the record has no %s", missing);
+        memset(out, 0, sizeof(*out));
+        return AIM_ERR_PARSE;
+    }
+    return AIM_OK;
+}
+
+AIM_INTERNAL char *aim_ks_definition_format(const aim_ks_xc_definition *def)
+{
+    if (!def) return NULL;
+    const size_t cap = 1024u + (size_t)AIM_KS_MAX_COMPONENTS * 128u;
+    char *s = (char *)malloc(cap);
+    if (!s) return NULL;
+    size_t n = 0;
+#define KS_PUT(...) do { if (n < cap) { const int w = snprintf(s + n, cap - n, __VA_ARGS__); if (w > 0) n += (size_t)w; } } while (0)
+    KS_PUT(" VERSION %d\n", (int)def->version);
+    if (def->version == 1) {
+        if (def->name[0]) KS_PUT(" NAME %s\n", def->name);
+        KS_PUT(" EVALUATOR %s\n", def->evaluator);
+        KS_PUT(" SPIN_FORM %s\n", def->noncollinear ? "noncollinear" : "collinear");
+        KS_PUT(" EXACT_EXCHANGE %.17e %.17e %.17e\n", def->exact_exchange[0], def->exact_exchange[1], def->exact_exchange[2]);
+        KS_PUT(" EXCHANGE_IN_TWO_ELECTRON %d\n", (int)def->exchange_in_two_electron);
+        if (def->quadrature[0]) KS_PUT(" QUADRATURE %s\n", def->quadrature);
+        for (int32_t k = 0; k < def->n_components && k < AIM_KS_MAX_COMPONENTS; ++k)
+            KS_PUT(" COMPONENT %d %.17e %s\n", (int)def->component_number[k], def->component_coefficient[k],
+                   def->component_name[k][0] ? def->component_name[k] : "UNNAMED");
+    }
+#undef KS_PUT
+    if (n >= cap) { free(s); return NULL; }
+    return s;
+}
+
+/* ------------------------------------------------------ spin densities at a point */
+
+/* The weights of orbital i in the alpha and beta spin densities: both halves of a doubly occupied orbital with no spin
+ * label, all of a labelled one in its spin */
+static void ks_spin_weights(const aim_wfn *wfn, int32_t i, double *wa, double *wb)
+{
+    const double occ = wfn->no_occ[i];
+    const int spin = wfn->no_spin ? wfn->no_spin[i] : AIM_SPIN_ANY;
+    if (spin == AIM_SPIN_ALPHA) { *wa = occ; *wb = 0.0; }
+    else if (spin == AIM_SPIN_BETA) { *wa = 0.0; *wb = occ; }
+    else { *wa = 0.5 * occ; *wb = 0.5 * occ; }
+}
+
+AIM_INTERNAL int32_t aim_ks_spin_density_point(const aim_wfn *wfn, const double xyz[3], double rho[2], double sigma[3])
+{
+    if (!wfn || !xyz || !rho || !sigma || wfn->nao <= 0 || !wfn->no_C || !wfn->no_occ) return AIM_ERR_ARG;
+    const int32_t nao = wfn->nao;
+    int32_t n_act = 0;
+    for (int32_t i = wfn->n_no; i > 0; --i) {
+        if (wfn->no_occ[i - 1] != 0.0) { n_act = i; break; }
+    }
+    rho[0] = rho[1] = 0.0;
+    double ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
+    if (n_act > 0) {
+        double ao_stack[4 * 256];
+        double *ao_heap = NULL, *ao = ao_stack;
+        if ((size_t)nao > 256u) {
+            ao_heap = (double *)malloc(4u * (size_t)nao * sizeof(double));
+            if (!ao_heap) return AIM_ERR_NOMEM;
+            ao = ao_heap;
+        }
+        const int32_t rc = aim_eval_ao_jet(wfn, xyz, 1, ao);
+        if (rc != AIM_OK) { free(ao_heap); return rc; }
+        enum { KS_BATCH = 32 };
+        double jet[4 * KS_BATCH], jet_im[4 * KS_BATCH];
+        for (int32_t first = 0; first < n_act; first += KS_BATCH) {
+            int32_t count = n_act - first;
+            if (count > KS_BATCH) count = KS_BATCH;
+            aim_density_contract_mo_batch(count, nao, 4, wfn->no_C + (size_t)first * (size_t)nao, ao, jet);
+            if (wfn->mo_C_im)
+                aim_density_contract_mo_batch(count, nao, 4, wfn->mo_C_im + (size_t)first * (size_t)nao, ao, jet_im);
+            for (int32_t i = 0; i < count; ++i) {
+                double wa, wb;
+                ks_spin_weights(wfn, first + i, &wa, &wb);
+                if (wa == 0.0 && wb == 0.0) continue;
+                const double *j = jet + 4 * i;
+                double dens = j[0] * j[0], gx = j[0] * j[1], gy = j[0] * j[2], gz = j[0] * j[3];
+                if (wfn->mo_C_im) {
+                    const double *m = jet_im + 4 * i;
+                    dens += m[0] * m[0];
+                    gx += m[0] * m[1]; gy += m[0] * m[2]; gz += m[0] * m[3];
+                }
+                rho[0] += wa * dens; rho[1] += wb * dens;
+                ga[0] += 2.0 * wa * gx; ga[1] += 2.0 * wa * gy; ga[2] += 2.0 * wa * gz;
+                gb[0] += 2.0 * wb * gx; gb[1] += 2.0 * wb * gy; gb[2] += 2.0 * wb * gz;
+            }
+        }
+        free(ao_heap);
+    }
+    sigma[0] = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+    sigma[1] = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
+    sigma[2] = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+    return AIM_OK;
+}
+
+AIM_INTERNAL int32_t aim_ks_energy_density_point(const aim_wfn *wfn, const double xyz[3], double *e_out)
+{
+    if (!wfn || !xyz || !e_out) return AIM_ERR_ARG;
+    if (!wfn->ks_defined) return AIM_ERR_UNSUPPORTED;
+    double rho[2], sigma[3];
+    int32_t rc = aim_ks_spin_density_point(wfn, xyz, rho, sigma);
+    if (rc != AIM_OK) return rc;
+    /* roundoff can leave a spin density a few ulp below zero far from every nucleus */
+    if (rho[0] < 0.0) rho[0] = 0.0;
+    if (rho[1] < 0.0) rho[1] = 0.0;
+    return aim_ks_definition_energy_density(&wfn->ks_def, rho, sigma, e_out);
+}
+
+int32_t aim_wfn_ks_energy_density(const aim_wfn *wfn, const double xyz[3], double *e_out)
+{
+    return aim_ks_energy_density_point(wfn, xyz, e_out);
+}
+
+/* ------------------------------------------------------------- the model handle */
+
+int32_t aim_wfn_ks_definition(const aim_wfn *wfn, aim_ks_xc_definition *out)
+{
+    if (!wfn || !out) return AIM_ERR_ARG;
+    if (!wfn->ks_defined) return AIM_ERR_UNSUPPORTED;
+    *out = wfn->ks_def;
+    return AIM_OK;
+}
+
+int32_t aim_wfn_set_ks_definition(aim_wfn *wfn, const aim_ks_xc_definition *def)
+{
+    if (!wfn || !def) return AIM_ERR_ARG;
+    char why[96];
+    if (aim_ks_definition_support(def, why, sizeof(why)) != AIM_OK) {
+        aim_error_detail_set("Kohn-Sham definition refused: %s", why);
+        return AIM_ERR_UNSUPPORTED;
+    }
+    if (wfn->wfx_is_spinor || wfn->n_edf > 0 || wfn->has_spin_1rdm || wfn->gasscf_state ||
+        wfn->nao <= 0 || wfn->n_no <= 0 || !wfn->no_C || !wfn->no_occ) {
+        aim_error_detail_set("Kohn-Sham definition refused: not a one-component determinant of occupied orbitals");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    /* the loader marked the pair density unavailable because the host said so; the definition replaces that with the
+     * model, and the determinant exchange is rebuilt from the orbitals */
+    wfn->no_exchange = 0;
+    wfn->pair_unavailable = 0;
+    wfn->pair_unavailable_reason[0] = '\0';
+    wfn->ks_defined = 0;
+    int32_t rc = aim_wfn_set_rhf_exchange_cumulant(wfn);
+    if (rc != AIM_OK) {
+        aim_wfn_mark_pair_unavailable_reason(wfn, "ks_determinant_exchange_unavailable");
+        aim_error_detail_set("Kohn-Sham definition refused: the orbitals do not form a determinant with known spins");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    const double alpha = def->exact_exchange[0];
+    if (alpha == 0.0) {
+        rc = aim_wfn_set_cumulant_modes(wfn, 0, NULL, NULL); /* a pure functional: no exact exchange, no modes */
+        if (rc != AIM_OK) return rc;
+    } else {
+        for (int32_t m = 0; m < wfn->n_xc_modes; ++m) wfn->xc_lambdas[m] *= alpha;
+    }
+    wfn->xc_tier = AIM_XC_KS_DFT;
+    wfn->xc_trunc_residual = 0.0;
+    wfn->ks_def = *def;
+    wfn->ks_defined = 1;
+    return AIM_OK;
+}
+
+/* ------------------------------------------------- the molecular quadrature of E_xc
+ *
+ * E_xc^sl is the integral of the semilocal energy density over all space. Its rule is the one that the other molecular
+ * integrals take (CONVENTIONS.md Principle 7): the central adaptive Becke multicentre builder of src/aim_quad.c, whose
+ * radial rule is built on the density along the axes of the centres and whose angular rule climbs the Lebedev ladder
+ * until the density moments settle. It is built at the tolerance of the context and again at a hundredth of it, and the
+ * difference of the two integrals is the quadrature error that the audit reports; nothing here fixes a grid. */
+
+static double ks_density_callback(const void *user, const double x[3], double *scratch)
+{
+    double rho = 0.0;
+    aim_eval_density_point_buf((const aim_wfn *)user, x, 0, scratch, &rho, NULL, NULL, NULL, NULL, NULL);
+    return rho;
+}
+
+typedef struct ks_grid_job {
+    const aim_wfn *wfn;
+    int32_t n_r;
+    const double *rad_r;            /* [n_r] radii, bohr */
+    const double *rad_w;            /* [n_r] radial weights including r^2 dr */
+    int32_t n_ang;
+    const double *ang_d3;           /* [3 n_ang] unit vectors */
+    const double *ang_w;            /* [n_ang], sum 4 pi */
+    double *partial;                /* [n_atoms * n_r] */
+    unsigned char *failed;          /* [n_atoms * n_r] */
+} ks_grid_job;
+
+static void ks_grid_worker(aim_int begin, aim_int end, int32_t tid, void *arg)
+{
+    (void)tid;
+    const ks_grid_job *job = (const ks_grid_job *)arg;
+    const aim_wfn *wfn = job->wfn;
+    for (aim_int item = begin; item < end; ++item) {
+        const int32_t a = (int32_t)(item / job->n_r), ir = (int32_t)(item % job->n_r);
+        const double r = job->rad_r[ir];
+        double acc = 0.0;
+        for (int32_t k = 0; k < job->n_ang; ++k) {
+            const double x[3] = {wfn->atom_xyz[3 * a] + r * job->ang_d3[3 * k],
+                                 wfn->atom_xyz[3 * a + 1] + r * job->ang_d3[3 * k + 1],
+                                 wfn->atom_xyz[3 * a + 2] + r * job->ang_d3[3 * k + 2]};
+            const double pw = aim_quad_becke_weight(wfn->n_atoms, wfn->atom_xyz, a, x);
+            if (!isfinite(pw)) { job->failed[item] = 1; break; }
+            if (pw <= 0.0) continue;
+            double e = 0.0;
+            if (aim_ks_energy_density_point(wfn, x, &e) != AIM_OK || !isfinite(e)) { job->failed[item] = 1; break; }
+            acc += job->ang_w[k] * pw * e;
+        }
+        job->partial[item] = job->rad_w[ir] * acc;
+    }
+}
+
+/* E_xc^sl on the rule that the central builder gives at tolerance tol */
+static int32_t ks_grid_energy(aim_ctx *ctx, const aim_wfn *wfn, double tol, double *e_out)
+{
+    const int32_t nat = wfn->n_atoms;
+    if (nat < 1 || !wfn->atom_xyz) return AIM_ERR_ARG;
+    aim_basin_field bf;
+    memset(&bf, 0, sizeof(bf));
+    bf.user = wfn;
+    bf.n_scratch = (aim_int)AIM_AO_JET_NCOMP(2) * (aim_int)(wfn->nao > 0 ? wfn->nao : 1);
+    bf.density = ks_density_callback;
+    int32_t n_r = 0, n_ang = 0;
+    double *rad_r = NULL, *rad_w = NULL, *ang_d3 = NULL, *ang_w = NULL;
+    int32_t rc = aim_quad_build_multicenter_grid_tol(ctx, tol, AIM_QUAD_RAD_BECKE, 0.85, 80.0, &bf, nat, wfn->atom_xyz, NULL,
+                                                     50, &n_r, &rad_r, &rad_w, &n_ang, &ang_d3, &ang_w);
+    if (rc != AIM_OK) return rc;
+    const size_t rows = (size_t)nat * (size_t)n_r;
+    double *partial = (double *)calloc(rows, sizeof(double));
+    unsigned char *failed = (unsigned char *)calloc(rows, 1u);
+    if (!partial || !failed) rc = AIM_ERR_NOMEM;
+    if (rc == AIM_OK) {
+        const ks_grid_job job = {wfn, n_r, rad_r, rad_w, n_ang, ang_d3, ang_w, partial, failed};
+        aim_parallel_for(ctx, (aim_int)rows, ks_grid_worker, (void *)&job);
+        double e = 0.0;
+        for (size_t i = 0; i < rows; ++i) {
+            if (failed[i]) { rc = AIM_ERR_RANGE; break; }
+            e += partial[i]; /* the rows in their fixed order: the sum does not depend on the number of threads */
+        }
+        if (rc == AIM_OK) *e_out = e;
+    }
+    free(rad_r); free(rad_w); free(ang_d3); free(ang_w); free(partial); free(failed);
+    return rc;
+}
+
+int32_t aim_ks_basin_xc_energies(aim_ctx *ctx, const aim_wfn *wfn, int32_t n_atoms, double *exc_out, double *sum_out)
+{
+    if (!ctx || !wfn || !exc_out || n_atoms < 1 || n_atoms != wfn->n_atoms) return AIM_ERR_ARG;
+    if (!wfn->ks_defined) return AIM_ERR_UNSUPPORTED;
+    aim_atom_result *rows = (aim_atom_result *)calloc((size_t)n_atoms, sizeof(aim_atom_result));
+    if (!rows) return AIM_ERR_NOMEM;
+    aim_wfn view = *wfn; /* the same orbitals; only the integrand of the energy channel differs, and nothing in it is freed */
+    view.ks_xc_only = 1;
+    const int32_t rc = aim_integrate_basins(ctx, &view, 1, rows, NULL, NULL);
+    if (rc == AIM_OK || rc == AIM_ERR_CONVERGE) {
+        double sum = 0.0;
+        for (int32_t a = 0; a < n_atoms; ++a) {
+            exc_out[a] = rows[a].V_BIE;
+            sum += rows[a].V_BIE;
+        }
+        if (sum_out) *sum_out = sum;
+    }
+    free(rows);
+    return rc;
+}
+
+double aim_ks_xc_limit(double quadrature_error)
+{
+    const double own = isfinite(quadrature_error) ? 10.0 * fabs(quadrature_error) : 0.0;
+    return own > AIM_KS_XC_LIMIT_FLOOR ? own : AIM_KS_XC_LIMIT_FLOOR;
+}
+
+int32_t aim_ks_molecular_xc_energy(aim_ctx *ctx, const aim_wfn *wfn, double *exc_out, double *error_out)
+{
+    if (!wfn || !exc_out) return AIM_ERR_ARG;
+    if (!wfn->ks_defined) return AIM_ERR_UNSUPPORTED;
+    double coarse = NAN, fine = NAN;
+    const double tol = aim_quad_ctx_tol(ctx);
+    int32_t rc = ks_grid_energy(ctx, wfn, tol, &coarse);
+    if (rc == AIM_OK) rc = ks_grid_energy(ctx, wfn, fmax(0.01 * tol, 1e-13), &fine);
+    if (rc != AIM_OK) return rc;
+    *exc_out = fine;
+    if (error_out) *error_out = fabs(fine - coarse);
+    return AIM_OK;
+}
+
+/* ==================== END src/aim_ks_wfn.c ==================== */
+
 /* ==================== BEGIN src/aim_jet_maxwell.c ==================== */
 /*
  * aim_jet_maxwell.c — AO/Density Jets, Small Linear Algebra, Bond Paths & Punctured-Maxwell Evaluators
@@ -20189,7 +21172,7 @@ static int32_t aim_ao_jet_higher(const aim_wfn *wfn, const double *xyz, int orde
     return AIM_OK;
 }
 
-int32_t aim_eval_ao_jet(const aim_wfn *wfn, const double *xyz, int32_t deriv_order, double *ao_out)
+AIM_INTERNAL int32_t aim_eval_ao_jet_raw(const aim_wfn *wfn, const double *xyz, int32_t deriv_order, double *ao_out)
 {
     if (!wfn || !xyz || !ao_out || deriv_order < 0 || deriv_order > AIM_AO_JET_MAX_ORDER) {
         return AIM_ERR_ARG;
@@ -20225,6 +21208,21 @@ int32_t aim_eval_ao_jet(const aim_wfn *wfn, const double *xyz, int32_t deriv_ord
     if (deriv_order > 2) rc = aim_ao_jet_higher(wfn, xyz, deriv_order, ao_out, gaussian_cache, deriv_order);
     if (cache_owned) free(gaussian_cache);
     return rc;
+}
+
+/* The basis functions of a state whose orbitals carry London phases are complex; the real Gaussian factors alone are
+ * not them, so no state of that kind is answered here (aim_eval_density_jet and aim_eval_density_batch apply the phases). */
+int32_t aim_eval_ao_jet(const aim_wfn *wfn, const double *xyz, int32_t deriv_order, double *ao_out)
+{
+    if (!wfn || !xyz || !ao_out || deriv_order < 0 || deriv_order > AIM_AO_JET_MAX_ORDER) {
+        return AIM_ERR_ARG;
+    }
+    if (aim_wfn_london_active(wfn)) {
+        aim_error_detail_set("London (GIAO) orbitals in a magnetic field: the basis functions are complex (aim_eval_density_batch "
+                             "and aim_eval_density_jet apply the phases)");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    return aim_eval_ao_jet_raw(wfn, xyz, deriv_order, ao_out);
 }
 
 AIM_INTERNAL void aim_density_contract_mo_batch(int32_t n_mo, int32_t n_ao, int32_t n_comp,
@@ -20351,6 +21349,94 @@ AIM_INTERNAL void aim_density_contract_mo_batch(int32_t n_mo, int32_t n_ao, int3
     }
 }
 
+/* The molecular-orbital part of aim_eval_density_point_buf for London orbitals. The orbitals psi_i = sum_mu C_mu,i chi_mu
+ * are complex, with chi_mu = g_mu exp(i k_mu . r) (aim_london_apply_jets); rho = sum n |psi|^2 and its derivatives
+ * follow, and the kinetic energy densities are those of the mechanical momentum pi = -i grad + A of the electron,
+ * A(r) = (1/2) B x (r - O):
+ *   G = (1/2) sum n |pi psi|^2 = (1/2) sum n |(grad + i A) psi|^2,
+ *   K = -(1/2) sum n Re[psi* (grad + i A)^2 psi],  (grad + i A)^2 psi = lap psi + 2 i A . grad psi - |A|^2 psi (div A = 0),
+ * so that K - G = -lap rho / 4 holds as it does without a field, and both are independent of O (a change of O multiplies
+ * every basis function by one phase and A by its gradient). The outputs rho, g[3], h[6] (xx, xy, xz, yy, yz, zz), gk and
+ * kk are accumulated from zero; a failure to allocate gives NaN in every one of them. */
+static void aim_eval_density_point_london(
+    const aim_wfn *wfn, const double *xyz, int32_t ao_order, int32_t n_no_act, int need_hess, int need_gkin,
+    int need_kkin, double *ao_scratch, double *rho_out, double g_out[3], double h_out[6], double *gk_out, double *kk_out)
+{
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao;
+    const size_t nc = (ao_order == 0) ? 1u : ((ao_order == 1) ? 4u : 10u);
+    double cstack[2u * 10u * 128u];
+    double *cbuf = cstack;
+    if (un > 128u) cbuf = (double *)malloc(2u * nc * un * sizeof(double));
+    int ok = cbuf != NULL;
+    double *ao_re = cbuf, *ao_im = cbuf ? cbuf + nc * un : NULL;
+    if (ok) ok = aim_eval_ao_jet_raw(wfn, xyz, ao_order, ao_scratch) == AIM_OK;
+    if (ok) ok = aim_london_apply_jets(wfn, xyz, ao_order, ao_scratch, ao_re, ao_im) == AIM_OK;
+    if (!ok) {
+        *rho_out = NAN;
+        for (int q = 0; q < 3; ++q) g_out[q] = NAN;
+        for (int q = 0; q < 6; ++q) h_out[q] = NAN;
+        *gk_out = NAN;
+        *kk_out = NAN;
+        if (cbuf && cbuf != cstack) free(cbuf);
+        return;
+    }
+    double a[3];
+    aim_london_vector_potential(wfn, xyz, a);
+    const double a2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    enum { AIM_LONDON_MO_BATCH = 32 };
+    double vr[AIM_LONDON_MO_BATCH], vi[AIM_LONDON_MO_BATCH];
+    double gr[3 * AIM_LONDON_MO_BATCH], gi[3 * AIM_LONDON_MO_BATCH];
+    double hr[6 * AIM_LONDON_MO_BATCH], hi[6 * AIM_LONDON_MO_BATCH];
+    double rho = 0.0, g[3] = {0.0, 0.0, 0.0}, h[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, gk = 0.0, kk = 0.0;
+    for (int32_t first = 0; first < n_no_act; first += AIM_LONDON_MO_BATCH) {
+        int32_t count = n_no_act - first;
+        if (count > AIM_LONDON_MO_BATCH) count = AIM_LONDON_MO_BATCH;
+        const double *cr = wfn->no_C + (size_t)first * un;
+        const double *ci = wfn->mo_C_im ? wfn->mo_C_im + (size_t)first * un : NULL;
+        aim_london_contract_mo_batch(count, nao, 1, cr, ci, ao_re, ao_im, vr, vi);
+        if (ao_order >= 1) aim_london_contract_mo_batch(count, nao, 3, cr, ci, ao_re + un, ao_im + un, gr, gi);
+        if (ao_order >= 2) aim_london_contract_mo_batch(count, nao, 6, cr, ci, ao_re + 4u * un, ao_im + 4u * un, hr, hi);
+        for (int32_t i = 0; i < count; ++i) {
+            const double occ = wfn->no_occ[first + i];
+            if (occ == 0.0) continue;
+            const double pr = vr[i], pi = vi[i];
+            rho += occ * (pr * pr + pi * pi);
+            if (ao_order < 1) continue;
+            const double *gri = gr + 3 * i, *gii = gi + 3 * i;
+            for (int q = 0; q < 3; ++q) g[q] += 2.0 * occ * (pr * gri[q] + pi * gii[q]);
+            if (need_gkin) {
+                for (int q = 0; q < 3; ++q) {
+                    const double dr = gri[q] - a[q] * pi, di = gii[q] + a[q] * pr;
+                    gk += 0.5 * occ * (dr * dr + di * di);
+                }
+            }
+            if (ao_order < 2) continue;
+            const double *hri = hr + 6 * i, *hii = hi + 6 * i;
+            if (need_hess) {
+                static const int ia[6] = {0, 0, 0, 1, 1, 2};
+                static const int ib[6] = {0, 1, 2, 1, 2, 2};
+                for (int m = 0; m < 6; ++m) {
+                    const int p0 = ia[m], p1 = ib[m];
+                    h[m] += 2.0 * occ * (gri[p0] * gri[p1] + gii[p0] * gii[p1] + pr * hri[m] + pi * hii[m]);
+                }
+            }
+            if (need_kkin) {
+                const double lap_r = hri[0] + hri[3] + hri[5], lap_i = hii[0] + hii[3] + hii[5];
+                const double ag_r = a[0] * gri[0] + a[1] * gri[1] + a[2] * gri[2];
+                const double ag_i = a[0] * gii[0] + a[1] * gii[1] + a[2] * gii[2];
+                kk += -0.5 * occ * (pr * (lap_r - 2.0 * ag_i - a2 * pr) + pi * (lap_i + 2.0 * ag_r - a2 * pi));
+            }
+        }
+    }
+    if (cbuf != cstack) free(cbuf);
+    *rho_out = rho;
+    for (int q = 0; q < 3; ++q) g_out[q] = g[q];
+    for (int q = 0; q < 6; ++q) h_out[q] = h[q];
+    *gk_out = gk;
+    *kk_out = kk;
+}
+
 AIM_INTERNAL void aim_eval_density_point_buf(
     const aim_wfn *wfn,
     const double *xyz,
@@ -20386,8 +21472,15 @@ AIM_INTERNAL void aim_eval_density_point_buf(
     double rho = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
     double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
     double g_kin = 0.0, k_kin = 0.0;
-    if (n_no_act > 0) {
-        (void)aim_eval_ao_jet(wfn, xyz, ao_order, ao_scratch);
+    const int london = n_no_act > 0 && aim_wfn_london_active(wfn);
+    if (london) {
+        double lg[3], lh[6];
+        aim_eval_density_point_london(wfn, xyz, ao_order, n_no_act, need_hess, need_gkin, need_kkin, ao_scratch,
+                                      &rho, lg, lh, &g_kin, &k_kin);
+        gx = lg[0]; gy = lg[1]; gz = lg[2];
+        hxx = lh[0]; hxy = lh[1]; hxz = lh[2]; hyy = lh[3]; hyz = lh[4]; hzz = lh[5];
+    } else if (n_no_act > 0) {
+        (void)aim_eval_ao_jet_raw(wfn, xyz, ao_order, ao_scratch);
         double *ao_lap = ao_scratch + 4u * (size_t)nao;
         if (need_second && !need_hess) {
             const double *ao_yy = ao_scratch + 7u * (size_t)nao;
@@ -20642,6 +21735,7 @@ int32_t aim_eval_density_batch(
         return AIM_ERR_ARG;
     }
     if (n_pts == 0) return AIM_OK;
+    if (aim_wfn_london_active(wfn) && aim_wfn_london_supported(wfn, NULL, 0) != AIM_OK) return AIM_ERR_UNSUPPORTED;
     unsigned char *failed = aim_batch_failed_new(n_pts);
     if (!failed) return AIM_ERR_NOMEM;
     aim_dens_job jb = {
@@ -20771,9 +21865,23 @@ static int32_t aim_density_jet_eval(const aim_wfn *wfn, const double *xyz, int o
     double *psi = R + nc, *del = R + 2 * nc, *eta = R + 3 * nc;
     double *binom = use_stack ? b_st : (dbuf + 4u * (size_t)nc);
 
-    int32_t rc = aim_eval_ao_jet(wfn, xyz, order, v);
+    /* London orbitals: the basis functions are complex (their real and imaginary parts, a_re and a_im, with the bounds ba
+     * and the estimates ea of the rounding error of each), so each orbital has a real and an imaginary part in place of
+     * its real and imaginary coefficients */
+    const int london = aim_wfn_london_active(wfn);
+    double *lbuf = london ? (double *)malloc(4u * m * sizeof(double)) : NULL;
+    if (london && !lbuf) {
+        free(ibuf);
+        free(dbuf);
+        return AIM_ERR_NOMEM;
+    }
+    double *a_re = lbuf, *a_im = lbuf ? lbuf + m : NULL, *ba = lbuf ? lbuf + 2u * m : NULL, *ea = lbuf ? lbuf + 3u * m : NULL;
+    int32_t rc = london ? aim_eval_ao_jet_raw(wfn, xyz, order, v) : aim_eval_ao_jet(wfn, xyz, order, v);
     if (rc == AIM_OK) rc = aim_ao_jet_rounding(wfn, xyz, order, bv, ev);
+    if (rc == AIM_OK && london) rc = aim_london_apply_jets(wfn, xyz, order, v, a_re, a_im);
+    if (rc == AIM_OK && london) rc = aim_london_jet_bounds(wfn, xyz, order, v, bv, ev, ba, ea);
     if (rc != AIM_OK) {
+        free(lbuf);
         free(ibuf);
         free(dbuf);
         return rc;
@@ -20802,18 +21910,40 @@ static int32_t aim_density_jet_eval(const aim_wfn *wfn, const double *xyz, int o
     for (int32_t i = 0; i < wfn->n_no; ++i) {
         double occ = wfn->no_occ[i];
         if (occ == 0.0) continue; /* as the density batch skips them: only an occupation of exactly zero */
-        for (int comp = 0; comp < (wfn->mo_C_im ? 2 : 1); ++comp) {
-            const double *ci = (comp == 0 ? wfn->no_C : wfn->mo_C_im) + (size_t)i * (size_t)nao;
+        for (int comp = 0; comp < ((london || wfn->mo_C_im) ? 2 : 1); ++comp) {
+            const double *ci = london ? NULL : (comp == 0 ? wfn->no_C : wfn->mo_C_im) + (size_t)i * (size_t)nao;
             /* the orbital's derivatives, and the errors of each from the basis functions and from the contraction */
             for (int k = 0; k < nc; ++k) {
                 double p = 0.0, rnd = 0.0, eb = 0.0, es = 0.0;
-                for (int32_t mu = 0; mu < nao; ++mu) {
-                    size_t j = (size_t)k * (size_t)nao + (size_t)mu;
-                    double t = ci[mu] * v[j];
-                    p += t;
-                    rnd += fabs(t) + fabs(p);
-                    eb += fabs(ci[mu]) * bv[j];
-                    es += fabs(ci[mu]) * ev[j];
+                if (london) {
+                    /* comp 0 the real part of psi, (Cr + i Ci)(A_re + i A_im): Cr A_re - Ci A_im; comp 1 the imaginary
+                     * part: Cr A_im + Ci A_re. Both parts carry the bound of a basis function's part. */
+                    const double *cr = wfn->no_C + (size_t)i * (size_t)nao;
+                    const double *cm = wfn->mo_C_im ? wfn->mo_C_im + (size_t)i * (size_t)nao : NULL;
+                    for (int32_t mu = 0; mu < nao; ++mu) {
+                        size_t j = (size_t)k * (size_t)nao + (size_t)mu;
+                        double t = cr[mu] * (comp == 0 ? a_re[j] : a_im[j]);
+                        p += t;
+                        rnd += fabs(t) + fabs(p);
+                        double cab = fabs(cr[mu]);
+                        if (cm) {
+                            t = (comp == 0 ? -cm[mu] * a_im[j] : cm[mu] * a_re[j]);
+                            p += t;
+                            rnd += fabs(t) + fabs(p);
+                            cab += fabs(cm[mu]);
+                        }
+                        eb += cab * ba[j];
+                        es += cab * ea[j];
+                    }
+                } else {
+                    for (int32_t mu = 0; mu < nao; ++mu) {
+                        size_t j = (size_t)k * (size_t)nao + (size_t)mu;
+                        double t = ci[mu] * v[j];
+                        p += t;
+                        rnd += fabs(t) + fabs(p);
+                        eb += fabs(ci[mu]) * bv[j];
+                        es += fabs(ci[mu]) * ev[j];
+                    }
                 }
                 psi[k] = p;
                 del[k] = eb + AIM_JET_UNIT_ROUNDOFF * rnd;
@@ -20870,6 +22000,7 @@ static int32_t aim_density_jet_eval(const aim_wfn *wfn, const double *xyz, int o
     D[0] = rho;
     if (order >= 1) { D[1] = g[0]; D[2] = g[1]; D[3] = g[2]; }
     if (order >= 2) { D[4] = H[0]; D[5] = H[1]; D[6] = H[2]; D[7] = H[4]; D[8] = H[5]; D[9] = H[8]; }
+    free(lbuf);
     free(ibuf);
     free(dbuf);
     return AIM_OK;
@@ -20944,6 +22075,7 @@ AIM_INTERNAL int32_t aim_eval_density_jet_with_len(const aim_wfn *wfn, const dou
         !aim_all_finite(xyz, 3) || !(jet_length_bohr > 0.0) || !isfinite(jet_length_bohr)) {
         return AIM_ERR_ARG;
     }
+    if (aim_wfn_london_active(wfn) && aim_wfn_london_supported(wfn, NULL, 0) != AIM_OK) return AIM_ERR_UNSUPPORTED;
     const int judge_order = (deriv_order <= AIM_AO_JET_STACK_ORDER)
         ? AIM_AO_JET_STACK_ORDER
         : ((deriv_order + 4 <= AIM_AO_JET_MAX_ORDER) ? (deriv_order + 4) : AIM_AO_JET_MAX_ORDER);
@@ -21158,6 +22290,57 @@ AIM_INTERNAL void aim_spline1d_eval(
     if (d2_out) *d2_out = 2.0 * q[2] + 6.0 * q[3] * h;
 }
 
+/* rho, grad rho, the paramagnetic probability current j_p = sum n Im(psi* grad psi) and its divergence
+ * sum n Im(psi* lap psi) of London orbitals (the phased basis functions of aim_london_apply_jets), at xyz. */
+static int aim_eval_current_point_london(const aim_wfn *wfn, const double xyz[3], double *ao_scratch, double *rho_out,
+                                         double g_out[3], double jp_out[3], double *div_jp_out)
+{
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao;
+    double cstack[2u * 10u * 128u];
+    double *cbuf = cstack;
+    if (un > 128u) cbuf = (double *)malloc(2u * 10u * un * sizeof(double));
+    if (!cbuf) return AIM_ERR_NOMEM;
+    int32_t rc = aim_eval_ao_jet_raw(wfn, xyz, 2, ao_scratch);
+    if (rc == AIM_OK) rc = aim_london_apply_jets(wfn, xyz, 2, ao_scratch, cbuf, cbuf + 10u * un);
+    if (rc != AIM_OK) {
+        if (cbuf != cstack) free(cbuf);
+        return rc;
+    }
+    const double *a_re = cbuf, *a_im = cbuf + 10u * un;
+    enum { AIM_LONDON_CUR_BATCH = 32 };
+    double vr[AIM_LONDON_CUR_BATCH], vi[AIM_LONDON_CUR_BATCH];
+    double gr[3 * AIM_LONDON_CUR_BATCH], gi[3 * AIM_LONDON_CUR_BATCH];
+    double hr[6 * AIM_LONDON_CUR_BATCH], hi[6 * AIM_LONDON_CUR_BATCH];
+    double rho = 0.0, g[3] = {0.0, 0.0, 0.0}, jp[3] = {0.0, 0.0, 0.0}, div_jp = 0.0;
+    for (int32_t first = 0; first < wfn->n_no; first += AIM_LONDON_CUR_BATCH) {
+        int32_t count = wfn->n_no - first;
+        if (count > AIM_LONDON_CUR_BATCH) count = AIM_LONDON_CUR_BATCH;
+        const double *cr = wfn->no_C + (size_t)first * un;
+        const double *ci = wfn->mo_C_im ? wfn->mo_C_im + (size_t)first * un : NULL;
+        aim_london_contract_mo_batch(count, nao, 1, cr, ci, a_re, a_im, vr, vi);
+        aim_london_contract_mo_batch(count, nao, 3, cr, ci, a_re + un, a_im + un, gr, gi);
+        aim_london_contract_mo_batch(count, nao, 6, cr, ci, a_re + 4u * un, a_im + 4u * un, hr, hi);
+        for (int32_t i = 0; i < count; ++i) {
+            const double occ = wfn->no_occ[first + i];
+            if (occ == 0.0) continue;
+            rho += occ * (vr[i] * vr[i] + vi[i] * vi[i]);
+            for (int q = 0; q < 3; ++q) {
+                g[q] += 2.0 * occ * (vr[i] * gr[3 * i + q] + vi[i] * gi[3 * i + q]);
+                jp[q] += occ * (vr[i] * gi[3 * i + q] - vi[i] * gr[3 * i + q]);
+            }
+            const double lap_r = hr[6 * i] + hr[6 * i + 3] + hr[6 * i + 5];
+            const double lap_i = hi[6 * i] + hi[6 * i + 3] + hi[6 * i + 5];
+            div_jp += occ * (vr[i] * lap_i - vi[i] * lap_r);
+        }
+    }
+    if (cbuf != cstack) free(cbuf);
+    *rho_out = rho;
+    for (int q = 0; q < 3; ++q) { g_out[q] = g[q]; jp_out[q] = jp[q]; }
+    *div_jp_out = div_jp;
+    return AIM_OK;
+}
+
 AIM_INTERNAL int32_t aim_eval_wfn_current_point(
     const aim_wfn *wfn,
     double time_au,
@@ -21171,6 +22354,25 @@ AIM_INTERNAL int32_t aim_eval_wfn_current_point(
     if (!wfn || !xyz || !ao_scratch) return AIM_ERR_ARG;
     const int32_t nao = wfn->nao;
     double rho = 0.0, g[3] = {0.0, 0.0, 0.0}, jp[3] = {0.0, 0.0, 0.0}, div_jp = 0.0;
+    if (aim_wfn_london_active(wfn) && nao > 0 && wfn->n_no > 0 && wfn->no_C && wfn->no_occ) {
+        /* London orbitals in the field B: the probability current of the mechanical momentum, j = j_p + rho A with
+         * A = (1/2) B x (r - O) in hartree atomic units (the phases and the vector potential share one gauge, so j does
+         * not depend on O), and div j = div j_p + A . grad rho since div A = 0. */
+        if (aim_wfn_london_supported(wfn, NULL, 0) != AIM_OK) return AIM_ERR_UNSUPPORTED;
+        int32_t rc = aim_eval_current_point_london(wfn, xyz, ao_scratch, &rho, g, jp, &div_jp);
+        if (rc != AIM_OK) return rc;
+        double a_vec[3];
+        aim_london_vector_potential(wfn, xyz, a_vec);
+        for (int k = 0; k < 3; ++k) {
+            jp[k] += a_vec[k] * rho;
+            div_jp += a_vec[k] * g[k];
+        }
+        if (rho_out) *rho_out = rho;
+        if (grad_out) { grad_out[0] = g[0]; grad_out[1] = g[1]; grad_out[2] = g[2]; }
+        if (current_out) { current_out[0] = jp[0]; current_out[1] = jp[1]; current_out[2] = jp[2]; }
+        if (div_current_out) *div_current_out = div_jp;
+        return AIM_OK;
+    }
     if (wfn->mo_C_im && nao > 0 && wfn->n_no > 0 && wfn->no_C && wfn->no_occ) {
         int32_t rc = aim_eval_ao_jet(wfn, xyz, 2, ao_scratch);
         if (rc != AIM_OK) return rc;
@@ -21529,6 +22731,20 @@ AIM_INTERNAL void aim_eval_maxwell_point(
     double *E_e_p,
     double *u_bie_p)
 {
+    if (wfn->ks_defined && wfn->ks_xc_only) {
+        /* the view of aim_ks_basin_xc_energies: the energy density of the channel is the semilocal one alone, and the fields
+         * of its other outputs are not part of it */
+        if (phi_e_p) *phi_e_p = 0.0;
+        if (E_e_p) E_e_p[0] = E_e_p[1] = E_e_p[2] = 0.0;
+        if (phi_tot_p) *phi_tot_p = 0.0;
+        if (E_tot_p) E_tot_p[0] = E_tot_p[1] = E_tot_p[2] = 0.0;
+        if (u_bie_p) {
+            double e_only = NAN;
+            if (aim_ks_energy_density_point(wfn, pt, &e_only) != AIM_OK) e_only = NAN;
+            *u_bie_p = e_only;
+        }
+        return;
+    }
     int32_t n_tot = 1 + wfn->n_xc_modes;
     const int need_potential = (phi_tot_p != NULL || phi_e_p != NULL);
     aim_eval_hermite_potentials_core(wfn, pt, 1, need_potential, mode_scratch);
@@ -21585,6 +22801,13 @@ AIM_INTERNAL void aim_eval_maxwell_point(
             u_xc += wfn->xc_lambdas[im] * (exm * exm + eym * eym + ezm * ezm);
         }
         *u_bie_p = (u_cl + u_xc) / AIM_MAXWELL_ENERGY_DIV;
+        if (wfn->ks_defined) {
+            /* a Kohn-Sham model: the semilocal exchange-correlation energy density of the orbitals sits where it is
+             * (CONVENTIONS.md 4.11.14); the exact-exchange part is the weight of the modes above */
+            double e_xc = NAN;
+            if (aim_ks_energy_density_point(wfn, pt, &e_xc) != AIM_OK) e_xc = NAN;
+            *u_bie_p = wfn->ks_xc_only ? e_xc : *u_bie_p + e_xc;
+        }
     } else if (u_bie_p) {
         *u_bie_p = 0.0;
     }
@@ -21616,6 +22839,17 @@ AIM_INTERNAL int32_t aim_eval_maxwell_bie_energy_point(
     }
     for (int32_t im = 0; im < wfn->n_xc_modes; ++im) {
         if (!isfinite(wfn->xc_lambdas[im])) return AIM_ERR_ARG;
+    }
+
+    if (wfn->ks_defined && wfn->ks_xc_only) {
+        /* the view of aim_ks_basin_xc_energies: the energy density of the channel is the semilocal one alone, so the
+         * field is not evaluated */
+        double e_only = NAN;
+        const int32_t orc = aim_ks_energy_density_point(wfn, pt, &e_only);
+        if (orc != AIM_OK) return orc;
+        if (!isfinite(e_only)) return AIM_ERR_RANGE;
+        *u_bie_out = e_only;
+        return AIM_OK;
     }
 
     const int32_t rc = aim_eval_hermite_potentials_core(wfn, pt, 1, 0, mode_scratch);
@@ -21667,7 +22901,13 @@ AIM_INTERNAL int32_t aim_eval_maxwell_bie_energy_point(
         const double exm = ex_loc[1 + im], eym = ey_loc[1 + im], ezm = ez_loc[1 + im];
         u_xc += wfn->xc_lambdas[im] * (exm * exm + eym * eym + ezm * ezm);
     }
-    const double value = (u_cl + u_xc) / AIM_MAXWELL_ENERGY_DIV;
+    double value = (u_cl + u_xc) / AIM_MAXWELL_ENERGY_DIV;
+    if (wfn->ks_defined) {
+        double e_xc = NAN;
+        const int32_t xrc = aim_ks_energy_density_point(wfn, pt, &e_xc);
+        if (xrc != AIM_OK) return xrc;
+        value += e_xc; /* the semilocal exchange-correlation energy density of a Kohn-Sham model (CONVENTIONS.md 4.11.14) */
+    }
     if (!isfinite(value)) return AIM_ERR_RANGE;
     *u_bie_out = value;
     return AIM_OK;
@@ -22263,6 +23503,12 @@ int32_t aim_eval_maxwell_fields_batch(
         if (wfn->pair_unavailable) return AIM_ERR_UNSUPPORTED;
     }
     if (n_pts == 0) return AIM_OK;
+    /* the Hermite tables of the density are those of real Gaussian pair products; the density of London orbitals is not */
+    if (aim_wfn_london_active(wfn)) {
+        aim_error_detail_set("London (GIAO) orbitals in a magnetic field: the Maxwell fields of the density are built from "
+                             "real Gaussian pair products and are not evaluated");
+        return AIM_ERR_UNSUPPORTED;
+    }
     unsigned char *failed = aim_batch_failed_new(n_pts);
     if (!failed) return AIM_ERR_NOMEM;
     aim_maxwell_job jb;
@@ -22284,6 +23530,460 @@ int32_t aim_eval_maxwell_fields_batch(
 
 
 /* ==================== END src/aim_jet_maxwell.c ==================== */
+
+/* ==================== BEGIN src/aim_london.c ==================== */
+/*
+ * aim_london.c -- London (GIAO) orbitals in a uniform magnetic field (CONVENTIONS.md Section 4.12)
+ *
+ * A basis function of a state with the London flag and a nonzero field B is g(r) exp(i k . r), g the Gaussian
+ * primitive on the centre R, k = -(1/2) B x (R - O) (O: <Field Gauge Origin>, the origin of the frame without one). This
+ * module holds what the evaluators of the density share: the test of a state, the phases, the complex jets of the basis
+ * functions, the vector potential A(r) = (1/2) B x (r - O) of the kinetic energy of the mechanical momentum, and the
+ * analytic overlap of the phased functions, with which the electron count and the orthonormality of a state are checked.
+ *
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+
+/* the gauge origin O of the phases and of the vector potential */
+static void aim_london_origin(const aim_wfn *wfn, double o[3])
+{
+    for (int a = 0; a < 3; ++a) o[a] = wfn->em_has_gauge_origin ? wfn->em_gauge_origin[a] : 0.0;
+}
+
+/* k = -(1/2) B x (R - O) of a function on the centre c */
+static void aim_london_wavevector(const aim_wfn *wfn, const double o[3], const double *c, double k[3])
+{
+    const double dx = c[0] - o[0], dy = c[1] - o[1], dz = c[2] - o[2];
+    const double *b = wfn->ext_bfield;
+    k[0] = -0.5 * (b[1] * dz - b[2] * dy);
+    k[1] = -0.5 * (b[2] * dx - b[0] * dz);
+    k[2] = -0.5 * (b[0] * dy - b[1] * dx);
+}
+
+AIM_INTERNAL void aim_london_vector_potential(const aim_wfn *wfn, const double xyz[3], double a[3])
+{
+    double o[3];
+    aim_london_origin(wfn, o);
+    const double dx = xyz[0] - o[0], dy = xyz[1] - o[1], dz = xyz[2] - o[2];
+    const double *b = wfn->ext_bfield;
+    a[0] = 0.5 * (b[1] * dz - b[2] * dy);
+    a[1] = 0.5 * (b[2] * dx - b[0] * dz);
+    a[2] = 0.5 * (b[0] * dy - b[1] * dx);
+}
+
+/* the centre of basis function mu (its first term's), the gauge origin for one without terms (no phase, no value) */
+static const double *aim_london_centre(const aim_wfn *wfn, int32_t mu, const double *origin)
+{
+    const int32_t t0 = wfn->ao_term_off[mu];
+    return t0 < wfn->ao_term_off[mu + 1] ? wfn->terms[t0].center : origin;
+}
+
+static void aim_london_why(char *why, size_t cap, const char *text)
+{
+    if (why && cap > 0) (void)snprintf(why, cap, "%s", text);
+}
+
+AIM_INTERNAL int32_t aim_wfn_london_supported(const aim_wfn *wfn, char *why, size_t why_cap)
+{
+    if (why && why_cap > 0) why[0] = '\0';
+    if (!wfn) return AIM_ERR_ARG;
+    if (!aim_wfn_london_active(wfn)) return AIM_OK;
+    if (!aim_all_finite(wfn->ext_bfield, 3) || !aim_all_finite(wfn->em_gauge_origin, 3)) {
+        aim_london_why(why, why_cap, "the field or the gauge origin is not finite");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    if (wfn->n_edf > 0) {
+        aim_london_why(why, why_cap, "an effective-core density has no phase factors");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    if (wfn->em_has_vec_potential || wfn->em_n_pulse_modes > 0) {
+        aim_london_why(why, why_cap, "an explicit vector potential or a pulse changes the gauge that the phases belong to");
+        return AIM_ERR_UNSUPPORTED;
+    }
+    if (wfn->nao <= 0 || !wfn->ao_term_off || !wfn->terms) return AIM_ERR_ARG;
+    for (int32_t mu = 0; mu < wfn->nao; ++mu) {
+        const int32_t t0 = wfn->ao_term_off[mu], t1 = wfn->ao_term_off[mu + 1];
+        for (int32_t it = t0 + 1; it < t1; ++it) {
+            for (int a = 0; a < 3; ++a) {
+                if (fabs(wfn->terms[it].center[a] - wfn->terms[t0].center[a]) > 1e-10) {
+                    aim_london_why(why, why_cap, "a basis function has terms on more than one centre");
+                    return AIM_ERR_UNSUPPORTED;
+                }
+            }
+        }
+    }
+    return AIM_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Complex jets of the basis functions
+ * ------------------------------------------------------------------------- */
+
+/* d^a (g P) of one function for every component a to order, P = exp(i phi): the terms of the Leibniz sum
+ * C(a, b) (i k)^(a - b) d^b g, with i^n by n mod 4, are collected before P is applied. g_j(c) = g_in[c * stride]. The
+ * binomial table binom is (order + 1)^2 doubles. */
+static void aim_london_leibniz(int32_t order, const double k[3], const double *g_in, size_t stride, const double *binom,
+                               double c, double s, double *out_re, double *out_im, size_t out_stride)
+{
+    const size_t bs = (size_t)order + 1u;
+    double kp[3][AIM_AO_JET_MAX_ORDER + 1];
+    for (int ax = 0; ax < 3; ++ax) {
+        kp[ax][0] = 1.0;
+        for (int32_t n = 1; n <= order; ++n) kp[ax][n] = kp[ax][n - 1] * k[ax];
+    }
+    int32_t comp = 0;
+    for (int32_t n = 0; n <= order; ++n) {
+        for (int32_t lx = n; lx >= 0; --lx) {
+            for (int32_t ly = n - lx; ly >= 0; --ly, ++comp) {
+                const int32_t lz = n - lx - ly;
+                double vr = 0.0, vi = 0.0;
+                for (int32_t p = 0; p <= lx; ++p) {
+                    for (int32_t q = 0; q <= ly; ++q) {
+                        for (int32_t r = 0; r <= lz; ++r) {
+                            const int32_t m = (lx - p) + (ly - q) + (lz - r);
+                            const double w = binom[(size_t)lx * bs + (size_t)p] * binom[(size_t)ly * bs + (size_t)q] *
+                                             binom[(size_t)lz * bs + (size_t)r] * kp[0][lx - p] * kp[1][ly - q] *
+                                             kp[2][lz - r] * g_in[(size_t)AIM_AO_JET_INDEX(p, q, r) * stride];
+                            switch (m & 3) {
+                            case 0: vr += w; break;
+                            case 1: vi += w; break;
+                            case 2: vr -= w; break;
+                            default: vi -= w; break;
+                            }
+                        }
+                    }
+                }
+                out_re[(size_t)comp * out_stride] = vr * c - vi * s;
+                out_im[(size_t)comp * out_stride] = vr * s + vi * c;
+            }
+        }
+    }
+}
+
+AIM_INTERNAL int32_t aim_london_apply_jets(const aim_wfn *wfn, const double xyz[3], int32_t order, const double *ao,
+                              double *ao_re, double *ao_im)
+{
+    if (!wfn || !xyz || !ao || !ao_re || !ao_im || order < 0 || order > AIM_AO_JET_MAX_ORDER) return AIM_ERR_ARG;
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao;
+    double o[3];
+    aim_london_origin(wfn, o);
+
+    double *binom = NULL;
+    if (order > 2) {
+        const size_t bs = (size_t)order + 1u;
+        binom = (double *)malloc(bs * bs * sizeof(double));
+        if (!binom) return AIM_ERR_NOMEM;
+        for (size_t i = 0; i < bs; ++i) {
+            for (size_t j = 0; j < bs; ++j) binom[i * bs + j] = 0.0;
+            binom[i * bs] = 1.0;
+            for (size_t j = 1; j <= i; ++j) binom[i * bs + j] = binom[(i - 1) * bs + (j - 1)] + (j < i ? binom[(i - 1) * bs + j] : 0.0);
+        }
+    }
+
+    double k_prev[3] = {NAN, NAN, NAN}, c = 1.0, s = 0.0;
+    for (int32_t mu = 0; mu < nao; ++mu) {
+        double k[3];
+        aim_london_wavevector(wfn, o, aim_london_centre(wfn, mu, o), k);
+        if (k[0] != k_prev[0] || k[1] != k_prev[1] || k[2] != k_prev[2]) {
+            const double phi = k[0] * xyz[0] + k[1] * xyz[1] + k[2] * xyz[2];
+            c = cos(phi);
+            s = sin(phi);
+            k_prev[0] = k[0]; k_prev[1] = k[1]; k_prev[2] = k[2];
+        }
+        const double g = ao[mu];
+        if (order <= 2) {
+            ao_re[mu] = g * c;
+            ao_im[mu] = g * s;
+            if (order >= 1) {
+                for (int a = 0; a < 3; ++a) {
+                    const double ga = ao[(size_t)(1 + a) * un + (size_t)mu];
+                    const double vi = k[a] * g;
+                    ao_re[(size_t)(1 + a) * un + (size_t)mu] = ga * c - vi * s;
+                    ao_im[(size_t)(1 + a) * un + (size_t)mu] = ga * s + vi * c;
+                }
+            }
+            if (order >= 2) {
+                static const int ia[6] = {0, 0, 0, 1, 1, 2};
+                static const int ib[6] = {0, 1, 2, 1, 2, 2};
+                for (int m = 0; m < 6; ++m) {
+                    const int a = ia[m], b = ib[m];
+                    const double gab = ao[(size_t)(4 + m) * un + (size_t)mu];
+                    const double vr = gab - k[a] * k[b] * g;
+                    const double vi = k[a] * ao[(size_t)(1 + b) * un + (size_t)mu] +
+                                      k[b] * ao[(size_t)(1 + a) * un + (size_t)mu];
+                    ao_re[(size_t)(4 + m) * un + (size_t)mu] = vr * c - vi * s;
+                    ao_im[(size_t)(4 + m) * un + (size_t)mu] = vr * s + vi * c;
+                }
+            }
+        } else {
+            aim_london_leibniz(order, k, ao + mu, un, binom, c, s, ao_re + mu, ao_im + mu, un);
+        }
+    }
+    free(binom);
+    return AIM_OK;
+}
+
+AIM_INTERNAL int32_t aim_london_jet_bounds(const aim_wfn *wfn, const double xyz[3], int32_t order, const double *g, const double *bv,
+                              const double *ev, double *ba, double *ea)
+{
+    if (!wfn || !xyz || !g || !bv || !ev || !ba || !ea || order < 0 || order > AIM_AO_JET_MAX_ORDER) return AIM_ERR_ARG;
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao, bs = (size_t)order + 1u;
+    const double u = 0.5 * DBL_EPSILON;
+    double *binom = (double *)malloc(bs * bs * sizeof(double));
+    if (!binom) return AIM_ERR_NOMEM;
+    for (size_t i = 0; i < bs; ++i) {
+        for (size_t j = 0; j < bs; ++j) binom[i * bs + j] = 0.0;
+        binom[i * bs] = 1.0;
+        for (size_t j = 1; j <= i; ++j) binom[i * bs + j] = binom[(i - 1) * bs + (j - 1)] + (j < i ? binom[(i - 1) * bs + j] : 0.0);
+    }
+    double o[3];
+    aim_london_origin(wfn, o);
+    for (int32_t mu = 0; mu < nao; ++mu) {
+        double k[3];
+        aim_london_wavevector(wfn, o, aim_london_centre(wfn, mu, o), k);
+        const double phi = fabs(k[0] * xyz[0]) + fabs(k[1] * xyz[1]) + fabs(k[2] * xyz[2]);
+        double kp[3][AIM_AO_JET_MAX_ORDER + 1];
+        for (int ax = 0; ax < 3; ++ax) {
+            kp[ax][0] = 1.0;
+            for (int32_t n = 1; n <= order; ++n) kp[ax][n] = kp[ax][n - 1] * fabs(k[ax]);
+        }
+        int32_t comp = 0;
+        for (int32_t n = 0; n <= order; ++n) {
+            for (int32_t lx = n; lx >= 0; --lx) {
+                for (int32_t ly = n - lx; ly >= 0; --ly, ++comp) {
+                    const int32_t lz = n - lx - ly;
+                    double m = 0.0, b = 0.0, e = 0.0;
+                    for (int32_t p = 0; p <= lx; ++p) {
+                        for (int32_t q = 0; q <= ly; ++q) {
+                            for (int32_t r = 0; r <= lz; ++r) {
+                                const double w = binom[(size_t)lx * bs + (size_t)p] * binom[(size_t)ly * bs + (size_t)q] *
+                                                 binom[(size_t)lz * bs + (size_t)r] * kp[0][lx - p] * kp[1][ly - q] *
+                                                 kp[2][lz - r];
+                                const size_t j = (size_t)AIM_AO_JET_INDEX(p, q, r) * un + (size_t)mu;
+                                m += w * fabs(g[j]);
+                                b += w * bv[j];
+                                e += w * ev[j];
+                            }
+                        }
+                    }
+                    const double nt = (double)((lx + 1) * (ly + 1) * (lz + 1));
+                    const size_t j = (size_t)comp * un + (size_t)mu;
+                    ba[j] = b + u * m * (nt + 12.0 + 8.0 * phi);
+                    ea[j] = e + u * m * (2.0 + phi);
+                }
+            }
+        }
+    }
+    free(binom);
+    return AIM_OK;
+}
+
+AIM_INTERNAL void aim_london_contract_mo_batch(int32_t count, int32_t nao, int32_t n_comp, const double *cr, const double *ci,
+                                  const double *a_re, const double *a_im, double *out_re, double *out_im)
+{
+    double t[32 * 10];
+    const int32_t n = count * n_comp;
+    aim_density_contract_mo_batch(count, nao, n_comp, cr, a_re, out_re);
+    aim_density_contract_mo_batch(count, nao, n_comp, cr, a_im, out_im);
+    if (ci) {
+        aim_density_contract_mo_batch(count, nao, n_comp, ci, a_im, t);
+        for (int32_t q = 0; q < n; ++q) out_re[q] -= t[q];
+        aim_density_contract_mo_batch(count, nao, n_comp, ci, a_re, t);
+        for (int32_t q = 0; q < n; ++q) out_im[q] += t[q];
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * The overlap of the phased functions
+ * ------------------------------------------------------------------------- */
+
+/* One axis of the integral of a product of two Cartesian primitives with a plane wave:
+ *   int (x - A)^i (x - B)^j exp(-a (x - A)^2 - b (x - B)^2) exp(i q x) dx
+ *     = sqrt(pi / p) exp(-q^2 / (4 p)) exp(i q P) sum_t E_t^{ij} (i q)^t,   p = a + b, P = (a A + b B) / p,
+ * E_t^{ij} the McMurchie-Davidson coefficients of the product in Hermite Gaussians (E_0^{00} = exp(-a b (A - B)^2 / p)):
+ * the Hermite function of order t integrates to (i q)^t times the Gaussian, since P enters only through exp(i q P). The
+ * table e holds E^{ij}_t at ((i * (lj + 1) + j) * (li + lj + 1) + t). */
+static void aim_london_axis(int32_t li, int32_t lj, double a, double b, double xa, double xb, double q, double *e,
+                            double *re, double *im)
+{
+    const double p = a + b;
+    const double xab = xa - xb;
+    const double xpa = -b * xab / p, xpb = a * xab / p;
+    const double inv2p = 0.5 / p;
+    const size_t nt = (size_t)(li + lj + 1);
+#define AIM_LONDON_E(i, j, t) e[(((size_t)(i) * (size_t)(lj + 1) + (size_t)(j)) * nt) + (size_t)(t)]
+    for (int32_t i = 0; i <= li; ++i)
+        for (int32_t j = 0; j <= lj; ++j)
+            for (size_t t = 0; t < nt; ++t) AIM_LONDON_E(i, j, t) = 0.0;
+    AIM_LONDON_E(0, 0, 0) = exp(-a * b * xab * xab / p);
+    for (int32_t i = 0; i < li; ++i) {
+        for (int32_t t = 0; t <= i + 1; ++t) {
+            double v = 0.0;
+            if (t <= i) v += xpa * AIM_LONDON_E(i, 0, t);
+            if (t > 0) v += inv2p * AIM_LONDON_E(i, 0, t - 1);
+            if (t + 1 <= i) v += (double)(t + 1) * AIM_LONDON_E(i, 0, t + 1);
+            AIM_LONDON_E(i + 1, 0, t) = v;
+        }
+    }
+    for (int32_t i = 0; i <= li; ++i) {
+        for (int32_t j = 0; j < lj; ++j) {
+            for (int32_t t = 0; t <= i + j + 1; ++t) {
+                double v = 0.0;
+                if (t <= i + j) v += xpb * AIM_LONDON_E(i, j, t);
+                if (t > 0) v += inv2p * AIM_LONDON_E(i, j, t - 1);
+                if (t + 1 <= i + j) v += (double)(t + 1) * AIM_LONDON_E(i, j, t + 1);
+                AIM_LONDON_E(i, j + 1, t) = v;
+            }
+        }
+    }
+    double sr = 0.0, si = 0.0, pr = 1.0, pi = 0.0; /* (i q)^t */
+    for (int32_t t = 0; t <= li + lj; ++t) {
+        const double et = AIM_LONDON_E(li, lj, t);
+        sr += et * pr;
+        si += et * pi;
+        const double nr = -q * pi, ni = q * pr;
+        pr = nr;
+        pi = ni;
+    }
+#undef AIM_LONDON_E
+    const double pref = sqrt(AIM_PI / p) * exp(-q * q / (4.0 * p));
+    const double ph = q * (a * xa + b * xb) / p;
+    const double c = cos(ph), s = sin(ph);
+    *re = pref * (sr * c - si * s);
+    *im = pref * (sr * s + si * c);
+}
+
+AIM_INTERNAL int32_t aim_london_overlap(const aim_wfn *wfn, double *s_re, double *s_im)
+{
+    if (!wfn || !s_re || !s_im || wfn->nao <= 0 || !wfn->ao_term_off || !wfn->terms) return AIM_ERR_ARG;
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao;
+    int32_t lmax = 0;
+    for (int32_t it = 0; it < wfn->ao_term_off[nao]; ++it) {
+        for (int a = 0; a < 3; ++a) {
+            if (wfn->terms[it].exp_xyz[a] > lmax) lmax = wfn->terms[it].exp_xyz[a];
+        }
+    }
+    if (lmax > AIM_MAX_PRIM_L) return AIM_ERR_UNSUPPORTED;
+    const size_t ntab = (size_t)(lmax + 1) * (size_t)(lmax + 1) * (size_t)(2 * lmax + 1);
+    double *e = (double *)malloc(ntab * sizeof(double));
+    if (!e) return AIM_ERR_NOMEM;
+    double o[3];
+    aim_london_origin(wfn, o);
+    for (int32_t mu = 0; mu < nao; ++mu) {
+        double k_mu[3];
+        aim_london_wavevector(wfn, o, aim_london_centre(wfn, mu, o), k_mu);
+        for (int32_t nu = mu; nu < nao; ++nu) {
+            double k_nu[3];
+            aim_london_wavevector(wfn, o, aim_london_centre(wfn, nu, o), k_nu);
+            const double q[3] = {k_nu[0] - k_mu[0], k_nu[1] - k_mu[1], k_nu[2] - k_mu[2]};
+            double sr = 0.0, si = 0.0;
+            for (int32_t it = wfn->ao_term_off[mu]; it < wfn->ao_term_off[mu + 1]; ++it) {
+                const aim_prim_term *t = &wfn->terms[it];
+                for (int32_t iu = wfn->ao_term_off[nu]; iu < wfn->ao_term_off[nu + 1]; ++iu) {
+                    const aim_prim_term *u = &wfn->terms[iu];
+                    const double rab2 = (t->center[0] - u->center[0]) * (t->center[0] - u->center[0]) +
+                                        (t->center[1] - u->center[1]) * (t->center[1] - u->center[1]) +
+                                        (t->center[2] - u->center[2]) * (t->center[2] - u->center[2]);
+                    if (t->alpha * u->alpha / (t->alpha + u->alpha) * rab2 > 700.0) continue;
+                    double fr[3], fi[3];
+                    for (int ax = 0; ax < 3; ++ax) {
+                        aim_london_axis(t->exp_xyz[ax], u->exp_xyz[ax], t->alpha, u->alpha, t->center[ax], u->center[ax],
+                                        q[ax], e, &fr[ax], &fi[ax]);
+                    }
+                    const double xr = fr[0] * fr[1] - fi[0] * fi[1], xi = fr[0] * fi[1] + fi[0] * fr[1];
+                    const double w = t->weight * u->weight;
+                    sr += w * (xr * fr[2] - xi * fi[2]);
+                    si += w * (xr * fi[2] + xi * fr[2]);
+                }
+            }
+            s_re[(size_t)mu * un + (size_t)nu] = sr;
+            s_im[(size_t)mu * un + (size_t)nu] = si;
+            s_re[(size_t)nu * un + (size_t)mu] = sr;
+            s_im[(size_t)nu * un + (size_t)mu] = -si;
+        }
+    }
+    free(e);
+    return AIM_OK;
+}
+
+/* max |<psi_p|psi_q> - delta_pq| over the orbitals of one spin or of any (alpha and beta orbitals need not be orthogonal),
+ * and the integral sum_p n_p <psi_p|psi_p> of the density, from the London overlap */
+static int32_t aim_london_orbital_overlap(const aim_wfn *wfn, double *max_err_out, double *n_out)
+{
+    const int32_t nao = wfn->nao, nmo = wfn->n_no;
+    const size_t un = (size_t)nao, um = (size_t)nmo;
+    if (nmo <= 0 || !wfn->no_C || !wfn->no_occ) return AIM_ERR_ARG;
+    double *s_re = (double *)malloc(un * un * sizeof(double));
+    double *s_im = (double *)malloc(un * un * sizeof(double));
+    double *t_re = (double *)malloc(um * un * sizeof(double));
+    double *t_im = (double *)malloc(um * un * sizeof(double));
+    double *m_re = (double *)malloc(um * um * sizeof(double));
+    double *m_im = (double *)malloc(um * um * sizeof(double));
+    int32_t rc = (s_re && s_im && t_re && t_im && m_re && m_im) ? AIM_OK : AIM_ERR_NOMEM;
+    if (rc == AIM_OK) rc = aim_london_overlap(wfn, s_re, s_im);
+    const double *cr = wfn->no_C, *ci = wfn->mo_C_im;
+    /* T = conj(C) S: (cr - i ci)(sr + i si) = (cr sr + ci si) + i (cr si - ci sr), and M = T C^T */
+    if (rc == AIM_OK) rc = aim_dgemm(0, 0, nmo, nao, nao, 1.0, cr, s_re, 0.0, t_re);
+    if (rc == AIM_OK) rc = aim_dgemm(0, 0, nmo, nao, nao, 1.0, cr, s_im, 0.0, t_im);
+    if (rc == AIM_OK && ci) rc = aim_dgemm(0, 0, nmo, nao, nao, 1.0, ci, s_im, 1.0, t_re);
+    if (rc == AIM_OK && ci) rc = aim_dgemm(0, 0, nmo, nao, nao, -1.0, ci, s_re, 1.0, t_im);
+    if (rc == AIM_OK) rc = aim_dgemm(0, 1, nmo, nmo, nao, 1.0, t_re, cr, 0.0, m_re);
+    if (rc == AIM_OK) rc = aim_dgemm(0, 1, nmo, nmo, nao, 1.0, t_im, cr, 0.0, m_im);
+    if (rc == AIM_OK && ci) rc = aim_dgemm(0, 1, nmo, nmo, nao, -1.0, t_im, ci, 1.0, m_re);
+    if (rc == AIM_OK && ci) rc = aim_dgemm(0, 1, nmo, nmo, nao, 1.0, t_re, ci, 1.0, m_im);
+    if (rc == AIM_OK) {
+        double n_int = 0.0, max_err = 0.0;
+        for (int32_t p = 0; p < nmo; ++p) {
+            n_int += wfn->no_occ[p] * m_re[(size_t)p * um + (size_t)p];
+            for (int32_t q = 0; q <= p; ++q) {
+                if (wfn->no_spin && wfn->no_spin[p] != AIM_SPIN_ANY && wfn->no_spin[q] != AIM_SPIN_ANY &&
+                    wfn->no_spin[p] != wfn->no_spin[q]) continue;
+                const double err = hypot(m_re[(size_t)p * um + (size_t)q] - (p == q ? 1.0 : 0.0),
+                                         m_im[(size_t)p * um + (size_t)q]);
+                if (!isfinite(err)) { rc = AIM_ERR_RANGE; break; }
+                if (err > max_err) max_err = err;
+            }
+        }
+        if (n_out) *n_out = n_int;
+        if (max_err_out) *max_err_out = max_err;
+    }
+    free(s_re); free(s_im); free(t_re); free(t_im); free(m_re); free(m_im);
+    return rc;
+}
+
+AIM_INTERNAL int32_t aim_wfn_london_refresh(aim_wfn *wfn, double *ortho_err_out)
+{
+    if (!wfn) return AIM_ERR_ARG;
+    if (!aim_wfn_london_active(wfn)) {
+        /* A state that was London and no longer is has an electron count that is that of the phased functions, not of
+         * the field-free ones it now has: unknown, until a loader computes it again. Its pair density stays withheld. */
+        if (strcmp(wfn->pair_unavailable_reason, AIM_LONDON_BIE_CODE) == 0) wfn->norm_known = 0;
+        return AIM_OK;
+    }
+    /* The pair density of these orbitals is not evaluated: the Hermite tables of the pair machinery are those of real
+     * Gaussians, and the exchange of orbitals with phases has none. What was built from the field-free overlap is
+     * dropped, and the reason of this state comes first. */
+    aim_wfn_mark_pair_unavailable(wfn);
+    (void)snprintf(wfn->pair_unavailable_reason, sizeof(wfn->pair_unavailable_reason), "%s", AIM_LONDON_BIE_CODE);
+    wfn->norm_known = 0;
+    if (aim_wfn_london_supported(wfn, NULL, 0) != AIM_OK) return AIM_OK;
+    double max_err = NAN, n_int = NAN;
+    const int32_t rc = aim_london_orbital_overlap(wfn, &max_err, &n_int);
+    if (rc == AIM_OK && isfinite(n_int)) {
+        wfn->norm_n = n_int;
+        wfn->norm_nelec = wfn->nelec;
+        wfn->norm_known = 1;
+    }
+    if (ortho_err_out && rc == AIM_OK) *ortho_err_out = max_err;
+    return (rc == AIM_ERR_NOMEM) ? rc : AIM_OK;
+}
+
+/* ==================== END src/aim_london.c ==================== */
 
 /* ==================== BEGIN src/aim_scalar_tail.c ==================== */
 /*
@@ -23519,7 +25219,42 @@ AIM_INTERNAL int32_t aim_eval_logdensity_ext(
         scratch[3u * (size_t)nao + (size_t)mu] = a3;
     }
     double rho = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-    if (orbital_offsets) {
+    if (aim_wfn_london_active(wfn)) {
+        /* London orbitals: the shifted Gaussian factors in scratch get their phases (the shift is one constant factor of
+         * every function, which the derivative rule d(g exp(i k.r)) = (dg + i k g) exp(i k.r) leaves alone), and the
+         * orbitals psi_s = sum C chi are complex: rho_s = sum n |psi_s|^2, grad rho_s = 2 sum n Re(psi_s* grad psi_s). */
+        const size_t un = (size_t)nao;
+        double cstack[2u * 4u * 128u];
+        double *cbuf = cstack;
+        if (un > 128u) cbuf = (double *)malloc(2u * 4u * un * sizeof(double));
+        if (!cbuf || aim_london_apply_jets(wfn, x, 1, scratch, cbuf, cbuf + 4u * un) != AIM_OK) {
+            if (cbuf && cbuf != cstack) free(cbuf);
+            *ln_rho = NAN;
+            g[0] = g[1] = g[2] = NAN;
+            return 0;
+        }
+        const double *a_re = cbuf, *a_im = cbuf + 4u * un;
+        enum { AIM_BASIN_LONDON_BATCH = 32 };
+        double vr[AIM_BASIN_LONDON_BATCH], vi[AIM_BASIN_LONDON_BATCH];
+        double gr[3 * AIM_BASIN_LONDON_BATCH], gi[3 * AIM_BASIN_LONDON_BATCH];
+        for (int32_t first = 0; first < wfn->n_no; first += AIM_BASIN_LONDON_BATCH) {
+            int32_t count = wfn->n_no - first;
+            if (count > AIM_BASIN_LONDON_BATCH) count = AIM_BASIN_LONDON_BATCH;
+            const double *cr = wfn->no_C + (size_t)first * un;
+            const double *ci = wfn->mo_C_im ? wfn->mo_C_im + (size_t)first * un : NULL;
+            aim_london_contract_mo_batch(count, nao, 1, cr, ci, a_re, a_im, vr, vi);
+            aim_london_contract_mo_batch(count, nao, 3, cr, ci, a_re + un, a_im + un, gr, gi);
+            for (int32_t i = 0; i < count; ++i) {
+                const double occ = wfn->no_occ[first + i];
+                if (occ == 0.0) continue;
+                rho += occ * (vr[i] * vr[i] + vi[i] * vi[i]);
+                gx += 2.0 * occ * (vr[i] * gr[3 * i] + vi[i] * gi[3 * i]);
+                gy += 2.0 * occ * (vr[i] * gr[3 * i + 1] + vi[i] * gi[3 * i + 1]);
+                gz += 2.0 * occ * (vr[i] * gr[3 * i + 2] + vi[i] * gi[3 * i + 2]);
+            }
+        }
+        if (cbuf != cstack) free(cbuf);
+    } else if (orbital_offsets) {
         for (int32_t i = 0; i < wfn->n_no; ++i) {
             double occ = wfn->no_occ[i];
             if (occ == 0.0) continue;
@@ -23811,7 +25546,7 @@ static void aim_wfn_field_detect_ecp_core(aim_wfn_field *u)
 static void aim_wfn_field_pack_orbitals(aim_wfn_field *u)
 {
     const aim_wfn *wfn = u->wfn;
-    if (wfn->mo_C_im) return;
+    if (wfn->mo_C_im || aim_wfn_london_active(wfn)) return;
     size_t total = (size_t)wfn->n_no * (size_t)wfn->nao, count = 0;
     for (size_t k = 0; k < total; ++k) count += wfn->no_C[k] != 0.0;
     if (count > total / 2) return;
@@ -33470,6 +35205,40 @@ static int aim_flow_rodas5p_step(const aim_flow_state *state, const double y[AIM
         fine, coarse, end_derivative, end_rho_out, 4, delta_rho_weighted_out) == AIM_OK;
 }
 
+/* A stream that has come to rest above the density cutoff ends where it stands when the density has a nondegenerate local
+ * minimum there (a cage critical point, signature +3) and the tube of its neighbours has closed. The descent flow converges
+ * to such a minimum from a whole neighbourhood, so a positive measure of the lines of a basin ends there (the inside of
+ * the cage of tetrahedrane: rho = 0.19 at its centre, Hessian eigenvalues 0.1985 three times), and once the regularization
+ * of the speed, |g| + eps rho, takes over the tube closes at the rate tr(H) / (eps rho): the lines of tetrahedrane have
+ * log J (y[3]) = -64 to -76 when their speed falls below 1e-6. With y[3] <= aim_flow_settled_log_j what is left of the tube
+ * integral is bounded by rho exp(y[3]) eps rho / tr(H), which must be below 1e-3 of the tolerance of the line (a shallow
+ * minimum, with a small tr(H), fails that test and stays unresolved). The minimum is read on the
+ * Hessian: every pivot of its LDL^T factorization above aim_flow_minimum_pivot of its trace. A saddle, a point with a flat
+ * direction and a point whose tube is still open are not settled, and their lines stay unresolved. */
+static const double aim_flow_settled_log_j = -30.0;
+static const double aim_flow_minimum_pivot = 1e-3;
+
+static int aim_flow_settled_at_minimum(const aim_flow_state *state, const double y[AIM_FLOW_DIM], double tolerance)
+{
+    double rho = NAN, gradient[3] = {NAN, NAN, NAN}, h[9];
+    aim_flow_fields(state, y, &rho, gradient, h, NULL, NULL, NULL);
+    if (!(rho > 0.0) || !isfinite(rho) || !aim_all_finite(h, 9)) return 0;
+    const double trace = h[0] + h[4] + h[8];
+    if (!(trace > 0.0)) return 0;
+    /* The relative test below does not bound a shallow minimum: the part of the tube integral still open,
+     * rho exp(log J) eps rho / tr(H) with the eps of the speed regularization, must itself be far below the tolerance. */
+    if (!(rho * exp(y[3]) * 1e-5 * rho / trace <= 1e-3 * tolerance)) return 0;
+    const double pivot_floor = aim_flow_minimum_pivot * trace;
+    const double d0 = h[0];
+    if (!(d0 > pivot_floor)) return 0;
+    const double l10 = h[3] / d0, l20 = h[6] / d0;
+    const double d1 = h[4] - l10 * l10 * d0;
+    if (!(d1 > pivot_floor)) return 0;
+    const double l21 = (h[7] - l20 * l10 * d0) / d1;
+    const double d2 = h[8] - l20 * l20 * d0 - l21 * l21 * d1;
+    return d2 > pivot_floor;
+}
+
 static int aim_flow_trace(const aim_flow_state *state, double y[AIM_FLOW_DIM], double cutoff,
                             double tolerance, aim_flow_stream *stream, aim_flow_sample_vec *sample_vec)
 {
@@ -33487,7 +35256,12 @@ static int aim_flow_trace(const aim_flow_state *state, double y[AIM_FLOW_DIM], d
         const double flow_speed = hypot(hypot(start_derivative[0], start_derivative[1]), start_derivative[2]);
         if (stream->parameter > 0.5 && flow_speed < 1e-6) {
             /* A trajectory that settles above cutoff at a non-attractor stationary set does not cover the exterior.
-             * Mark it unresolved so the default wrapper can use its compatibility ray path. */
+             * Mark it unresolved so the default wrapper can use its compatibility ray path. A trajectory that settles at
+             * a minimum of the density with its tube closed has covered all of its line, and ends. */
+            if (y[3] <= aim_flow_settled_log_j && aim_flow_settled_at_minimum(state, y, tolerance)) {
+                for (int32_t i = 0; i < aim_flow_property_count(state); ++i) stream->value[i] += y[4 + i];
+                return 0;
+            }
             return 8;
         }
         double fine[AIM_FLOW_DIM] = {0.0}, coarse[AIM_FLOW_DIM] = {0.0};
@@ -48308,8 +50082,8 @@ AIM_INTERNAL int aim_wfx_is_complete(const char *buf)
         "EDF Primitive Exponents Lx Ly Lz", "Small Component Primitive Exponents Lx Ly Lz",
         "Relativistic 4c and X2C Spinor Blocks", "Relativistic Hamiltonian", "Quaternion Kramers Spinor Basis",
         "Kramers State Specific Spinor 1-RDMs", "Kramers State Specific Active 2-RDMs",
-        "Active Spinor Map", "AIM Pair Density Unavailable", "AIM Exchange-Correlation Functional",
-        "AIM Results Summary", "AIM Critical Points", "AIM Atomic Basins",
+        "Active Spinor Map", "AIM Pair Density Unavailable", "AIM Spin-Free Image", "AIM Exchange-Correlation Functional",
+        "AIM Exchange-Correlation Functional Definition", "AIM Results Summary", "AIM Critical Points", "AIM Atomic Basins",
         "AIM BIE", "AIM BIE e_intra", "AIM BIE e_inter_matrix", "AIM BIE v_coul_matrix",
         "AIM BIE v_xc_matrix", "AIM BIE v_gaunt_matrix", "AIM BIE v_breit_retard_matrix",
         "AIM BIE v_nuc_rep_matrix", "AIM BIE 4c Delta AB", "AIM BIE 4c Atoms", "AIM BIE 4c Report",
@@ -48564,7 +50338,7 @@ AIM_INTERNAL aim_wfn *aim_finalize_raw_prim_wfn(
     }
     wfn->ao_term_off[n_prims] = n_prims;
 
-    /* If an explicit non-diagonal 1-RDM (<State Specific 1-RDMs> ZVEC_RELAXED / CI_UNRELAXED) was supplied,
+    /* If an explicit non-diagonal 1-RDM (<State Specific 1-RDMs> ZVEC_RELAXED / CI_UNRELAXED / coupled cluster) was supplied,
      * diagonalize it via aim_dsyev to obtain exact natural orbitals & occupations! */
     if (rdm1_mo_override) {
         double *ev = (double *)calloc((size_t)n_mo, sizeof(double));
@@ -49090,6 +50864,133 @@ AIM_INTERNAL int32_t aim_wfx_parse_native_4c_operator_metadata(
     return rc;
 }
 
+/* <AIM One-Electron Operator> (CONVENTIONS.md 4.11.15): lines of KEY value, version 1. Every key and every value is of
+ * a closed vocabulary of that version: a value it does not name is another operator, never this one. */
+/* The one-electron operator record is read only on the AIM-H5 routes (conversion, project audit), so it is compiled
+ * with HDF5 only; a build without HDF5 (the WebAssembly bundle) has no caller for it. */
+#ifdef AIM_HAVE_HDF5
+static int aim_wfx_one_electron_word(const char *v0, const char *v1, const char *const *words, size_t n_words, char *out,
+                                     size_t cap)
+{
+    if (!aim_wfx_native_meta_copy(v0, v1, out, cap, 0)) return 0;
+    for (size_t i = 0; i < n_words; ++i) if (strcmp(out, words[i]) == 0) return 1;
+    return 0;
+}
+
+AIM_INTERNAL int32_t aim_wfx_parse_one_electron_operator(const char *begin, const char *end, aim_one_electron_operator *out)
+{
+    static const char *const fields[] = {
+        "VERSION", "KIND", "DECOUPLING", "GLOBAL_PICTURE_CHANGE", "SPIN_ORBIT_SCREENING", "NUCLEAR_MODEL", "C_AU",
+        "REST_MASS_SUBTRACTED", "TWO_ELECTRON_OPERATOR", "TWO_ELECTRON_PICTURE_CHANGE", "OPERATOR_MATCH", "COMPLETE",
+        "MATRIX_BASIS_ID", "MATRIX_FORM"
+    };
+    enum { N_FIELDS = (int)(sizeof(fields) / sizeof(fields[0])), N_REQUIRED = 12 }; /* the last two name a matrix */
+    static const char *const kinds[] = {"X2C_ONE_ELECTRON"};
+    static const char *const decouplings[] = {"FULL", "ALH", "ALU", "DLH", "DLU", "FOCK"};
+    static const char *const screenings[] = {"NONE", "SNSO_BOETTGER", "SNSO_DC", "SNSO_DCB", "SNSO_ROW_DEP_DCB"};
+    static const char *const models[] = {"POINT", "GAUSSIAN"};
+    static const char *const two_electron[] = {"NONRELATIVISTIC_COULOMB"};
+    static const char *const picture_change[] = {"NONE"};
+    static const char *const matches[] = {"HOST_DECLARED"};
+    if (!out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    aim_error_detail_clear();
+    if (!begin || !end || end < begin) return AIM_ERR_ARG;
+
+    uint32_t seen = 0u;
+    size_t line_no = 0u;
+    int32_t rc = AIM_OK;
+    const char *p = begin;
+    while (p < end && rc == AIM_OK) {
+        const char *le = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *next = le ? le + 1 : end;
+        if (!le) le = end;
+        const size_t this_line = line_no++;
+        const char *k0 = p;
+        while (k0 < le && isspace((unsigned char)*k0)) ++k0;
+        p = next;
+        if (k0 >= le) continue;
+        const char *k1 = k0;
+        while (k1 < le && !isspace((unsigned char)*k1)) ++k1;
+        const char *v0 = k1;
+        while (v0 < le && isspace((unsigned char)*v0)) ++v0;
+        const char *v1 = le;
+        while (v1 > v0 && isspace((unsigned char)v1[-1])) --v1;
+        const size_t klen = (size_t)(k1 - k0);
+        int field = -1;
+        for (int i = 0; i < N_FIELDS; ++i) {
+            if (strlen(fields[i]) == klen && memcmp(k0, fields[i], klen) == 0) { field = i; break; }
+        }
+        char excerpt[96];
+        aim_wfx_line_excerpt(k0, le, excerpt, sizeof(excerpt));
+        if (field < 0) {
+            aim_error_detail_set("<AIM One-Electron Operator>: line %zu \"%s\": unknown key", this_line, excerpt);
+            rc = AIM_ERR_PARSE;
+            break;
+        }
+        const uint32_t bit = (uint32_t)1u << (uint32_t)field;
+        if (seen & bit) {
+            aim_error_detail_set("<AIM One-Electron Operator>: line %zu \"%s\": %s is given twice", this_line, excerpt,
+                                 fields[field]);
+            rc = AIM_ERR_PARSE;
+            break;
+        }
+        seen |= bit;
+        int ok = 0;
+        switch (field) {
+            case 0: ok = aim_wfx_native_meta_i32(v0, v1, &out->version) && out->version == 1; break;
+            case 1: ok = aim_wfx_one_electron_word(v0, v1, kinds, 1u, out->kind, sizeof(out->kind)); break;
+            case 2: ok = aim_wfx_one_electron_word(v0, v1, decouplings, 6u, out->decoupling, sizeof(out->decoupling)); break;
+            case 3: ok = aim_wfx_native_meta_i32(v0, v1, &out->global_picture_change) &&
+                         (out->global_picture_change == 0 || out->global_picture_change == 1); break;
+            case 4: ok = aim_wfx_one_electron_word(v0, v1, screenings, 5u, out->spin_orbit_screening,
+                                                   sizeof(out->spin_orbit_screening)); break;
+            case 5: ok = aim_wfx_one_electron_word(v0, v1, models, 2u, out->nuclear_model, sizeof(out->nuclear_model)); break;
+            case 6: ok = aim_wfx_native_meta_real(v0, v1, &out->c_au) && out->c_au > 0.0; break;
+            case 7: ok = aim_wfx_native_meta_i32(v0, v1, &out->rest_mass_subtracted) &&
+                         (out->rest_mass_subtracted == 0 || out->rest_mass_subtracted == 1); break;
+            case 8: ok = aim_wfx_one_electron_word(v0, v1, two_electron, 1u, out->two_electron_operator,
+                                                   sizeof(out->two_electron_operator)); break;
+            case 9: ok = aim_wfx_one_electron_word(v0, v1, picture_change, 1u, out->two_electron_picture_change,
+                                                   sizeof(out->two_electron_picture_change)); break;
+            case 10: ok = aim_wfx_one_electron_word(v0, v1, matches, 1u, out->operator_match, sizeof(out->operator_match)); break;
+            case 11: ok = aim_wfx_native_meta_i32(v0, v1, &out->complete) && (out->complete == 0 || out->complete == 1); break;
+            case 12: ok = aim_wfx_native_meta_copy(v0, v1, out->matrix_basis_id, sizeof(out->matrix_basis_id), 0); break;
+            case 13: ok = aim_wfx_native_meta_copy(v0, v1, out->matrix_form, sizeof(out->matrix_form), 0); break;
+            default: ok = 0; break;
+        }
+        if (!ok) {
+            aim_error_detail_set("<AIM One-Electron Operator>: line %zu \"%s\": invalid %s value", this_line, excerpt,
+                                 fields[field]);
+            rc = AIM_ERR_PARSE;
+        }
+    }
+    const uint32_t required = ((uint32_t)1u << (uint32_t)N_REQUIRED) - 1u;
+    if (rc == AIM_OK && (seen & required) != required) {
+        for (int i = 0; i < N_REQUIRED; ++i) {
+            if (!(seen & ((uint32_t)1u << (uint32_t)i))) {
+                aim_error_detail_set("<AIM One-Electron Operator>: required field %s is absent", fields[i]);
+                break;
+            }
+        }
+        rc = AIM_ERR_PARSE;
+    }
+    if (rc == AIM_OK && ((seen >> 12) & 1u) != ((seen >> 13) & 1u)) {
+        aim_error_detail_set("<AIM One-Electron Operator>: MATRIX_BASIS_ID and MATRIX_FORM name one operator matrix together");
+        rc = AIM_ERR_PARSE;
+    }
+    /* one global pair of picture-change matrices cannot reproduce an operator made of atom-local corrections */
+    if (rc == AIM_OK && out->global_picture_change == 1 && strcmp(out->decoupling, "FULL") != 0 &&
+        strcmp(out->decoupling, "FOCK") != 0) {
+        aim_error_detail_set("<AIM One-Electron Operator>: GLOBAL_PICTURE_CHANGE 1 with the atom-local decoupling %s",
+                             out->decoupling);
+        rc = AIM_ERR_PARSE;
+    }
+    if (rc != AIM_OK) memset(out, 0, sizeof(*out));
+    return rc;
+}
+#endif /* AIM_HAVE_HDF5 */
+
 /* ---------------------------------------------------------------------------------------------------------------------
  * Host operator records (CONVENTIONS 4.4): a block is given once, and a record is read whole or the file is refused.
  * A malformed record used to be skipped, and a skipped record reads as an operator the host never described (B34).
@@ -49152,7 +51053,8 @@ AIM_INTERNAL int32_t aim_wfx_check_unique_blocks(const char *buf, const char *en
         "Molecular Orbital Primitive Coefficients Imag", "Extended MO Count", "Extended MO Primitive Coefficients",
         "Number of EDF Primitives", "EDF Primitive Centers", "EDF Primitive Types", "EDF Primitive Exponents",
         "EDF Primitive Coefficients", "EDF Primitive Exponents Lx Ly Lz", "Nuclear Charge Distribution",
-        "Nuclear Gaussian Exponents", "AIM WFX 1-RDM Provenance"};
+        "Nuclear Gaussian Exponents", "AIM WFX 1-RDM Provenance", "AIM Exchange-Correlation Functional Definition",
+        "AIM One-Electron Operator"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (aim_wfx_unique_block(buf, end, names[i], NULL, NULL) < 0) return AIM_ERR_PARSE;
     }
@@ -49406,6 +51308,22 @@ int32_t aim_wfn_get_hamiltonian(
 int32_t aim_wfn_one_electron_operator_evaluated(const aim_wfn *wfn, char *reason_out, size_t reason_cap)
 {
     if (!wfn) return AIM_ERR_ARG;
+    /* in a magnetic field of London orbitals the kinetic term is that of the mechanical momentum and the Zeeman terms
+     * are added: not the nonrelativistic T + V_ne that the integral engine evaluates, which has no London phases */
+    if (aim_wfn_london_active(wfn)) {
+        if (reason_out && reason_cap > 0) {
+            (void)snprintf(reason_out, reason_cap, "host_one_electron_operator_magnetic_field_not_evaluated");
+        } else if (reason_out && reason_cap == 0) {
+            return AIM_ERR_ARG;
+        }
+        return 0;
+    }
+    /* the host writes the declaration of a spin-free image only for a state whose one-electron operator is the kinetic
+     * energy plus the nuclear attraction: the label of the two-component Hamiltonian does not name another operator */
+    if (wfn->wfx_spin_free_image) {
+        if (reason_out && reason_cap > 0) reason_out[0] = '\0';
+        return 1;
+    }
     return aim_hamiltonian_one_electron_evaluated(wfn->hamiltonian, wfn->model, reason_out, reason_cap);
 }
 
@@ -49505,8 +51423,75 @@ static void aim_wfx_apply_pair_rule(aim_wfn *wfn, const char *buf)
         reason = "declared_by_host";
     }
     if (!reason) return;
+    /* a state with quantum species (NEO) is a multicomponent Kohn-Sham state: its energy holds the species' own terms and
+     * their correlation with the electrons, which no definition of the electronic functional describes */
+    if ((strcmp(reason, "exchange_correlation_functional") == 0 || strcmp(reason, "declared_by_host") == 0) &&
+        strstr(buf, "<Non-BO Quantum Species>")) {
+        reason = "ks_multicomponent_neo_unsupported";
+    }
     if (!one_electron) wfn->no_exchange = 1;
     aim_wfn_mark_pair_unavailable_reason(wfn, reason);
+}
+
+/* A Kohn-Sham state that carries a functional definition (CONVENTIONS.md 4.11.14). When aim partitions the definition
+ * it replaces the host's statement that the pair density is unavailable with the labelled Kohn-Sham model (the determinant
+ * exchange scaled by the exact-exchange coefficient; the semilocal energy density is integrated where basin energies are).
+ * When it does not, the pair density stays unavailable with the name of what blocks it. A file with no record keeps the
+ * reason of the host's own declaration. A malformed record refuses the file. */
+static int32_t aim_wfx_apply_ks_definition(aim_wfn *wfn, const char *buf)
+{
+    const char *v = NULL, *close = NULL;
+    const int found = aim_wfx_unique_block(buf, NULL, "AIM Exchange-Correlation Functional Definition", &v, &close);
+    if (found == 0) return AIM_OK;
+    if (found < 0) {
+        aim_error_detail_set("xc functional definition: the record is given twice or never closed");
+        return AIM_ERR_PARSE;
+    }
+    aim_ks_xc_definition def;
+    const int32_t prc = aim_ks_definition_parse(v, close, &def);
+    if (prc != AIM_OK) return prc;
+    char why[96];
+    if (strstr(buf, "<Non-BO Quantum Species>")) {
+        aim_wfn_mark_pair_unavailable(wfn);
+        (void)snprintf(wfn->pair_unavailable_reason, sizeof(wfn->pair_unavailable_reason), "ks_multicomponent_neo_unsupported");
+        return AIM_OK;
+    }
+    if (aim_ks_definition_support(&def, why, sizeof(why)) != AIM_OK) {
+        aim_wfn_mark_pair_unavailable(wfn);
+        (void)snprintf(wfn->pair_unavailable_reason, sizeof(wfn->pair_unavailable_reason), "%.47s", why);
+        return AIM_OK;
+    }
+    /* The model is the all-electron nonrelativistic Hamiltonian of the orbitals. A state that the pair rule would refuse for a
+     * core potential keeps that reason, and a state that declares another one-electron operator (X2C, DKH, ZORA, a
+     * four-component Hamiltonian) solved a problem the model does not describe and could not close against its terms: it is
+     * refused by name, not partitioned with an operator the state does not have. */
+    {
+        char label[32], norm[40], op_reason[96];
+        aim_wfx_hamiltonian(buf, label, sizeof(label));
+        aim_ham_normalize(label, norm, sizeof(norm));
+        const char *family = aim_ham_family(norm);
+        const char *refuse = NULL;
+        if (wfn->n_edf > 0 || (family && strcmp(family, "ecp") == 0)) refuse = "effective_core_potential";
+        else if (aim_wfx_declares_pseudopotential(buf)) refuse = "pseudopotential";
+        else if (!aim_hamiltonian_one_electron_evaluated(wfn->hamiltonian, wfn->model, op_reason, sizeof(op_reason)))
+            refuse = "ks_one_electron_operator_not_evaluated";
+        if (refuse) {
+            aim_wfn_mark_pair_unavailable(wfn);
+            (void)snprintf(wfn->pair_unavailable_reason, sizeof(wfn->pair_unavailable_reason), "%s", refuse);
+            return AIM_OK;
+        }
+    }
+    if (wfn->xc_tier == AIM_XC_EXACT_2RDM && !wfn->pair_unavailable) {
+        /* a state cannot be both: the definition would replace an exact pair density */
+        aim_wfn_mark_pair_unavailable(wfn);
+        (void)snprintf(wfn->pair_unavailable_reason, sizeof(wfn->pair_unavailable_reason), "ks_definition_with_exact_pair_density");
+        return AIM_OK;
+    }
+    /* the file's own energy decides nothing here: the definition describes the state the orbitals give */
+    if (aim_wfn_set_ks_definition(wfn, &def) != AIM_OK && !wfn->pair_unavailable) {
+        aim_wfn_mark_pair_unavailable_reason(wfn, "ks_determinant_exchange_unavailable");
+    }
+    return AIM_OK;
 }
 
 /* DIRAC can put c in the Hamiltonian header; structured HDF5 exports put it in its own tag. declared_out (nullable)
@@ -49587,6 +51572,49 @@ static int aim_wfx_is_spin_free(const char *buf)
     return strcmp(h, "LEVY-LEBLOND") == 0 || strcmp(h, "LEVY_LEBLOND") == 0 || strcmp(h, "SF-X2C") == 0;
 }
 
+/* <AIM Spin-Free Image>: a two-component file whose host declares that its scalar blocks (primary orbitals, <Extended MO ...>,
+ * <State Specific 1-RDMs>, <Active 2-RDMs>) are the exact spin-free image of its spinor state: the real natural orbitals of
+ * the charge density with the spin summed. The Hamiltonian is spin free, so the file is partitioned through the scalar
+ * route. Two tokens: the density kind of the image and the one-based ordinal of its 1-RDM block. 1 when declared and
+ * well formed, 0 when absent, -1 when malformed or declared twice. */
+AIM_INTERNAL int aim_wfx_declares_spin_free_image(const char *buf, int32_t *kind_out, int32_t *ordinal_out)
+{
+    const char open[] = "<AIM Spin-Free Image>", close[] = "</AIM Spin-Free Image>";
+    const char *p = strstr(buf, open);
+    if (!p) return 0;
+    if (strstr(p + sizeof(open) - 1, open)) return -1;
+    const char *end = strstr(p, close);
+    if (!end) return -1;
+    p += sizeof(open) - 1;
+    char token[64];
+    if (!aim_wfx_4c_read_token(&p, end, token, sizeof(token))) return -1;
+    char count[32];
+    if (!aim_wfx_4c_read_token(&p, end, count, sizeof(count))) return -1;
+    while (p < end && isspace((unsigned char)*p)) ++p;
+    char *tail = NULL;
+    errno = 0;
+    const long ordinal = strtol(count, &tail, 10);
+    const int32_t kind = aim_wfx_density_kind_from_token(token);
+    if (p != end || !tail || *tail || errno || ordinal < 1 || ordinal > INT32_MAX ||
+        !aim_wfx_density_kind_is_state_rdm(kind)) return -1;
+    if (kind_out) *kind_out = kind;
+    if (ordinal_out) *ordinal_out = (int32_t)ordinal;
+    return 1;
+}
+
+/* The preference of an ordinary load among the state-specific 1-RDM blocks of a file: the response density first, then
+ * the CI expectation value, then a coupled-cluster density. A kind that is none of them has none. */
+static int aim_wfx_kind_plain_priority(int32_t kind)
+{
+    switch (kind) {
+    case AIM_WFX_ZVEC_RELAXED: return 3;
+    case AIM_WFX_CI_UNRELAXED: return 2;
+    case AIM_WFX_CC_LAMBDA_UNRELAXED:
+    case AIM_WFX_EOM_CC_UNRELAXED: return 1;
+    default: return 0;
+    }
+}
+
 static int32_t aim_wfx_select_rdm(const char *section, int32_t want_state, int32_t want_kind,
                                     const char **data, int32_t *state, int32_t *kind)
 {
@@ -49626,14 +51654,17 @@ static int32_t aim_wfx_select_rdm(const char *section, int32_t want_state, int32
 
         size_t len = (size_t)(word_end - word);
         int32_t found_kind = 0;
-        if (len == sizeof("CI_UNRELAXED") - 1 && memcmp(word, "CI_UNRELAXED", len) == 0) {
-            found_kind = AIM_WFX_CI_UNRELAXED;
-        } else if (len == sizeof("ZVEC_RELAXED") - 1 && memcmp(word, "ZVEC_RELAXED", len) == 0) {
-            found_kind = AIM_WFX_ZVEC_RELAXED;
+        if (len < 64u) {
+            char token[64];
+            memcpy(token, word, len);
+            token[len] = '\0';
+            found_kind = aim_wfx_density_kind_from_token(token);
+            if (!aim_wfx_density_kind_is_state_rdm(found_kind)) found_kind = 0;
         }
         if (want_state && !found_kind) return AIM_ERR_PARSE;
 
-        if (want_state ? ordinal == want_state && found_kind == want_kind : found_kind > *kind) {
+        if (want_state ? ordinal == want_state && found_kind == want_kind
+                       : aim_wfx_kind_plain_priority(found_kind) > aim_wfx_kind_plain_priority(*kind)) {
             if (want_state && *data) return AIM_ERR_PARSE;
             *data = line + 1;
             *state = (int32_t)ordinal;
@@ -49696,12 +51727,15 @@ static int32_t aim_wfx_parse_1rdm_provenance(const char *buf, int *present_out,
     while (p < end && !isspace((unsigned char)*p)) ++p;
     size_t kind_len = (size_t)(p - kind_begin);
     int32_t kind = AIM_WFX_DEFAULT_ORBITALS;
-    if (kind_len == sizeof("CI_UNRELAXED") - 1u &&
-        memcmp(kind_begin, "CI_UNRELAXED", kind_len) == 0) kind = AIM_WFX_CI_UNRELAXED;
-    else if (kind_len == sizeof("ZVEC_RELAXED") - 1u &&
-             memcmp(kind_begin, "ZVEC_RELAXED", kind_len) == 0) kind = AIM_WFX_ZVEC_RELAXED;
-    else {
-        aim_error_detail_set("<AIM WFX 1-RDM Provenance>: density kind must be CI_UNRELAXED or ZVEC_RELAXED");
+    if (kind_len < 64u) {
+        char token[64];
+        memcpy(token, kind_begin, kind_len);
+        token[kind_len] = '\0';
+        kind = aim_wfx_density_kind_from_token(token);
+    }
+    if (!aim_wfx_density_kind_is_state_rdm(kind)) {
+        aim_error_detail_set("<AIM WFX 1-RDM Provenance>: density kind must be CI_UNRELAXED, ZVEC_RELAXED, "
+                             "CC_LAMBDA_UNRELAXED or EOM_CC_UNRELAXED");
         return AIM_ERR_PARSE;
     }
     while (p < end && isspace((unsigned char)*p)) ++p;
@@ -50720,13 +52754,189 @@ static int aim_wfx_identity_copy_text(char *destination, size_t capacity, const 
     return 1;
 }
 
-static int aim_wfx_kind_from_token(const char *token)
+const char *aim_wfx_density_kind_token(int32_t density_kind)
 {
+    switch (density_kind) {
+    case AIM_WFX_DEFAULT_ORBITALS: return "PRIMARY_ORBITALS";
+    case AIM_WFX_CI_UNRELAXED: return "CI_UNRELAXED";
+    case AIM_WFX_ZVEC_RELAXED: return "ZVEC_RELAXED";
+    case AIM_WFX_CC_LAMBDA_UNRELAXED: return "CC_LAMBDA_UNRELAXED";
+    case AIM_WFX_EOM_CC_UNRELAXED: return "EOM_CC_UNRELAXED";
+    default: return NULL;
+    }
+}
+
+int32_t aim_wfx_density_kind_from_token(const char *token)
+{
+    if (!token) return -1;
     if (strcmp(token, "PRIMARY_ORBITALS") == 0 ||
         strcmp(token, "DHF") == 0 || strcmp(token, "SCF") == 0) return AIM_WFX_DEFAULT_ORBITALS;
     if (strcmp(token, "CI_UNRELAXED") == 0) return AIM_WFX_CI_UNRELAXED;
     if (strcmp(token, "ZVEC_RELAXED") == 0) return AIM_WFX_ZVEC_RELAXED;
-    return 0;
+    if (strcmp(token, "CC_LAMBDA_UNRELAXED") == 0) return AIM_WFX_CC_LAMBDA_UNRELAXED;
+    if (strcmp(token, "EOM_CC_UNRELAXED") == 0) return AIM_WFX_EOM_CC_UNRELAXED;
+    return -1;
+}
+
+int32_t aim_wfx_density_kind_is_state_rdm(int32_t density_kind)
+{
+    return density_kind == AIM_WFX_CI_UNRELAXED || density_kind == AIM_WFX_ZVEC_RELAXED ||
+           density_kind == AIM_WFX_CC_LAMBDA_UNRELAXED || density_kind == AIM_WFX_EOM_CC_UNRELAXED;
+}
+
+int32_t aim_wfx_density_kind_has_no_pair_density(int32_t density_kind)
+{
+    /* A coupled-cluster 1-RDM has a pair density when its host writes one of the same kind (CONVENTIONS.md 4.9); the loaders
+     * check for it. Only a response density has none by its kind. */
+    return density_kind == AIM_WFX_ZVEC_RELAXED;
+}
+
+int32_t aim_wfx_density_kind_is_coupled_cluster(int32_t density_kind)
+{
+    return density_kind == AIM_WFX_CC_LAMBDA_UNRELAXED || density_kind == AIM_WFX_EOM_CC_UNRELAXED;
+}
+
+/* The code that opens a host reason: the text up to its first ':' when that is lower-case words joined by '_' */
+static void aim_cc_pair_reason_code(const char *reason, char *code, size_t capacity)
+{
+    code[0] = '\0';
+    if (!reason) return;
+    size_t n = 0u;
+    while (reason[n] && reason[n] != ':' && (islower((unsigned char)reason[n]) || isdigit((unsigned char)reason[n]) ||
+                                              reason[n] == '_')) ++n;
+    if (reason[n] != ':' || n == 0u || n + 1u > capacity) return;
+    memcpy(code, reason, n);
+    code[n] = '\0';
+}
+
+int32_t aim_rdm_archive_cc_pair_report(const aim_rdm_archive *archive, aim_cc_pair_report *report)
+{
+    if (!archive || !report) return AIM_ERR_ARG;
+    memset(report, 0, sizeof(*report));
+    report->density_kind = -1;
+    report->antihermitian_max = report->antihermitian_fro = report->hermitian_residual = -1.0;
+    report->raw_trace_real = NAN;
+    int64_t state_id = -1;
+    size_t selected = 0u;
+    for (size_t i = 0u; i < aim_rdm_archive_state_count(archive); ++i) {
+        aim_rdm_state state;
+        if (aim_rdm_archive_state_info(archive, i, &state) != AIM_OK) return AIM_ERR_PARSE;
+        if (!state.selected) continue;
+        state_id = state.state_id;
+        ++selected;
+    }
+    if (selected != 1u) return AIM_ERR_UNSUPPORTED;
+    /* the kind of the state: its rank-one coupled-cluster link */
+    int32_t kind = -1;
+    for (size_t i = 0u; i < aim_rdm_archive_wfx_link_count(archive); ++i) {
+        aim_rdm_wfx_link link;
+        if (aim_rdm_archive_wfx_link_info(archive, i, &link) != AIM_OK) return AIM_ERR_PARSE;
+        if (link.state_id != state_id || link.rank != 1u || !link.density_kind) continue;
+        const int32_t k = aim_wfx_density_kind_from_token(link.density_kind);
+        if (k >= 0 && aim_wfx_density_kind_is_coupled_cluster(k)) {
+            if (kind >= 0 && kind != k) return AIM_ERR_UNSUPPORTED;
+            kind = k;
+        }
+    }
+    if (kind < 0) return AIM_ERR_UNSUPPORTED;
+    report->density_kind = kind;
+    const char *kind_token = aim_wfx_density_kind_token(kind);
+    char raw_token[64];
+    if (!kind_token || snprintf(raw_token, sizeof(raw_token), "%s_RAW", kind_token) >= (int)sizeof(raw_token))
+        return AIM_ERR_UNSUPPORTED;
+    aim_rdm_record stored, raw;
+    memset(&stored, 0, sizeof(stored));
+    memset(&raw, 0, sizeof(raw));
+    for (size_t i = 0u; i < aim_rdm_archive_record_count(archive); ++i) {
+        aim_rdm_record record;
+        if (aim_rdm_archive_record_info(archive, i, &record) != AIM_OK) return AIM_ERR_PARSE;
+        if (record.rank != 2u || record.bra_state_id != state_id || record.ket_state_id != state_id ||
+            record.n_axes != 4u || !record.density_kind || !record.real_values || !record.dimensions) continue;
+        if (strcmp(record.density_kind, kind_token) == 0) {
+            if (report->has_stored_record) return AIM_ERR_PARSE;
+            stored = record;
+            report->has_stored_record = 1;
+        } else if (strcmp(record.density_kind, raw_token) == 0) {
+            if (report->has_raw_record) return AIM_ERR_PARSE;
+            raw = record;
+            report->has_raw_record = 1;
+        }
+    }
+    if (!report->has_stored_record) {
+        for (size_t i = 0u; i < aim_rdm_archive_coverage_count(archive); ++i) {
+            aim_rdm_coverage coverage;
+            if (aim_rdm_archive_coverage_info(archive, i, &coverage) != AIM_OK) return AIM_ERR_PARSE;
+            if (coverage.state_id != state_id || coverage.rank != 2u || !coverage.density_kind ||
+                strcmp(coverage.density_kind, kind_token) != 0) continue;
+            if (coverage.status) snprintf(report->coverage_status, sizeof(report->coverage_status), "%s", coverage.status);
+            aim_cc_pair_reason_code(coverage.reason, report->coverage_code, sizeof(report->coverage_code));
+        }
+        return AIM_OK;
+    }
+    report->n_orbitals = stored.dimensions[0];
+    report->spin_summed = !(stored.spin_component_by_axis && stored.spin_component_by_axis[0] &&
+                            strcmp(stored.spin_component_by_axis[0], "spinor") == 0);
+    if (!report->has_raw_record) return AIM_OK;
+    const size_t n = (size_t)raw.dimensions[0];
+    if (raw.dimensions[0] != stored.dimensions[0] || n == 0u || n > SIZE_MAX / n || n * n > SIZE_MAX / (n * n) ||
+        raw.value_count != n * n * n * n || stored.value_count != raw.value_count) return AIM_ERR_PARSE;
+    /* canonical axes [a,b,c,d] = <a+ b+ d c>: the Hermitian conjugate swaps (a,b) with (c,d) */
+    double max = 0.0, fro = 0.0, residual = 0.0, trace = 0.0;
+    for (size_t a = 0u; a < n; ++a)
+        for (size_t b = 0u; b < n; ++b)
+            for (size_t c = 0u; c < n; ++c)
+                for (size_t d = 0u; d < n; ++d) {
+                    const size_t i = ((a * n + b) * n + c) * n + d, j = ((c * n + d) * n + a) * n + b;
+                    const double ri = raw.real_values[i], ii = raw.imag_values ? raw.imag_values[i] : 0.0;
+                    const double rj = raw.real_values[j], ij = raw.imag_values ? raw.imag_values[j] : 0.0;
+                    const double ahr = 0.5 * (ri - rj), ahi = 0.5 * (ii + ij);       /* (P - P^+)/2 */
+                    const double hr = 0.5 * (ri + rj), hi = 0.5 * (ii - ij);         /* (P + P^+)/2 */
+                    const double am = hypot(ahr, ahi);
+                    if (am > max) max = am;
+                    fro += am * am;
+                    const double sr = stored.real_values[i], si = stored.imag_values ? stored.imag_values[i] : 0.0;
+                    const double rd = hypot(sr - hr, si - hi);
+                    if (rd > residual) residual = rd;
+                    if (a == c && b == d) trace += ri;
+                }
+    report->antihermitian_max = max;
+    report->antihermitian_fro = sqrt(fro);
+    report->hermitian_residual = residual;
+    report->raw_trace_real = trace;
+    return AIM_OK;
+}
+
+int32_t aim_cc_pair_report_load(const char *path, aim_cc_pair_report *report)
+{
+    if (!path || !report) return AIM_ERR_ARG;
+    aim_rdm_archive *archive = NULL;
+    int32_t status = aim_rdm_archive_load(path, &archive);
+    if (status != AIM_OK || !archive) {
+        memset(report, 0, sizeof(*report));
+        report->density_kind = -1;
+        return status != AIM_OK ? status : AIM_ERR_UNSUPPORTED;
+    }
+    status = aim_rdm_archive_cc_pair_report(archive, report);
+    aim_rdm_archive_destroy(archive);
+    return status;
+}
+
+int32_t aim_wfn_cc_pair_report(const aim_wfn *wfn, aim_cc_pair_report *report)
+{
+    if (!wfn || !report) return AIM_ERR_ARG;
+    if (!wfn->rdm_archive) {
+        memset(report, 0, sizeof(*report));
+        report->density_kind = -1;
+        return AIM_ERR_UNSUPPORTED;
+    }
+    return aim_rdm_archive_cc_pair_report(wfn->rdm_archive, report);
+}
+
+/* The kind of a token as the loaders have always read it: 0 (the primary orbitals) for text that is none. */
+static int aim_wfx_kind_from_token(const char *token)
+{
+    const int32_t kind = aim_wfx_density_kind_from_token(token);
+    return kind < 0 ? 0 : (int)kind;
 }
 
 static int aim_wfx_symmetric_rdm(const double *rdm, int32_t n_mo);
@@ -50886,7 +53096,7 @@ static int32_t aim_wfx_archive_selected_1rdm(const char *buf, int32_t wfx_state,
                                              int32_t n_mo, double **values_out)
 {
     if (!buf || wfx_state <= 0 || n_mo <= 0 || !values_out ||
-        (density_kind != AIM_WFX_CI_UNRELAXED && density_kind != AIM_WFX_ZVEC_RELAXED)) return AIM_ERR_ARG;
+        !aim_wfx_density_kind_is_state_rdm(density_kind)) return AIM_ERR_ARG;
     *values_out = NULL;
     aim_rdm_archive *archive = NULL;
     int32_t status = aim_wfx_parse_rdm_archive(buf, &archive);
@@ -50897,7 +53107,7 @@ static int32_t aim_wfx_archive_selected_1rdm(const char *buf, int32_t wfx_state,
     size_t basis_count = 0u;
     if (status == AIM_OK) status = aim_wfx_archive_mo_basis_count(archive, orbital_basis_id, &basis_count);
     if (status == AIM_OK && basis_count != (size_t)n_mo) status = AIM_ERR_UNSUPPORTED;
-    const char *wanted_kind = density_kind == AIM_WFX_CI_UNRELAXED ? "CI_UNRELAXED" : "ZVEC_RELAXED";
+    const char *wanted_kind = aim_wfx_density_kind_token(density_kind);
     int64_t record_id = -1, state_id = -1;
     size_t matches = 0u;
     for (size_t i = 0u; status == AIM_OK && i < aim_rdm_archive_wfx_link_count(archive); ++i) {
@@ -51381,9 +53591,9 @@ static int aim_wfx_apply_exact_real_scalar_pair_archive(aim_wfn *wfn, const char
     static const char source_order[] = "chemist_spin_summed_spatial_pqrs.v1";
     static const uint64_t source_axis_permutation[4] = {0u, 2u, 1u, 3u};
     if (!wfn || !buf || !wfn->rdm_archive || wfn->wfx_is_spinor || wfn->n_no <= 0 || !wfn->no_C ||
-        wfn->wfx_density_kind == AIM_WFX_ZVEC_RELAXED ||
+        aim_wfx_density_kind_has_no_pair_density(wfn->wfx_density_kind) ||
         (wfn->wfx_identity.identity_record_present &&
-         wfn->wfx_identity.density_kind == AIM_WFX_ZVEC_RELAXED) ||
+         aim_wfx_density_kind_has_no_pair_density(wfn->wfx_identity.density_kind)) ||
         strstr(buf, "<AIM Pair Density Unavailable>")) return 0;
     if (wfn->mo_C_im) {
         if (wfn->nao <= 0 || (size_t)wfn->n_no > SIZE_MAX / (size_t)wfn->nao) return 0;
@@ -52088,7 +54298,15 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
     }
 
     int spinor = aim_wfx_is_spinor(buf);
-    int spin_free = spinor && aim_wfx_is_spin_free(buf);
+    int32_t image_kind = 0, image_ordinal = 0;
+    const int image_rc = spinor ? aim_wfx_declares_spin_free_image(buf, &image_kind, &image_ordinal) : 0;
+    if (image_rc < 0) {
+        aim_error_detail_set("<AIM Spin-Free Image> must hold one density kind and one positive ordinal, once");
+        free(mat_buf);
+        if (status_out) *status_out = AIM_ERR_PARSE;
+        return NULL;
+    }
+    int spin_free = spinor && (aim_wfx_is_spin_free(buf) || image_rc == 1);
     double c_light;
     if (aim_wfx_hamiltonian_c_light(buf, &c_light) != AIM_OK) {
         free(mat_buf);
@@ -52152,7 +54370,7 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
                     if (strcmp(link.storage, "PRIMARY_ORBITALS") == 0) ++primary_count;
                     else if (strcmp(link.storage, "RDM_BLOCK") == 0) {
                         int kind = aim_wfx_kind_from_token(link.density_kind);
-                        if (kind == AIM_WFX_CI_UNRELAXED || kind == AIM_WFX_ZVEC_RELAXED) {
+                        if (aim_wfx_density_kind_is_state_rdm(kind)) {
                             selected_ordinal = link.wfx_ordinal;
                             selected_kind = kind;
                             ++rdm1_count;
@@ -52374,9 +54592,24 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
         }
     }
 
+    if (wfn && image_rc == 1 && (wfx_state != image_ordinal || density_kind != image_kind)) {
+        /* the declaration names the block the scalar sections hold: the kind and the ordinal of the loaded 1-RDM */
+        aim_error_detail_set("<AIM Spin-Free Image> names %s block %d, but the 1-RDM read is block %d of kind %s",
+                             aim_wfx_density_kind_token(image_kind) ? aim_wfx_density_kind_token(image_kind) : "?",
+                             (int)image_ordinal, (int)wfx_state,
+                             aim_wfx_density_kind_token(density_kind) ? aim_wfx_density_kind_token(density_kind) : "primary");
+        aim_wfn_destroy(wfn);
+        wfn = NULL;
+        if (status_out) *status_out = AIM_ERR_PARSE;
+    }
+
     if (wfn) {
         wfn->c_light = c_light;
-        wfn->wfx_is_spinor = spinor;
+        /* A declared spin-free image (<AIM Spin-Free Image>) replaces the spinor state by its exact charge density and
+         * spin-summed pair, which is what the scalar blocks hold: the handle is a scalar one, and every scalar route
+         * (the regional BIE among them) is open to it. */
+        wfn->wfx_is_spinor = spinor && image_rc != 1;
+        wfn->wfx_spin_free_image = image_rc == 1;
         aim_wfx_hamiltonian(buf, wfn->hamiltonian, sizeof(wfn->hamiltonian));
         aim_wfx_tag_text(buf, "<Model>", wfn->model, sizeof(wfn->model));
         wfn->wfx_state = wfx_state;
@@ -52420,9 +54653,19 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
             }
         }
         /* Active pair data belong to the expectation density and the same WFX state. */
-        int pair_unavailable = (density_kind == AIM_WFX_ZVEC_RELAXED) ||
+        int pair_unavailable = aim_wfx_density_kind_has_no_pair_density(density_kind) ||
             (wfn->wfx_identity.identity_record_present &&
-             wfn->wfx_identity.density_kind == AIM_WFX_ZVEC_RELAXED);
+             aim_wfx_density_kind_has_no_pair_density(wfn->wfx_identity.density_kind));
+        /* A coupled-cluster density has the pair its host wrote for it and none else (CONVENTIONS.md 4.9): the active
+         * 2-RDM block of the ordinal of its 1-RDM, in a file that does not declare the pair unavailable. Never a
+         * determinant exchange: the state is correlated, and its occupations say nothing of its pair density. */
+        const int cc_state = aim_wfx_density_kind_is_coupled_cluster(density_kind) ||
+            (wfn->wfx_identity.identity_record_present &&
+             aim_wfx_density_kind_is_coupled_cluster(wfn->wfx_identity.density_kind));
+        if (cc_state && !pair_unavailable &&
+            (!strstr(buf, "<Active 2-RDMs>") || strstr(buf, "<AIM Pair Density Unavailable>") || !rdm_override ||
+             (spinor && !spin_free)))
+            pair_unavailable = 1;
         if (!pair_unavailable && strstr(buf, "<Active 2-RDMs>") && (!spinor || spin_free)) {
             pair_unavailable = !aim_wfx_apply_active_2rdm(
                 wfn, buf, mo_C_orig, rdm_override, wfx_state);
@@ -52529,10 +54772,20 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
         }
         if (fail == AIM_OK) {
             aim_wfx_apply_pair_rule(wfn, buf);
+            fail = aim_wfx_apply_ks_definition(wfn, buf);
+        }
+        if (fail == AIM_OK) {
             /* Exact full-state CI tensors are installed only after the file's operator declarations and pair rule
              * have been checked. Unsupported or mismatched archives remain available through the archive API and
              * do not replace an unavailable pair density with an orbital-exchange estimate. */
-            (void)aim_wfx_apply_exact_real_scalar_pair_archive(wfn, buf);
+            if (!wfn->ks_defined) (void)aim_wfx_apply_exact_real_scalar_pair_archive(wfn, buf);
+        }
+        /* London orbitals (CONVENTIONS.md Section 4.12): the electron count and the orthonormality are those of the
+         * phased functions, and the pair density is withheld, whatever the declarations above made of it. */
+        if (fail == AIM_OK && aim_wfn_london_active(wfn)) {
+            double london_err = NAN;
+            fail = aim_wfn_london_refresh(wfn, &london_err);
+            if (fail == AIM_OK && ortho_err_out && isfinite(london_err)) *ortho_err_out = london_err;
         }
         if (fail == AIM_OK && meta_out) {
             aim_wfn_get_frame_meta(wfn, meta_out, NULL);
@@ -52612,7 +54865,7 @@ AIM_INTERNAL aim_wfn *aim_wfx_load_wfn_buffer_internal(
 aim_wfn *aim_wfn_load_wfx_state(const char *path, int32_t wfx_state, int32_t density_kind,
                                    int32_t *status_out)
 {
-    if (wfx_state <= 0 || (density_kind != AIM_WFX_CI_UNRELAXED && density_kind != AIM_WFX_ZVEC_RELAXED)) {
+    if (wfx_state <= 0 || !aim_wfx_density_kind_is_state_rdm(density_kind)) {
         if (status_out) *status_out = AIM_ERR_ARG;
         return NULL;
     }
@@ -52623,7 +54876,7 @@ AIM_INTERNAL int aim_wfx_state_selector_valid(const aim_wfx_state_selector *sele
 {
     if (!selector ||
         (selector->density_kind != AIM_WFX_DEFAULT_ORBITALS &&
-         selector->density_kind != AIM_WFX_CI_UNRELAXED && selector->density_kind != AIM_WFX_ZVEC_RELAXED)) return 0;
+         !aim_wfx_density_kind_is_state_rdm(selector->density_kind))) return 0;
     if (selector->mode == AIM_WFX_SELECT_STATE_ID) return selector->state_id >= 0;
     return selector->mode == AIM_WFX_SELECT_NATIVE_ROOT && selector->native_root >= 0 &&
            (selector->native_root_index_base == 0 || selector->native_root_index_base == 1) &&
@@ -52685,8 +54938,7 @@ aim_wfn *aim_wfn_load_wfx_state_identity(
     size_t matches = 0u;
     int64_t selected_state_id = -1;
     int32_t selected_ordinal = 0;
-    const char *wanted_kind = selector->density_kind == AIM_WFX_DEFAULT_ORBITALS ? "PRIMARY_ORBITALS" :
-                              selector->density_kind == AIM_WFX_CI_UNRELAXED ? "CI_UNRELAXED" : "ZVEC_RELAXED";
+    const char *wanted_kind = aim_wfx_density_kind_token(selector->density_kind);
     if (status == AIM_OK && catalog == NULL) status = AIM_ERR_UNSUPPORTED;
     for (size_t i = 0u; status == AIM_OK && i < aim_rdm_archive_state_count(catalog); ++i) {
         aim_rdm_state candidate;
@@ -53168,6 +55420,12 @@ static int aim_wfx_4c_rdm_header(const char *header, const char *close, int32_t 
 
 static int aim_wfx_4c_pair_kind_matches(const char *pair_kind, const char *density_kind)
 {
+    /* a coupled-cluster 1-RDM belongs to the pair block of its own kind and to none else: its kind names UNRELAXED, but the
+     * pair of a CI or MCSCF state is not the pair of that density, and a coupled-cluster pair is nobody else's */
+    const int32_t density = aim_wfx_density_kind_from_token(density_kind);
+    const int32_t pair = aim_wfx_density_kind_from_token(pair_kind);
+    if (aim_wfx_density_kind_is_coupled_cluster(density) || aim_wfx_density_kind_is_coupled_cluster(pair))
+        return density == pair;
     const int unrelaxed = strstr(density_kind, "UNRELAXED") != NULL;
     const int relaxed = !unrelaxed && strstr(density_kind, "RELAXED") != NULL;
     const int pair_unrelaxed = strstr(pair_kind, "UNRELAXED") != NULL;
@@ -54747,11 +57005,7 @@ cleanup:
 
 static int aim_wfx_4c_kind(const char *kind)
 {
-    if (strcmp(kind, "CI_UNRELAXED") == 0) return AIM_WFX_CI_UNRELAXED;
-    if (strcmp(kind, "ZVEC_RELAXED") == 0) return AIM_WFX_ZVEC_RELAXED;
-    if (strcmp(kind, "DHF") == 0 || strcmp(kind, "SCF") == 0 ||
-        strcmp(kind, "PRIMARY_ORBITALS") == 0) return AIM_WFX_DEFAULT_ORBITALS;
-    return -1;
+    return (int)aim_wfx_density_kind_from_token(kind);
 }
 
 static int32_t aim_wfx_4c_catalog_link(
@@ -54759,7 +57013,7 @@ static int32_t aim_wfx_4c_catalog_link(
     int has_spinor_rdm, aim_rdm_wfx_link *one, aim_rdm_wfx_link *pair)
 {
     int has_ci_pair = 0;
-    int seen_default = 0, seen_ci = 0, seen_zvec = 0;
+    int seen_default = 0, seen_ci = 0, seen_zvec = 0, seen_cc = 0;
     int best_prio = 4;
 
     if (!selector) {
@@ -54798,9 +57052,15 @@ static int32_t aim_wfx_4c_catalog_link(
             } else if (kind == AIM_WFX_CI_UNRELAXED) {
                 if (seen_ci++) return AIM_ERR_PARSE;
                 prio = has_ci_pair ? 0 : 3;
+            } else if (kind == AIM_WFX_CC_LAMBDA_UNRELAXED || kind == AIM_WFX_EOM_CC_UNRELAXED) {
+                /* a coupled-cluster 1-RDM has the pair block of its own kind only (aim_wfx_4c_pair_kind_matches); two
+                 * of them in one state, or one beside a CI 1-RDM of the same priority, name no density by themselves */
+                if (seen_cc++) return AIM_ERR_PARSE;
+                prio = 3;
             } else {
                 continue;
             }
+            if (prio == best_prio && one->wfx_ordinal) return AIM_ERR_PARSE;
             if (prio < best_prio) {
                 best_prio = prio;
                 *one = link;
@@ -55744,12 +58004,17 @@ int32_t aim_wfx_4c_density_eval_pair_density(
     return AIM_OK;
 }
 
-static int32_t aim_wfx_4c_density_eval_internal(
+/* The contraction of the spinor 1-RDM over the components component_lo .. component_hi - 1 of the four (large alpha and beta,
+ * small alpha and beta): 0..4 is J^0, 0..2 the large-component density and 2..4 the small-component density, whose sum
+ * they are. */
+static int32_t aim_wfx_4c_density_eval_components(
     const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order, double *scratch,
+    int32_t component_lo, int32_t component_hi,
     double *rho_out, double grad_out[3], double hess_out[9])
 {
     if (!density || !xyz || !scratch || !rho_out || deriv_order < 0 || deriv_order > 2 ||
-        (deriv_order >= 1 && !grad_out) || (deriv_order >= 2 && !hess_out)) return AIM_ERR_ARG;
+        (deriv_order >= 1 && !grad_out) || (deriv_order >= 2 && !hess_out) ||
+        component_lo < 0 || component_hi > 4 || component_lo >= component_hi) return AIM_ERR_ARG;
     if (!aim_coords_ok(xyz, 3)) return AIM_ERR_RANGE;
     const int32_t n_act = density->n_active_spinors;
     if (n_act <= 0) {
@@ -55773,7 +58038,7 @@ static int32_t aim_wfx_4c_density_eval_internal(
         double d_re = density->nz_re[k];
         double d_im = density->nz_im[k];
         if (p == q && d_im == 0.0) {
-            for (int32_t component = 0; component < 4; ++component) {
+            for (int32_t component = component_lo; component < component_hi; ++component) {
                 size_t p_base = ((size_t)p * 4u + (size_t)component) * (size_t)n_jets;
                 const double *pr = psi_re + p_base;
                 const double *pi = psi_im + p_base;
@@ -55798,7 +58063,7 @@ static int32_t aim_wfx_4c_density_eval_internal(
             }
             continue;
         }
-        for (int32_t component = 0; component < 4; ++component) {
+        for (int32_t component = component_lo; component < component_hi; ++component) {
             size_t p0 = aim_wfx_4c_act_jet_index(p, component, 0, n_jets);
             size_t q0 = aim_wfx_4c_act_jet_index(q, component, 0, n_jets);
             rho += aim_wfx_4c_density_product(d_re, d_im, psi_re[p0], psi_im[p0], psi_re[q0], psi_im[q0]);
@@ -55845,6 +58110,22 @@ static int32_t aim_wfx_4c_density_eval_internal(
     return AIM_OK;
 }
 
+static int32_t aim_wfx_4c_density_eval_internal(
+    const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order, double *scratch,
+    double *rho_out, double grad_out[3], double hess_out[9])
+{
+    return aim_wfx_4c_density_eval_components(density, xyz, deriv_order, scratch, 0, 4, rho_out, grad_out, hess_out);
+}
+
+/* rho_S = psi_S^dagger psi_S of the small components alone, with its gradient and Hessian: the diagnostic of the boundary flux
+ * of the small component (aim_mc_integrate_basins). scratch holds 80 doubles per active spinor, as for the source. */
+AIM_INTERNAL int32_t aim_wfx_4c_density_eval_small(
+    const aim_wfx_4c_density *density, const double xyz[3], int32_t deriv_order, double *scratch,
+    double *rho_out, double grad_out[3], double hess_out[9])
+{
+    return aim_wfx_4c_density_eval_components(density, xyz, deriv_order, scratch, 2, 4, rho_out, grad_out, hess_out);
+}
+
 int32_t aim_wfx_4c_density_eval_point(
     const aim_wfx_4c_density *density, const double xyz_bohr[3], int32_t deriv_order,
     double *rho_out, double grad_out[3], double hess_out[9])
@@ -55860,6 +58141,24 @@ int32_t aim_wfx_4c_density_eval_point(
     if (!scratch) return AIM_ERR_NOMEM;
     int32_t status = aim_wfx_4c_density_eval_internal(
         density, xyz_bohr, deriv_order, scratch, rho_out, grad_out, hess_out);
+    free(scratch);
+    return status;
+}
+
+int32_t aim_wfx_4c_density_eval_small_point(
+    const aim_wfx_4c_density *density, const double xyz_bohr[3], int32_t deriv_order,
+    double *rho_out, double grad_out[3], double hess_out[9])
+{
+    if (!density || !xyz_bohr || !rho_out || deriv_order < 0 || deriv_order > 2) return AIM_ERR_ARG;
+    if (deriv_order >= 1 && !grad_out) return AIM_ERR_ARG;
+    if (deriv_order >= 2 && !hess_out) return AIM_ERR_ARG;
+    size_t n_scratch = 0;
+    if (!aim_wfx_4c_scratch_doubles(density, &n_scratch) || n_scratch > SIZE_MAX / sizeof(double)) {
+        return AIM_ERR_RANGE;
+    }
+    double *scratch = (double *)malloc(n_scratch * sizeof(double));
+    if (!scratch) return AIM_ERR_NOMEM;
+    int32_t status = aim_wfx_4c_density_eval_small(density, xyz_bohr, deriv_order, scratch, rho_out, grad_out, hess_out);
     free(scratch);
     return status;
 }
@@ -59167,7 +61466,8 @@ static int aim_pair_density_is_lost(const aim_wfn *wfn)
 {
     return wfn->nelec > 1.0 + 1e-10 &&
            (wfn->pair_unavailable || wfn->no_exchange || wfn->xc_tier == AIM_XC_EXACT_2RDM ||
-            wfn->xc_tier == AIM_XC_LOWRANK_MODES || (wfn->xc_tier == AIM_XC_NONE && wfn->n_xc_modes > 0));
+            wfn->xc_tier == AIM_XC_LOWRANK_MODES || wfn->xc_tier == AIM_XC_KS_DFT ||
+            (wfn->xc_tier == AIM_XC_NONE && wfn->n_xc_modes > 0));
 }
 
 int32_t aim_wfn_write_wide_wfn(const aim_wfn *wfn, const char *path)
@@ -59539,9 +61839,9 @@ static int aim_wfx_has_exact_real_scalar_pair(const aim_wfn *wfn, int32_t n_prim
                                                const double *mo_prim, const double *mo_prim_im)
 {
     if (!wfn || !wfn->rdm_archive || wfn->wfx_is_spinor || wfn->pair_unavailable || wfn->no_exchange ||
-        wfn->xc_tier != AIM_XC_EXACT_2RDM || wfn->wfx_density_kind == AIM_WFX_ZVEC_RELAXED ||
+        wfn->xc_tier != AIM_XC_EXACT_2RDM || aim_wfx_density_kind_has_no_pair_density(wfn->wfx_density_kind) ||
         (wfn->wfx_identity.identity_record_present &&
-         wfn->wfx_identity.density_kind == AIM_WFX_ZVEC_RELAXED)) return 0;
+         aim_wfx_density_kind_has_no_pair_density(wfn->wfx_identity.density_kind))) return 0;
     const aim_rdm_archive *archive = wfn->rdm_archive;
     const char *orbital_basis_id = NULL;
     if (aim_rdm_archive_get_wfx_orbital_basis_id(archive, &orbital_basis_id) != AIM_OK || !orbital_basis_id)
@@ -59781,9 +62081,8 @@ static int32_t aim_wfx_write_rdm_archive(aim_wfx_output *out, const aim_wfn *wfn
 static int32_t aim_wfx_write_1rdm_provenance(aim_wfx_output *out, const aim_wfn *wfn)
 {
     if (wfn->wfx_state == 0 && wfn->wfx_density_kind == AIM_WFX_DEFAULT_ORBITALS) return AIM_OK;
-    if (wfn->wfx_state <= 0 || (wfn->wfx_density_kind != AIM_WFX_CI_UNRELAXED &&
-                                wfn->wfx_density_kind != AIM_WFX_ZVEC_RELAXED)) return AIM_ERR_ARG;
-    const char *kind = wfn->wfx_density_kind == AIM_WFX_CI_UNRELAXED ? "CI_UNRELAXED" : "ZVEC_RELAXED";
+    if (wfn->wfx_state <= 0 || !aim_wfx_density_kind_is_state_rdm(wfn->wfx_density_kind)) return AIM_ERR_ARG;
+    const char *kind = aim_wfx_density_kind_token(wfn->wfx_density_kind);
     aim_wfx_output_printf(out, "<AIM WFX 1-RDM Provenance>\n %d %s\n</AIM WFX 1-RDM Provenance>\n",
                           (int)wfn->wfx_state, kind);
     return out->status;
@@ -59997,6 +62296,17 @@ static int32_t aim_wfx_write(const aim_wfn *wfn, const char *path, char **buffer
     if (aim_pair_density_is_lost(wfn) &&
         !aim_wfx_has_exact_real_scalar_pair(wfn, n_raw, mo_p, mo_p_im)) {
         aim_wfx_output_printf(out, "<AIM Pair Density Unavailable>\n 1\n</AIM Pair Density Unavailable>\n");
+    }
+    if (wfn->ks_defined) {
+        /* a Kohn-Sham model is written with its definition, so that a reader partitions the same state (4.11.14) */
+        char *definition = aim_ks_definition_format(&wfn->ks_def);
+        if (!definition) {
+            out->status = AIM_ERR_NOMEM;
+            goto done;
+        }
+        aim_wfx_output_printf(out, "<AIM Exchange-Correlation Functional Definition>\n%s</AIM Exchange-Correlation Functional Definition>\n",
+                              definition);
+        free(definition);
     }
     aim_wfx_output_printf(out, "<End of WFX File>\n");
 done:
@@ -60794,19 +63104,169 @@ static int32_t aim_scf_hvp_callback(void *user, int32_t n, const double *v, doub
     return rc;
 }
 
+/* A stationary point of the energy is a saddle when any direction has negative curvature, and one such direction is a proof: no
+ * eigenvalue has to be converged for it. Beyond the dense limit below the Lanczos process on the preconditioned operator
+ * A = S^-1 H S^-1 (S = diag(coordinate_scale), the whitened coordinates of the Newton solver, in which the spectrum of the
+ * Hessian is compact) searches for one. Its Ritz vector x is mapped back to the rotation coordinates, p = S^-1 x, and the
+ * curvature that is certified is the Rayleigh quotient of p with the Hessian H itself, recomputed with one more exact
+ * Hessian-vector product, below -1e-8 of the largest squared scale of the whitened coordinates (the orbital-gap curvature of the
+ * preconditioner, floored at 0.05; the dense classification measures against its largest eigenvalue). The
+ * Rayleigh quotient is an upper bound of the lowest eigenvalue, so a negative one certifies a negative mode whatever the
+ * convergence of the process. No negative direction in the budget leaves the state unclassified, never stable: the process is
+ * not a minimum certificate. The start vector is a fixed sequence, the process is deterministic, and the vectors are kept
+ * orthonormal (two passes of Gram-Schmidt), the Ritz pair is the lowest of the explicit projection Q^T A Q. */
+#define AIM_SCF_DENSE_STABILITY_MAX      64
+#define AIM_SCF_LANCZOS_MAX_ROTATIONS    400
+#define AIM_SCF_LANCZOS_MAX_AO           120   /* each step is a Fock build: the cost of the search is bounded by the size of the basis as well */
+#define AIM_SCF_LANCZOS_MAX_STEPS        40
+#define AIM_SCF_LANCZOS_MIN_STEPS        10
+
+static int32_t aim_scf_hessian_negative_mode(
+    aim_ctx *ctx, const aim_ints *ints, int32_t nao, int32_t m, int32_t n_closed, int32_t n_open,
+    const double *C, const double *Fa_mo, const double *Fb_mo, const int32_t *pair_p, const int32_t *pair_q,
+    int32_t nrot, const double *coordinate_scale,
+    int32_t *status_out, double *minimum_out, double *negative_vector_out)
+{
+    *status_out = AIM_SCF_STABILITY_UNCLASSIFIED;
+    *minimum_out = NAN;
+    if (!coordinate_scale || nrot < 1 || nrot > AIM_SCF_LANCZOS_MAX_ROTATIONS || nao > AIM_SCF_LANCZOS_MAX_AO) return AIM_OK;
+    const size_t n = (size_t)nrot;
+    const int32_t kmax = (nrot < AIM_SCF_LANCZOS_MAX_STEPS) ? nrot : AIM_SCF_LANCZOS_MAX_STEPS;
+    double hscale = 1.0;
+    for (int32_t k = 0; k < nrot; ++k) {
+        if (!(coordinate_scale[k] > 0.0) || !isfinite(coordinate_scale[k])) return AIM_OK;
+        hscale = fmax(hscale, coordinate_scale[k] * coordinate_scale[k]);
+    }
+    const double tolerance = 1e-8 * hscale;
+    double *Q = (double *)calloc((size_t)(kmax + 1) * n, sizeof(double));
+    double *w = (double *)calloc(n, sizeof(double));
+    double *phys = (double *)calloc(n, sizeof(double));
+    double *prod = (double *)calloc(n, sizeof(double));
+    double *T = (double *)calloc((size_t)kmax * (size_t)kmax, sizeof(double));
+    double *Tw = (double *)calloc((size_t)kmax * (size_t)kmax, sizeof(double));
+    double *Ty = (double *)calloc((size_t)kmax * (size_t)kmax, sizeof(double));
+    double *theta = (double *)calloc((size_t)kmax, sizeof(double));
+    if (!Q || !w || !phys || !prod || !T || !Tw || !Ty || !theta) {
+        free(Q); free(w); free(phys); free(prod); free(T); free(Tw); free(Ty); free(theta);
+        return AIM_ERR_NOMEM;
+    }
+    int32_t rc = AIM_OK;
+    /* The start vector: the rotations of the smallest diagonal curvature, the pairs of the smallest orbital-energy gap, where the
+     * instabilities of a closed shell live (the unit vectors of Davidson's start), and a tenth of a fixed generic sequence, so
+     * that no symmetry block of the Hessian is missed by the start. */
+    {
+        const int32_t n_low = (nrot < 24) ? nrot : 24;
+        for (int32_t t = 0; t < n_low; ++t) {
+            int32_t pick = -1;
+            for (int32_t k = 0; k < nrot; ++k) {
+                if (Q[k] >= 1.0) continue;   /* already taken */
+                if (pick < 0 || coordinate_scale[k] < coordinate_scale[pick]) pick = k;
+            }
+            if (pick >= 0) Q[pick] = 1.0;
+        }
+    }
+    double norm = 0.0;
+    for (int32_t k = 0; k < nrot; ++k) {
+        Q[k] += 0.1 * (sin(0.731 * (double)(k + 1)) + 0.5 * cos(0.417 * (double)(k + 1)));
+        norm += Q[k] * Q[k];
+    }
+    norm = sqrt(norm);
+    for (int32_t k = 0; k < nrot; ++k) Q[k] /= norm;
+    int32_t dim = 0;    /* the dimension of the Krylov space of the last Ritz decomposition */
+    double lowest_prev = 0.0, lowest_prev2 = 0.0;
+    for (int32_t j = 0; j < kmax && rc == AIM_OK; ++j) {
+        const double *qj = Q + (size_t)j * n;
+        for (int32_t k = 0; k < nrot; ++k) phys[k] = qj[k] / coordinate_scale[k];
+        rc = aim_scf_hessian_apply(ctx, ints, nao, m, n_closed, n_open, C, Fa_mo, Fb_mo,
+                                   pair_p, pair_q, nrot, phys, prod);
+        if (rc != AIM_OK) break;
+        for (int32_t k = 0; k < nrot; ++k) w[k] = prod[k] / coordinate_scale[k];   /* w = A q_j */
+        /* column j of the explicit projection Q^T A Q (the upper triangle; A is symmetric), and its Ritz decomposition */
+        for (int32_t i = 0; i <= j; ++i) {
+            double dot = 0.0;
+            for (int32_t k = 0; k < nrot; ++k) dot += Q[(size_t)i * n + (size_t)k] * w[k];
+            T[(size_t)i * (size_t)kmax + (size_t)j] = dot;
+        }
+        dim = j + 1;
+        for (int32_t i = 0; i < dim; ++i)
+            for (int32_t l = 0; l < dim; ++l)
+                Tw[(size_t)i * (size_t)dim + (size_t)l] = (i <= l) ? T[(size_t)i * (size_t)kmax + (size_t)l]
+                                                                   : T[(size_t)l * (size_t)kmax + (size_t)i];
+        rc = aim_dsyev(dim, Tw, theta, Ty);
+        if (rc != AIM_OK) break;
+        /* a Ritz value far below zero ends the search; so does a lowest Ritz value that is not negative and has not moved in
+         * its last two steps after AIM_SCF_LANCZOS_MIN_STEPS (the cost of the search on a stable state: it is not a proof, and
+         * the state stays unclassified); otherwise the budget is spent (or the space is invariant) */
+        const double move1 = (j >= 1) ? fabs(theta[0] - lowest_prev) : INFINITY;
+        const double move2 = (j >= 2) ? fabs(lowest_prev - lowest_prev2) : INFINITY;
+        lowest_prev2 = lowest_prev;
+        lowest_prev = theta[0];
+        if (theta[0] < -1e-3 || j + 1 == kmax) break;
+        if (j + 1 >= AIM_SCF_LANCZOS_MIN_STEPS && theta[0] >= 0.0 && move1 <= 1e-6 * fmax(1.0, fabs(theta[0])) &&
+            move2 <= 1e-6 * fmax(1.0, fabs(theta[0]))) break;
+        /* the next vector: A q_j orthogonalized against all the previous ones, twice */
+        for (int pass = 0; pass < 2; ++pass)
+            for (int32_t i = 0; i <= j; ++i) {
+                double dot = 0.0;
+                for (int32_t k = 0; k < nrot; ++k) dot += Q[(size_t)i * n + (size_t)k] * w[k];
+                for (int32_t k = 0; k < nrot; ++k) w[k] -= dot * Q[(size_t)i * n + (size_t)k];
+            }
+        double beta = 0.0;
+        for (int32_t k = 0; k < nrot; ++k) beta += w[k] * w[k];
+        beta = sqrt(beta);
+        if (!(beta > 1e-12) || !isfinite(beta)) break; /* an invariant subspace: the Ritz values are eigenvalues */
+        for (int32_t k = 0; k < nrot; ++k) Q[(size_t)(j + 1) * n + (size_t)k] = w[k] / beta;
+    }
+    if (rc == AIM_OK && dim > 0 && theta[0] < 0.0) {
+        /* the Ritz vector of the lowest Ritz value, in the rotation coordinates, and its curvature against H itself */
+        double pnorm = 0.0;
+        for (int32_t k = 0; k < nrot; ++k) {
+            double x = 0.0;
+            for (int32_t i = 0; i < dim; ++i) x += Ty[(size_t)i * (size_t)dim] * Q[(size_t)i * n + (size_t)k];
+            phys[k] = x / coordinate_scale[k];
+            pnorm += phys[k] * phys[k];
+        }
+        pnorm = sqrt(pnorm);
+        if (pnorm > 0.0 && isfinite(pnorm)) {
+            for (int32_t k = 0; k < nrot; ++k) phys[k] /= pnorm;
+            rc = aim_scf_hessian_apply(ctx, ints, nao, m, n_closed, n_open, C, Fa_mo, Fb_mo,
+                                       pair_p, pair_q, nrot, phys, prod);
+            if (rc == AIM_OK) {
+                double rayleigh = 0.0;
+                for (int32_t k = 0; k < nrot; ++k) rayleigh += phys[k] * prod[k];
+                if (isfinite(rayleigh) && rayleigh < -tolerance) {
+                    *status_out = AIM_SCF_STABILITY_UNSTABLE;
+                    *minimum_out = rayleigh;
+                    if (negative_vector_out) memcpy(negative_vector_out, phys, n * sizeof(double));
+                }
+            }
+        }
+    }
+    free(Q); free(w); free(phys); free(prod); free(T); free(Tw); free(Ty); free(theta);
+    return rc;
+}
+
 /* Exact dense inertia is inexpensive for small tangent spaces and gives incoming stationary
- * seeds a real minimum/saddle classification. Larger spaces remain explicitly unclassified. */
+ * seeds a real minimum/saddle classification. Larger spaces (up to AIM_SCF_LANCZOS_MAX_ROTATIONS, when the caller
+ * passes the coordinate scale of its whitened coordinates) are searched for a negative mode by
+ * aim_scf_hessian_negative_mode, which certifies an instability and never a minimum; the rest remain explicitly unclassified. */
 static int32_t aim_scf_hessian_stability(
     aim_ctx *ctx, const aim_ints *ints, int32_t nao, int32_t m, int32_t n_closed, int32_t n_open,
     const double *C, const double *Fa_mo, const double *Fb_mo, const int32_t *pair_p, const int32_t *pair_q,
-    int32_t nrot, int32_t *status_out, double *minimum_out, double *symmetry_error_out,
-    double *negative_vector_out)
+    int32_t nrot, const double *coordinate_scale, int32_t dense_limit, int32_t *status_out, double *minimum_out,
+    double *symmetry_error_out, double *negative_vector_out, int32_t *n_negative_out)
 {
     if (!status_out || !minimum_out || !symmetry_error_out || nrot < 1) return AIM_ERR_ARG;
     *status_out = AIM_SCF_STABILITY_UNCLASSIFIED;
     *minimum_out = NAN;
     *symmetry_error_out = NAN;
-    if (nrot > 64) return AIM_OK;
+    if (n_negative_out) *n_negative_out = 0;
+    if (nrot > dense_limit) {
+        const int32_t rc_search = aim_scf_hessian_negative_mode(ctx, ints, nao, m, n_closed, n_open, C, Fa_mo, Fb_mo, pair_p, pair_q,
+                                                                nrot, coordinate_scale, status_out, minimum_out, negative_vector_out);
+        if (rc_search == AIM_OK && *status_out == AIM_SCF_STABILITY_UNSTABLE && n_negative_out) *n_negative_out = 1;
+        return rc_search;
+    }
     if ((size_t)nrot > SIZE_MAX / (size_t)nrot / sizeof(double)) return AIM_ERR_RANGE;
     const size_t nn = (size_t)nrot * (size_t)nrot;
     double *H = (double *)calloc(nn, sizeof(double));
@@ -60858,6 +63318,11 @@ static int32_t aim_scf_hessian_stability(
             *minimum_out = evals[0];
             if (negative_vector_out)
                 for (int32_t i = 0; i < nrot; ++i) negative_vector_out[i] = V[(size_t)i * (size_t)nrot];
+            if (n_negative_out) {
+                int32_t count = 0;
+                while (count < nrot && evals[count] < -tol) ++count;
+                *n_negative_out = count;
+            }
         }
     }
     free(H); free(V); free(evals); free(unit); free(product);
@@ -61043,6 +63508,8 @@ typedef struct aim_scf_quality {
     double  hessian_min_eigenvalue;
     int32_t constrained_stability_status;
     double  constrained_hessian_min_eigenvalue;
+    int32_t n_negative_modes; /* certified negative eigenvalues of the unrestricted orbital Hessian: the exact count of the dense
+                               * inertia, at least one when only the negative-mode search certified the instability */
     int32_t n_split;
     double  split_spread, split_energy;
     int32_t split_members, split_occupied;
@@ -61820,7 +64287,12 @@ static int32_t aim_scf_split_analysis(int32_t nao, int32_t m, const double *S, c
 /* RHF / ROHF (Roothaan effective Fock operator) with a matrix-free analytic Newton Hessian. ints may be NULL for one electron.
  * C_out[nao * nao] holds the orbitals in columns, occupied first; e_out is the electronic energy. Every trial is an
  * orthogonal Cayley rotation in the nonredundant occupation-changing tangent space. The shared trust solver sees
- * whitened Euclidean coordinates and an exact symmetric Hessian-vector product, including exponential-chart curvature. */
+ * whitened Euclidean coordinates and an exact symmetric Hessian-vector product, including exponential-chart curvature.
+ * C_initial (nullable) is the start: a PACKED row-major [nao x n_initial] matrix with the leading dimension n_initial
+ * (orbitals in columns, occupied first; n_initial is the number of occupied orbitals or the retained overlap rank). It is not
+ * the layout of C_out, whose leading dimension is nao: a caller that restarts from an earlier C_out repacks its first
+ * n_initial columns (aim_scf_pack_start), as the legacy-orbital restart of the LOWEST route does and the effective-Fock start
+ * returns. */
 static int32_t aim_scf_rohf_density_certificate(
     const aim_wfn *basis, const aim_ints_sym *sym, int axial_exact, int32_t nao, int32_t m,
     const double *S, const double *H,
@@ -62037,7 +64509,7 @@ static int aim_geometry_scf_newton(
     int whole_levels, const aim_scf_force *force, aim_scf_quality *quality,
     const double *C_initial, int32_t n_initial, aim_scf_solve_report *solve_report,
     const aim_wfn *symmetry_basis, int symmetry_axial, int preserve_seed_identity,
-    int *seed_initially_stationary_out)
+    int *seed_initially_stationary_out, double tolerance_scale)
 {
     if (seed_initially_stationary_out) *seed_initially_stationary_out = 0;
     if (solve_report) {
@@ -62051,8 +64523,13 @@ static int aim_geometry_scf_newton(
     }
     if (!S || !H || !C_out || !e_out || nao < 1 || n_closed < 0 || n_open < 0 ||
         (C_initial && n_initial < n_closed + n_open) || (!C_initial && n_initial != 0) ||
-        !(initial_radius > 0.0) || !isfinite(initial_radius) || max_iter < 1) return 0;
+        !(initial_radius > 0.0) || !isfinite(initial_radius) || max_iter < 1 ||
+        !(tolerance_scale > 0.0) || !(tolerance_scale <= 1.0)) return 0;
     aim_error_detail_clear();
+    /* The stopping criteria are those of the declared convergence (AIM_NATIVE_SCF_GRADIENT_TOL, AIM_NATIVE_SCF_DENSITY_TOL); a
+     * polish of a state whose orientation about an axis is then fixed asks for a fraction of them. */
+    const double gradient_tol = AIM_NATIVE_SCF_GRADIENT_TOL * tolerance_scale;
+    const double density_tol = AIM_NATIVE_SCF_DENSITY_TOL * tolerance_scale;
     const int full_group_target = whole_levels == AIM_SCF_WHOLE_LEVELS_ROHF && sym &&
         aim_ints_sym_n_ops(sym) > 1 && symmetry_basis;
     if (full_group_target && rep) ++rep->rohf_target_solver_calls;
@@ -62460,13 +64937,15 @@ static int aim_geometry_scf_newton(
          * independently rounded C1 and symmetry paths remain within the declared raw-AO density
          * comparison after basis transformation. */
         double density_rotation = INFINITY;
-        if (gmax <= AIM_NATIVE_SCF_GRADIENT_TOL) {
+        if (gmax <= gradient_tol) {
             rc = aim_scf_rotation(m, n_closed, n_occ, Feff, &density_rotation);
             if (rc != AIM_OK) goto out;
         }
 
-        /* Recompute energy and S-orthogonality before declaring the current Hamiltonian stationary. */
-        if (gmax <= AIM_NATIVE_SCF_GRADIENT_TOL && density_rotation < 0.1 * AIM_NATIVE_SCF_DENSITY_TOL) {
+        /* Recompute energy and S-orthogonality before declaring the current Hamiltonian stationary. A polish (a fraction of the
+         * declared convergence) stops on the orbital gradient alone: its density criterion, the rotation that the gradient asks
+         * for over the orbital-energy gap, cannot be met below the gradient that rounding allows when the gap is small. */
+        if (gmax <= gradient_tol && (tolerance_scale < 1.0 || density_rotation < 0.1 * density_tol)) {
             failure_stage = "converged-state validation";
             rc = aim_dgemm(0, 0, nao, m, nao, 1.0, S, C, 0.0, T1);
             if (rc == AIM_OK) rc = aim_dgemm(1, 0, m, m, nao, 1.0, C, T1, 0.0, T2);
@@ -62485,6 +64964,15 @@ static int aim_geometry_scf_newton(
                     rc = aim_scf_check_aufbau(m, n_closed, n_open, Feff, quality);
                     if (rc != AIM_OK) goto out;
                 }
+                /* each stationary state is analysed on its own: a state reached by the escape from a saddle does not inherit the
+                 * split shells of the saddle */
+                quality->n_split = 0;
+                quality->split_spread = 0.0;
+                quality->split_energy = 0.0;
+                quality->split_members = 0;
+                quality->split_occupied = 0;
+                free(quality->split_V);
+                quality->split_V = NULL;
                 if (ev0 && C0 && sym) {
                     uint8_t act_ops[AIM_SYM_MAX_OPS];
                     double dfx = 0.0;
@@ -62502,9 +64990,18 @@ static int aim_geometry_scf_newton(
             if (rc != AIM_OK) goto out;
             int32_t stability = AIM_SCF_STABILITY_UNCLASSIFIED;
             double hessian_min = NAN, hessian_symmetry_error = NAN;
+            /* A state that this solver selects (not an incoming seed whose root is kept, and not a symmetry-preserving
+             * tangent) is also searched for a negative mode beyond the dense limit: a stationary saddle is not returned as
+             * a state, it is escaped below. */
+            const double *search_scale = (!tangent_basis && !preserve_seed_identity && tolerance_scale >= 1.0) ? coordinate_scale : NULL;
+            /* The symmetric closed-shell state that is asked for by name (the full-group target) is not escaped, it is labelled:
+             * its unrestricted inertia is computed densely up to the size of the search, so that a saddle says how many negative
+             * modes it has. The other states keep the dense limit of the classification. */
+            const int32_t dense_limit = (tangent_basis && n_open == 0) ? AIM_SCF_LANCZOS_MAX_ROTATIONS : AIM_SCF_DENSE_STABILITY_MAX;
+            int32_t n_negative = 0;
             rc = aim_scf_hessian_stability(ctx, ints, nao, m, n_closed, n_open, C, Fa_mo, Fb_mo,
-                                           pair_p, pair_q, nrot, &stability, &hessian_min,
-                                           &hessian_symmetry_error, physical_step);
+                                           pair_p, pair_q, nrot, search_scale, dense_limit, &stability, &hessian_min,
+                                           &hessian_symmetry_error, physical_step, &n_negative);
             if (rc != AIM_OK) goto out;
             int32_t constrained_stability = AIM_SCF_STABILITY_UNCLASSIFIED;
             double constrained_min = NAN, constrained_symmetry_error = NAN;
@@ -62518,6 +65015,7 @@ static int aim_geometry_scf_newton(
             if (quality) {
                 quality->stability_status = stability;
                 quality->hessian_min_eigenvalue = hessian_min;
+                quality->n_negative_modes = n_negative;
                 quality->constrained_stability_status = constrained_stability;
                 quality->constrained_hessian_min_eigenvalue = constrained_min;
             }
@@ -62546,20 +65044,41 @@ static int aim_geometry_scf_newton(
             }
             if (stability == AIM_SCF_STABILITY_UNSTABLE && !tangent_basis) {
                 if (solve_report) ++solve_report->iterations;
-                const double amplitude = 0.05;
-                for (int32_t k = 0; k < nrot; ++k) physical_step[k] *= amplitude;
-                rc = aim_scf_apply_cayley_step(m, nrot, pair_p, pair_q, physical_step, U, Utrial, NULL);
-                if (rc == AIM_OK) rc = aim_dgemm(0, 0, nao, m, m, 1.0, X, Utrial, 0.0, Ctrial);
-                if (rc != AIM_OK) goto out;
-                double escape_energy = 0.0;
-                rc = aim_scf_trial_energy(ctx, ints, sym, rep, nao, m, n_closed, n_open, H, Ctrial,
-                                          &escape_energy, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-                if (rc != AIM_OK) goto out;
-                if (escape_energy < energy - 64.0 * DBL_EPSILON * fmax(1.0, fabs(energy))) {
-                    memcpy(U, Utrial, mm * sizeof(double));
+                /* The mode (a unit vector of rotations) is followed and its opposite is followed too, at three amplitudes, near a
+                 * bifurcation a cubic term can make one sign and a smaller amplitude the lower; the lowest energy under that of the
+                 * saddle is taken. */
+                static const double amplitudes[3] = {0.05, 0.02, 0.005};
+                double *mode = (double *)malloc((size_t)nrot * sizeof(double));
+                double *U_best = (double *)malloc(mm * sizeof(double));
+                if (!mode || !U_best) { free(mode); free(U_best); rc = AIM_ERR_NOMEM; goto out; }
+                memcpy(mode, physical_step, (size_t)nrot * sizeof(double));
+                double best_escape = energy - 64.0 * DBL_EPSILON * fmax(1.0, fabs(energy));
+                int have_escape = 0;
+                for (int ia = 0; ia < 3 && rc == AIM_OK; ++ia) {
+                    for (int sg = 0; sg < 2 && rc == AIM_OK; ++sg) {
+                        for (int32_t k = 0; k < nrot; ++k) physical_step[k] = (sg ? -1.0 : 1.0) * amplitudes[ia] * mode[k];
+                        rc = aim_scf_apply_cayley_step(m, nrot, pair_p, pair_q, physical_step, U, Utrial, NULL);
+                        if (rc == AIM_OK) rc = aim_dgemm(0, 0, nao, m, m, 1.0, X, Utrial, 0.0, Ctrial);
+                        double escape_energy = 0.0;
+                        if (rc == AIM_OK)
+                            rc = aim_scf_trial_energy(ctx, ints, sym, rep, nao, m, n_closed, n_open, H, Ctrial,
+                                                      &escape_energy, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                        if (rc == AIM_OK && escape_energy < best_escape) {
+                            best_escape = escape_energy;
+                            memcpy(U_best, Utrial, mm * sizeof(double));
+                            have_escape = 1;
+                        }
+                    }
+                }
+                free(mode);
+                if (rc != AIM_OK) { free(U_best); goto out; }
+                if (have_escape) {
+                    memcpy(U, U_best, mm * sizeof(double));
+                    free(U_best);
                     radius = fmax(radius, 0.15);
                     continue;
                 }
+                free(U_best);
                 rc = AIM_ERR_CONVERGE;
                 (void)aim_error_detail_set("the stationary HF point has a negative exact orbital-Hessian mode but an energy-lowering escape step was not resolved");
                 goto out;
@@ -63601,6 +66120,11 @@ out:
     return done;
 }
 
+static int32_t aim_scf_axial_orientation(
+    aim_ctx *ctx, const aim_ints *ints, const aim_ints_sym *sym, aim_scf_sym_report *srep, const aim_wfn *basis,
+    int32_t nao, int32_t n_closed, int32_t n_open, const double *S, const double *H,
+    const double *electric_field_xyz, double *C_orb, double *e_scf);
+
 aim_wfn *aim_wfn_scf_shells_target_field(
     aim_ctx *ctx,
     int32_t n_atoms,
@@ -63784,14 +66308,14 @@ aim_wfn *aim_wfn_scf_shells_target_field(
              * analytic Newton step; the lowest aufbau stationary state is retained. */
             static const double radius[4] = {0.15, 0.45, 1.2, 2.5};
             static const int max_iter[4] = {120, 180, 260, 360};
-            double *C_try = (double *)malloc(nn * sizeof(double));
+            double *C_try = (double *)calloc(nn, sizeof(double)); /* zeroed: with a dependent basis only m columns are written */
             for (int attempt = 0; C_try && attempt < 4 && !(converged && (attempt >= 2 || !ints)); ++attempt) {
                 double e_try = 0.0;
                 aim_scf_quality q_try;
                 memset(&q_try, 0, sizeof(q_try));
                 if (!aim_geometry_scf_newton(ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
                                               radius[attempt], max_iter[attempt], C_try, &e_try, 0, NULL, &q_try,
-                                              NULL, 0, NULL, seed, axial_exact, 0, NULL)) {
+                                              NULL, 0, NULL, seed, axial_exact, 0, NULL, 1.0)) {
                     free(q_try.split_V);
                     continue;
                 }
@@ -63825,7 +66349,7 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                 int32_t ok_unrestricted_stability = AIM_SCF_STABILITY_UNCLASSIFIED;
                 int32_t ok_constrained_stability = AIM_SCF_STABILITY_UNCLASSIFIED;
                 srep.e_sym_filled = srep.e_sym_emptied = 0.0;
-                double *C_sym = (double *)malloc(nn * sizeof(double));
+                double *C_sym = (double *)calloc(nn, sizeof(double));
                 for (int v = 0; C_sym && v < 2; ++v) {
                     aim_scf_force force;
                     force.V = q_best.split_V;
@@ -63838,7 +66362,7 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                         memset(&q_sym, 0, sizeof(q_sym));
                         const int conv_sym = aim_geometry_scf_newton(ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
                                                                       radius[a], max_iter[a], C_try, &e_sym, 1, &force, &q_sym,
-                                                                      NULL, 0, NULL, seed, axial_exact, 0, NULL);
+                                                                      NULL, 0, NULL, seed, axial_exact, 0, NULL, 1.0);
                         const int symmetric_density = (q_sym.n_split == 0);
                         free(q_sym.split_V);
                         if (!conv_sym || !symmetric_density) continue;
@@ -63953,7 +66477,7 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                             ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
                             radius[a], max_iter[a], C_sym, &e_sym,
                             AIM_SCF_WHOLE_LEVELS_ROHF, NULL, &q_sym, C_start, scf_rank,
-                            &solve_attempt, seed, axial_exact, 0, NULL);
+                            &solve_attempt, seed, axial_exact, 0, NULL, 1.0);
                         aim_scf_rohf_rank0_attempt_append(&srep, "core0", attempt, radius[a], max_iter[a], &solve_attempt);
                         if (conv_sym) {
                             double da = NAN, db = NAN;
@@ -64057,7 +66581,7 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                                     ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
                                     radius[a], max_iter[a], C_sym, &e_try,
                                     AIM_SCF_WHOLE_LEVELS_ROHF, NULL, &q_try,
-                                    C_reseed, scf_rank, &solve_attempt, seed, axial_exact, 0, NULL);
+                                    C_reseed, scf_rank, &solve_attempt, seed, axial_exact, 0, NULL, 1.0);
                                 if (reseed_rank == 0)
                                     aim_scf_rohf_rank0_attempt_append(
                                         &srep, "eff0", attempt, radius[a], max_iter[a], &solve_attempt);
@@ -64127,6 +66651,7 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                     srep.rohf_target_aufbau_ok = q_full.aufbau_ok;
                     srep.rohf_target_unrestricted_stability = q_full.stability_status;
                     srep.rohf_target_unrestricted_hessian_min = q_full.hessian_min_eigenvalue;
+                    srep.rohf_target_unrestricted_negative_modes = q_full.n_negative_modes;
                     srep.rohf_target_constrained_stability = q_full.constrained_stability_status;
                     srep.rohf_target_constrained_hessian_min = q_full.constrained_hessian_min_eigenvalue;
                     if (q_full.aufbau_ok &&
@@ -64154,6 +66679,12 @@ aim_wfn *aim_wfn_scf_shells_target_field(
             if (converged) aim_error_detail_clear();
             free(q_best.split_V);
             q_best.split_V = NULL;
+            /* a state that breaks the continuous axial group is polished and put in its canonical orientation; the full-group
+             * state of the target is invariant and is left alone (aim_scf_axial_orientation) */
+            if (converged && ints) {
+                (void)aim_scf_axial_orientation(ctx, ints, sym, &srep, seed, nao, n_closed, n_open, S, H, electric_field_xyz,
+                                                C_orb, &e_scf);
+            }
         }
         aim_ints_sym_destroy(sym);
         aim_ints_destroy(ints);
@@ -64280,6 +66811,16 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                      (srep.e_sym_filled != 0.0 && srep.e_sym_emptied != 0.0) ? ": genuine broken symmetry" : "");
         }
         aim_error_detail_set("%s", srep.flag);
+    } else if (srep.axial_orbit) {
+        /* a state whose density breaks the continuous axial group without splitting the occupations of a degenerate level of
+         * the core Hamiltonian (N2 in the compact basis, the triplet O2): said, and not compared */
+        snprintf(srep.flag, sizeof(srep.flag),
+                 "symmetry-broken solution: the density breaks the continuous axial symmetry of the molecule (a continuous orbit of "
+                 "states of equal energy, relative range %.3g of the orientation functional) and %s; its symmetric "
+                 "configurations were not compared; the symmetric multiconfigurational state is available through GASSCF",
+                 srep.axial_variation, srep.axial_oriented ? "is returned in a canonical orientation"
+                                                          : "its orientation about the axis could not be fixed");
+        aim_error_detail_set("%s", srep.flag);
     }
     if (srep.rohf_symmetry_group_kind != 0 && (n_open > 0 || target == AIM_SCF_TARGET_FULL_GROUP)) {
         const char *group_kind = (srep.rohf_symmetry_group_kind == 2) ? "continuous axial group" : "finite full group";
@@ -64304,15 +66845,32 @@ aim_wfn *aim_wfn_scf_shells_target_field(
                      srep.rohf_reference_beta_defect, group_kind);
         } else if (srep.rohf_target_status == 3 && srep.rohf_target_used &&
                    isfinite(srep.rohf_reference_energy)) {
+            /* The symmetric stationary state that was asked for by name, not the lowest state. A closed-shell one whose orbital
+             * Hessian has certified negative modes is a saddle of the energy: a lower state exists, and it breaks the symmetry
+             * when the tangent of the symmetry-preserving rotations is stable (otherwise the lowering is also within the symmetric
+             * states). */
+            char saddle[200];
+            if (srep.rohf_target_unrestricted_stability == AIM_SCF_STABILITY_UNSTABLE && n_open == 0)
+                snprintf(saddle, sizeof(saddle), "a saddle of the energy with %d certified negative orbital-Hessian modes (lowest curvature %.3g Ha)%s",
+                         (int)srep.rohf_target_unrestricted_negative_modes, srep.rohf_target_unrestricted_hessian_min,
+                         (srep.rohf_target_constrained_stability == AIM_SCF_STABILITY_STABLE)
+                             ? ", whose lowering directions break the symmetry" : "");
+            else
+                snprintf(saddle, sizeof(saddle), "unrestricted stability %s", unrestricted_stability);
             snprintf(srep.flag, sizeof(srep.flag),
-                     "full-group %s candidate returned (E %.9f Ha, alpha/beta defects %.3g/%.3g); the ordinary %s reference was E %.9f Ha; unrestricted stability %s, symmetry-preserving tangent stability %s",
+                     "full-group %s candidate returned (E %.9f Ha, alpha/beta defects %.3g/%.3g): the symmetric stationary state that was asked for, not the lowest state; the ordinary %s reference was E %.9f Ha; %s; symmetry-preserving tangent stability %s",
                      state_kind, srep.rohf_target_energy, srep.rohf_target_alpha_defect, srep.rohf_target_beta_defect,
-                     reference, srep.rohf_reference_energy, unrestricted_stability, constrained_stability);
+                     reference, srep.rohf_reference_energy, saddle, constrained_stability);
         } else if (srep.rohf_target_status == 3 && srep.rohf_target_used) {
+            char negative[120];
+            negative[0] = '\0';
+            if (srep.rohf_target_unrestricted_stability == AIM_SCF_STABILITY_UNSTABLE && n_open == 0)
+                snprintf(negative, sizeof(negative), " (%d certified negative orbital-Hessian modes, lowest curvature %.3g Ha)",
+                         (int)srep.rohf_target_unrestricted_negative_modes, srep.rohf_target_unrestricted_hessian_min);
             snprintf(srep.flag, sizeof(srep.flag),
-                     "full-group %s candidate returned (E %.9f Ha, alpha/beta defects %.3g/%.3g); ordinary lowest-root attempts did not converge; unrestricted stability %s, symmetry-preserving tangent stability %s",
+                     "full-group %s candidate returned (E %.9f Ha, alpha/beta defects %.3g/%.3g): the symmetric stationary state that was asked for, not the lowest state; ordinary lowest-root attempts did not converge; unrestricted stability %s%s, symmetry-preserving tangent stability %s",
                      state_kind, srep.rohf_target_energy, srep.rohf_target_alpha_defect,
-                     srep.rohf_target_beta_defect, unrestricted_stability, constrained_stability);
+                     srep.rohf_target_beta_defect, unrestricted_stability, negative, constrained_stability);
         } else if (srep.rohf_target_status == 3 &&
                    srep.rohf_target_unrestricted_stability == AIM_SCF_STABILITY_UNSTABLE) {
             snprintf(srep.flag, sizeof(srep.flag),
@@ -64505,20 +67063,252 @@ static int aim_scf_lowest_candidate_precedes(
     return start_id < best_start_id;
 }
 
-static int aim_scf_lowest_split_branch_certified(
-    const aim_scf_quality *quality, int matches_legacy_branch, const aim_scf_sym_report *sym_report)
+/* The symmetric configurations of a split shell: the level V [nao x d] (the core-Hamiltonian orbitals of the most split level)
+ * held occupied (the shell completed) and empty (the shell emptied) in a legacy SCF whose occupations are whole degenerate
+ * levels, so that every density is invariant under the group. e_filled and e_emptied are the electronic energies of the two
+ * configurations (have_filled, have_emptied: the run converged to a symmetric configuration), e_any the lowest of the two, e_ok
+ * the lowest that is an aufbau state, whose orbitals are left in C_sym_best (nullable). C_work [nao x nao] is scratch. The
+ * comparison depends on the shell and the Hamiltonian, not on the broken state.
+ *
+ * A converged run is a symmetric configuration of the comparison only when it is one: its density is invariant under the whole
+ * group of the integrals (checked on the density itself, aim_ints_sym_select, as the legacy SCF does before it analyses a split;
+ * a density can break the group by mixing distinct levels without splitting a degenerate one) and leaves no shell split, and the
+ * level is occupied or empty as the run asked, the weight of the level in the occupied space being more than half of its members
+ * for the shell completed and less than half for the shell emptied. A run that is not (the occupations of whole levels that contain
+ * the level cannot be made with the electrons there are, or the forced pull does not apply: an open shell) is discarded, and the
+ * next attempt is made. */
+typedef struct aim_scf_symmetric_result {
+    int    have_any, any_filled, have_ok, ok_filled, have_filled, have_emptied;
+    double e_any, e_ok, e_filled, e_emptied;
+} aim_scf_symmetric_result;
+
+/* the weight of the level V [nao x d] in the occupied space of the orbitals C (leading dimension nao, the n_occ occupied first):
+ * the sum over the members of the squared norm of their projection, between 0 and d; NAN when it cannot be computed */
+static double aim_scf_level_weight(int32_t nao, int32_t n_occ, int32_t d, const double *S, const double *C, const double *V)
 {
-    if (!quality || !sym_report) return 0;
+    if (nao < 1 || n_occ < 1 || d < 1 || !S || !C || !V) return NAN;
+    double *SV = (double *)malloc((size_t)nao * (size_t)d * sizeof(double));
+    if (!SV) return NAN;
+    double w = NAN;
+    if (aim_dgemm(0, 0, nao, d, nao, 1.0, S, V, 0.0, SV) == AIM_OK) {
+        w = 0.0;
+        for (int32_t i = 0; i < n_occ; ++i)
+            for (int32_t j = 0; j < d; ++j) {
+                double dot = 0.0;
+                for (int32_t mu = 0; mu < nao; ++mu) dot += C[(size_t)mu * (size_t)nao + (size_t)i] * SV[(size_t)mu * (size_t)d + (size_t)j];
+                w += dot * dot;
+            }
+    }
+    free(SV);
+    return w;
+}
+
+static void aim_scf_symmetric_comparison(
+    aim_ctx *ctx, const aim_ints *ints, const aim_ints_sym *sym, aim_scf_sym_report *srep,
+    int32_t nao, int32_t n_closed, int32_t n_open, const double *S, const double *H,
+    const double *split_V, int32_t split_members, double *C_work, double *C_sym_best,
+    aim_scf_symmetric_result *out)
+{
+    static const double shift[4] = {0.0, 0.0, 0.3, 1.0};
+    static const int damped[4] = {1, 0, 1, 1};
+    static const int max_iter[4] = {120, 60, 200, 400};
+    static const int sign_of[2] = {1, -1};
+    static const int sym_attempt[2] = {0, 3};
+    const size_t nn = (size_t)nao * (size_t)nao;
+    memset(out, 0, sizeof(*out));
+    for (int v = 0; v < 2; ++v) {
+        aim_scf_force force;
+        force.V = split_V;
+        force.d = split_members;
+        force.sign = sign_of[v];
+        for (int k = 0; k < 2; ++k) {
+            const int a = sym_attempt[k];
+            double e_sym = 0.0;
+            aim_scf_quality q_sym;
+            memset(&q_sym, 0, sizeof(q_sym));
+            ++srep->normal_newton_legacy_attempts;
+            const int conv_sym = aim_geometry_scf_legacy(
+                ctx, ints, sym, srep, nao, n_closed, n_open, S, H,
+                shift[a], damped[a], max_iter[a], C_work, &e_sym, 1, &force, &q_sym);
+            free(q_sym.split_V);
+            if (!conv_sym || !isfinite(e_sym)) continue;
+            if (q_sym.n_split > 0) continue;       /* a split density is not a symmetric configuration */
+            const double w = aim_scf_level_weight(nao, n_closed + n_open, split_members, S, C_work, split_V);
+            const double half = 0.5 * (double)split_members;
+            if (!isfinite(w) || (sign_of[v] > 0 ? !(w > half) : !(w < half))) continue;   /* the level is not as asked */
+            if (sym) {
+                /* the density of the run, one spin, against the whole group */
+                double *Dc = (double *)malloc(nn * sizeof(double));
+                int invariant = 0;
+                if (Dc) {
+                    const int32_t n_occ_run = n_closed + n_open;
+                    for (int32_t mu = 0; mu < nao; ++mu)
+                        for (int32_t nu = 0; nu < nao; ++nu) {
+                            double d = 0.0;
+                            for (int32_t i = 0; i < n_occ_run; ++i)
+                                d += C_work[(size_t)mu * (size_t)nao + (size_t)i] * C_work[(size_t)nu * (size_t)nao + (size_t)i];
+                            Dc[(size_t)mu * (size_t)nao + (size_t)nu] = d;
+                        }
+                    uint8_t act_ops[AIM_SYM_MAX_OPS];
+                    double dfx = 0.0;
+                    const int32_t n_act = aim_ints_sym_select(sym, 1, Dc, AIM_SCF_SPLIT_DENSITY_TOL, act_ops, &dfx);
+                    invariant = (n_act >= 0 && n_act >= aim_ints_sym_n_ops(sym));
+                }
+                free(Dc);
+                if (!invariant) continue;
+            }
+            if (sign_of[v] > 0) { out->e_filled = e_sym; out->have_filled = 1; }
+            else { out->e_emptied = e_sym; out->have_emptied = 1; }
+            if (!out->have_any || e_sym < out->e_any) {
+                out->e_any = e_sym;
+                out->any_filled = sign_of[v] > 0;
+                out->have_any = 1;
+            }
+            if (q_sym.aufbau_ok && (!out->have_ok || e_sym < out->e_ok)) {
+                out->e_ok = e_sym;
+                out->ok_filled = sign_of[v] > 0;
+                if (C_sym_best) memcpy(C_sym_best, C_work, nn * sizeof(double));
+                out->have_ok = 1;
+            }
+            break;
+        }
+    }
+}
+
+/* A split shell, the symmetric configurations of its comparison, and the energy of the broken state that the shell belongs to.
+ * The comparison belongs to the shell, the level (its core-Hamiltonian energy and its number of members) of the broken state it
+ * was made for, whichever member of the orbit of equal states (the rotations about the axis of a linear molecule) that state is; a
+ * candidate of the same level is the broken state that was compared, and a candidate of another level has not been compared. All
+ * energies are electronic. */
+typedef struct aim_scf_shell_comparison {
+    int     done;          /* a comparison was made */
+    double  level_energy;  /* core-Hamiltonian energy of the compared shell */
+    int32_t level_members, level_occupied;
+    double  level_spread;
+    double  e_source;      /* the energy of the broken state that the comparison was made for */
+    aim_scf_symmetric_result sym;
+} aim_scf_shell_comparison;
+#define AIM_SCF_MAX_COMPARISONS 4
+
+/* the comparison of the shell of the candidate q (the same level); NULL when its shell was not compared */
+static const aim_scf_shell_comparison *aim_scf_find_comparison(
+    const aim_scf_quality *q, const aim_scf_shell_comparison *cmps, int32_t n_cmp)
+{
+    if (!q || !cmps) return NULL;
+    for (int32_t i = 0; i < n_cmp; ++i) {
+        const aim_scf_shell_comparison *c = &cmps[i];
+        if (!c->done) continue;
+        if (c->level_members > 0 && q->split_members == c->level_members && isfinite(c->level_energy) &&
+            fabs(q->split_energy - c->level_energy) <= 1e-9 * fmax(1.0, fabs(c->level_energy))) return c;
+    }
+    return NULL;
+}
+
+/* A state with a split shell (a broken symmetry of a degenerate level of the core Hamiltonian) is returned only after the symmetric
+ * configurations of that shell were compared with it: the shell completed and the shell emptied, converged with whole degenerate
+ * levels (aim_scf_symmetric_comparison). It is certified when at least one symmetric configuration of the shell converged (a
+ * comparison that found none established nothing) and either none is an aufbau state or the energy of the candidate is not above
+ * the lowest symmetric aufbau one. The comparison that applies is returned in *cmp_out (NULL when the shell was not compared). */
+static int aim_scf_lowest_split_branch_certified(
+    const aim_scf_quality *quality, double energy_electronic,
+    const aim_scf_shell_comparison *cmps, int32_t n_cmp, const aim_scf_shell_comparison **cmp_out)
+{
+    if (cmp_out) *cmp_out = NULL;
+    if (!quality) return 0;
     if (quality->n_split == 0) return 1;
-    if (!sym_report->symmetric_tried || !isfinite(sym_report->e_broken) || !matches_legacy_branch) return 0;
-    if (!sym_report->symmetric_aufbau_found) return 1;
-    return isfinite(sym_report->e_symmetric_aufbau) &&
-           sym_report->e_broken <= sym_report->e_symmetric_aufbau + AIM_NATIVE_SCF_ROOT_TIE_TOL;
+    const aim_scf_shell_comparison *c = aim_scf_find_comparison(quality, cmps, n_cmp);
+    if (cmp_out) *cmp_out = c;
+    if (!c || !isfinite(energy_electronic) || !c->sym.have_any) return 0;   /* not compared, or none converged: unresolved */
+    if (!c->sym.have_ok) return 1;
+    return energy_electronic <= c->sym.e_ok + AIM_NATIVE_SCF_ROOT_TIE_TOL;
+}
+
+/* Run the symmetric comparison for the shell of the split state qs (the legacy state, or a Newton state) of electronic energy
+ * source_energy and record it in cmp. C_sym [nao x nao] (nullable) receives the orbitals of the lowest symmetric aufbau
+ * configuration. The runs report into a copy of the report (their symmetry statistics are not those of the state that is returned),
+ * and only the count of their attempts is kept. The report of the state that is returned is written from the comparison that
+ * belongs to it (aim_scf_publish_comparison). */
+static void aim_scf_compare_shell(
+    aim_ctx *ctx, const aim_ints *ints, const aim_ints_sym *sym, aim_scf_sym_report *srep,
+    int32_t nao, int32_t n_closed, int32_t n_open, const double *S, const double *H,
+    const aim_scf_quality *qs, double source_energy, double *C_work, double *C_sym,
+    aim_scf_shell_comparison *cmp)
+{
+    memset(cmp, 0, sizeof(*cmp));
+    aim_scf_sym_report *scratch = (aim_scf_sym_report *)malloc(sizeof(*scratch));
+    if (!scratch) return;                       /* not compared: nothing is certified */
+    memcpy(scratch, srep, sizeof(*scratch));
+    aim_scf_symmetric_comparison(ctx, ints, sym, scratch, nao, n_closed, n_open, S, H, qs->split_V, qs->split_members, C_work, C_sym, &cmp->sym);
+    srep->normal_newton_legacy_attempts = scratch->normal_newton_legacy_attempts;
+    free(scratch);
+    cmp->done = 1;
+    cmp->level_energy = qs->split_energy;
+    cmp->level_members = qs->split_members;
+    cmp->level_occupied = qs->split_occupied;
+    cmp->level_spread = qs->split_spread;
+    cmp->e_source = source_energy;
+}
+
+/* The comparison in the report of the state that is returned: the energies (total) of the two symmetric configurations, the
+ * lowest of them, the lowest aufbau one, the shell. e_broken_electronic is the energy of the broken state that is returned (or, with
+ * used, of the one that the symmetric configuration replaced); with used the aufbau symmetric configuration is the state. */
+static void aim_scf_publish_comparison(
+    aim_scf_sym_report *srep, const aim_scf_shell_comparison *cmp, double v_nn, double e_broken_electronic, int used)
+{
+    const aim_scf_symmetric_result *res = &cmp->sym;
+    srep->symmetric_tried = 1;
+    srep->symmetric_used = used ? 1 : 0;
+    srep->e_broken = e_broken_electronic + v_nn;
+    srep->e_sym_filled = res->have_filled ? res->e_filled + v_nn : 0.0;
+    srep->e_sym_emptied = res->have_emptied ? res->e_emptied + v_nn : 0.0;
+    srep->e_symmetric = res->have_any ? res->e_any + v_nn : 0.0;
+    srep->symmetric_filled = res->have_any ? (res->any_filled ? 1 : 0) : 0;
+    if (used && res->have_ok) {           /* the configuration that is the state: its energy and its occupation */
+        srep->e_symmetric = res->e_ok + v_nn;
+        srep->symmetric_filled = res->ok_filled ? 1 : 0;
+    }
+    srep->symmetric_aufbau_found = res->have_ok ? 1 : 0;
+    srep->e_symmetric_aufbau = res->have_ok ? res->e_ok + v_nn : NAN;
+    srep->compared_shell_members = cmp->level_members;
+    srep->compared_shell_occupied = cmp->level_occupied;
+    srep->compared_shell_energy = cmp->level_energy;
+    srep->compared_shell_spread = cmp->level_spread;
+}
+
+/* no comparison belongs to the state that is returned */
+static void aim_scf_clear_comparison(aim_scf_sym_report *srep)
+{
+    srep->symmetric_tried = 0;
+    srep->symmetric_used = 0;
+    srep->e_broken = 0.0;
+    srep->e_sym_filled = srep->e_sym_emptied = 0.0;
+    srep->e_symmetric = 0.0;
+    srep->symmetric_filled = 0;
+    srep->symmetric_aufbau_found = 0;
+    srep->e_symmetric_aufbau = NAN;
+    srep->compared_shell_members = srep->compared_shell_occupied = 0;
+    srep->compared_shell_energy = srep->compared_shell_spread = 0.0;
+}
+
+/* The two layouts of an orbital matrix in this file. The solver aim_geometry_scf_newton writes its orbitals C_out with the
+ * leading dimension nao (row mu holds the nao columns of AO mu; the first m columns are the retained ones, occupied first)
+ * and reads a start C_initial as a PACKED [nao x n_initial] matrix, whose leading dimension is n_initial. Handing a C_out
+ * back as a start reads it with the wrong stride whenever n_initial < nao, a scrambled determinant (the legacy-orbital restart
+ * of the LOWEST route did, and a symmetry-broken closed shell never matched its own branch again). This copies the first
+ * n_cols columns of a nao-stride matrix into a packed [nao x n_cols] one. */
+static void aim_scf_pack_start(int32_t nao, int32_t n_cols, const double *C_stride_nao, double *C_packed)
+{
+    for (int32_t mu = 0; mu < nao; ++mu)
+        memcpy(C_packed + (size_t)mu * (size_t)n_cols, C_stride_nao + (size_t)mu * (size_t)nao,
+               (size_t)n_cols * sizeof(double));
 }
 
 /* Build a deterministic Roothaan effective-Fock start from the core-Hamiltonian determinant, then return
  * its canonical occupied eigenspace for an independent analytic Newton solve. The integrals and Hamiltonian
- * remain the actual problem; the effective Fock is used only to prepare the initial orbitals. */
+ * remain the actual problem; the effective Fock is used only to prepare the initial orbitals.
+ * C_core is a solver output (leading dimension nao). C_fock is returned PACKED, [nao x m] with the leading dimension m of the
+ * retained overlap rank, which is the layout that the solver reads for a start (aim_scf_pack_start); with nao columns kept
+ * (a basis without linear dependence) the two layouts are one. */
 static int32_t aim_scf_effective_fock_start(
     aim_ctx *ctx, const aim_ints *ints, const aim_ints_sym *sym, aim_scf_sym_report *rep,
     int32_t nao, int32_t n_closed, int32_t n_open, const double *S, const double *H,
@@ -64565,13 +67355,280 @@ static int32_t aim_scf_effective_fock_start(
     if (rc == AIM_OK) rc = aim_dgemm(0, 0, nao, m, m, 1.0, X, U, 0.0, Ctmp);
     if (rc == AIM_OK) {
         memset(C_fock, 0, nn * sizeof(double));
-        for (int32_t mu = 0; mu < nao; ++mu)
-            memcpy(C_fock + (size_t)mu * (size_t)nao,
-                   Ctmp + (size_t)mu * (size_t)m, (size_t)m * sizeof(double));
+        memcpy(C_fock, Ctmp, (size_t)nao * (size_t)m * sizeof(double));
         *m_out = m;
     }
     free(Se); free(Us); free(X); free(Fao); free(T); free(Fmo); free(evals); free(U); free(Ctmp);
     return rc;
+}
+
+/* ---- the orientation of a state with a continuous orbit ---------------------------------------------------------------------
+ * The nuclei of a linear molecule (and a field along its axis) have the continuous axial group. A state that breaks it, as the
+ * lowest RHF state of HF, CO, HCO+ and N2 does in the compact basis (the density is distorted into a transverse multipole), is one
+ * of a continuous orbit of states of equal energy, the rotations about the axis, and the rotation is a null mode of the orbital
+ * Hessian: where on the orbit an SCF stops is decided by its start and by rounding, so that two runs of the one molecule
+ * (translated, with and without symmetry) return different density matrices of the same state. The state is returned polished
+ * (a thousandth of the declared convergence) and in a canonical orientation, which depends on the state alone: of the rotations
+ * about the axis, the one for which the occupied space overlaps most with a fixed reference vector r of the AO basis,
+ * f(phi) = sum_i n_i (r . T(phi) c_i)^2, with T(phi) the action of the rotation on the AO coefficients (aim_sym_axial_ao_matrix).
+ * The functional is a trigonometric polynomial of the angle (the representation of a shell of angular momentum l has the
+ * harmonics up to l); it is sampled at AIM_SCF_AXIAL_SAMPLES angles, interpolated exactly, and its maximum is refined by Newton. A
+ * state that is invariant (the range of f below 1e-9 of its size) is left as it is, and so is a molecule that is not linear to
+ * rounding, a field across the axis, or a basis whose rotations the AO action does not close on: nothing is rotated that has not
+ * been verified, the rotation conserves the overlap and the Hamiltonian to 1e-8, and the reported angle is that applied. */
+#define AIM_SCF_AXIAL_SAMPLES 64
+
+static int32_t aim_scf_axial_orientation(
+    aim_ctx *ctx, const aim_ints *ints, const aim_ints_sym *sym, aim_scf_sym_report *srep, const aim_wfn *basis,
+    int32_t nao, int32_t n_closed, int32_t n_open, const double *S, const double *H,
+    const double *electric_field_xyz, double *C_orb, double *e_scf)
+{
+    if (!ctx || !ints || !srep || !basis || !S || !H || !C_orb || !e_scf || nao < 2 || n_closed + n_open < 1) return AIM_OK;
+    const int32_t n_atoms = basis->n_atoms;
+    if (n_atoms < 2 || !basis->atom_xyz || basis->nao != nao) return AIM_OK;
+    const size_t nn = (size_t)nao * (size_t)nao;
+    const int32_t n_occ = n_closed + n_open;
+    /* the line of the nuclei, to rounding of the coordinates */
+    const double *xyz = basis->atom_xyz;
+    double scale = 1.0, longest = 0.0, axis[3] = {0.0, 0.0, 0.0};
+    for (int32_t i = 0; i < 3 * n_atoms; ++i) scale = fmax(scale, fabs(xyz[i]));
+    const double tol = 128.0 * DBL_EPSILON * scale;
+    for (int32_t i = 1; i < n_atoms; ++i) {
+        double d[3] = {xyz[3 * i] - xyz[0], xyz[3 * i + 1] - xyz[1], xyz[3 * i + 2] - xyz[2]};
+        const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (len > longest) { longest = len; for (int k = 0; k < 3; ++k) axis[k] = d[k] / len; }
+    }
+    if (!(longest > 4.0 * tol)) return AIM_OK;
+    for (int32_t i = 0; i < n_atoms; ++i) {
+        double d[3] = {xyz[3 * i] - xyz[0], xyz[3 * i + 1] - xyz[1], xyz[3 * i + 2] - xyz[2]};
+        const double along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
+        for (int k = 0; k < 3; ++k) d[k] -= along * axis[k];
+        if (sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > tol) return AIM_OK;
+    }
+    if (electric_field_xyz) {
+        double f[3] = {electric_field_xyz[0], electric_field_xyz[1], electric_field_xyz[2]};
+        const double along = f[0] * axis[0] + f[1] * axis[1] + f[2] * axis[2];
+        double perp2 = 0.0;
+        for (int k = 0; k < 3; ++k) { f[k] -= along * axis[k]; perp2 += f[k] * f[k]; }
+        if (sqrt(perp2) > 1e-14 * fmax(1.0, fabs(along))) return AIM_OK;
+    }
+    /* T(phi) has the harmonics cos(m phi) and sin(m phi) up to the angular momentum l_max of the basis (every atom is on the axis, so
+     * that the rotation maps a shell into itself), r . T(phi) c is linear in it and the functional is its square, so that it has the
+     * harmonics up to 2 l_max; the sampling resolves 31 of them: a basis of angular momentum above 15 is left alone */
+    {
+        int32_t lmax = 0;
+        if (!basis->ao_term_off || !basis->terms) return AIM_OK;
+        for (int32_t it = 0; it < basis->ao_term_off[nao]; ++it) {
+            const int32_t l = basis->terms[it].exp_xyz[0] + basis->terms[it].exp_xyz[1] + basis->terms[it].exp_xyz[2];
+            if (l > lmax) lmax = l;
+        }
+        if (2 * lmax > AIM_SCF_AXIAL_SAMPLES / 2 - 1) return AIM_OK;
+    }
+    const double pivot[3] = {xyz[0], xyz[1], xyz[2]};
+    /* the rotation by one sample step, and its action on the AO coefficients, verified to conserve S and H */
+    double *T = (double *)calloc(nn, sizeof(double));
+    double *W = (double *)calloc(nn, sizeof(double));
+    double *X = (double *)calloc(nn, sizeof(double));
+    double *v = (double *)calloc((size_t)nao, sizeof(double));
+    double *r = (double *)calloc((size_t)nao, sizeof(double));
+    double *f = (double *)calloc((size_t)AIM_SCF_AXIAL_SAMPLES, sizeof(double));
+    int32_t rc = (T && W && X && v && r && f) ? AIM_OK : AIM_ERR_NOMEM;
+    double *C_pol = NULL, *C_seed = NULL, *C_rot = NULL;
+    aim_scf_sym_report *scratch = NULL;   /* the report of the exploratory solves: the report of the state is not theirs to change */
+    int polished = 0;
+    double variation = 0.0, angle = 0.0;
+    int oriented = 0;
+    const double two_pi = 2.0 * AIM_PI;
+    /* R(axis, phi) by Rodrigues' formula */
+#define AIM_AXIAL_ROT(phi_, R_) do { \
+        const double c_ = cos(phi_), s_ = sin(phi_), o_ = 1.0 - c_; \
+        (R_)[0] = c_ + axis[0] * axis[0] * o_;           (R_)[1] = axis[0] * axis[1] * o_ - axis[2] * s_; (R_)[2] = axis[0] * axis[2] * o_ + axis[1] * s_; \
+        (R_)[3] = axis[1] * axis[0] * o_ + axis[2] * s_; (R_)[4] = c_ + axis[1] * axis[1] * o_;           (R_)[5] = axis[1] * axis[2] * o_ - axis[0] * s_; \
+        (R_)[6] = axis[2] * axis[0] * o_ - axis[1] * s_; (R_)[7] = axis[2] * axis[1] * o_ + axis[0] * s_; (R_)[8] = c_ + axis[2] * axis[2] * o_; \
+    } while (0)
+    if (rc == AIM_OK) {
+        double R[9], closure = 0.0;
+        AIM_AXIAL_ROT(two_pi / (double)AIM_SCF_AXIAL_SAMPLES, R);
+        if (aim_sym_axial_ao_matrix(basis, R, pivot, NULL, tol, T, &closure) != AIM_OK) goto done; /* not representable: left alone */
+        /* T^T S T = S and T^T H T = H */
+        for (int pass = 0; pass < 2; ++pass) {
+            const double *A = pass ? H : S;
+            double amax = 1.0, defect = 0.0;
+            if (aim_dgemm(0, 0, nao, nao, nao, 1.0, A, T, 0.0, W) != AIM_OK ||
+                aim_dgemm(1, 0, nao, nao, nao, 1.0, T, W, 0.0, X) != AIM_OK) { rc = AIM_ERR_PRECISION; goto done; }
+            for (size_t i = 0; i < nn; ++i) { amax = fmax(amax, fabs(A[i])); defect = fmax(defect, fabs(X[i] - A[i])); }
+            if (!(defect <= 1e-8 * amax)) goto done;
+        }
+    }
+    if (rc != AIM_OK) goto done;
+    for (int32_t mu = 0; mu < nao; ++mu) r[mu] = sin(0.731 * (double)(mu + 1)) + 0.5 * cos(0.417 * (double)(mu + 1));
+    /* the orientation functional at the sample angles, v_k = T_k^T r with T_k = T_1^k */
+#define AIM_AXIAL_SAMPLE(Cmat_) do { \
+        memcpy(v, r, (size_t)nao * sizeof(double)); \
+        for (int32_t k_ = 0; k_ < AIM_SCF_AXIAL_SAMPLES; ++k_) { \
+            double fk_ = 0.0; \
+            for (int32_t i_ = 0; i_ < n_occ; ++i_) { \
+                double dot_ = 0.0; \
+                for (int32_t mu_ = 0; mu_ < nao; ++mu_) dot_ += v[mu_] * (Cmat_)[(size_t)mu_ * (size_t)nao + (size_t)i_]; \
+                fk_ += ((i_ < n_closed) ? 2.0 : 1.0) * dot_ * dot_; \
+            } \
+            f[k_] = fk_; \
+            for (int32_t nu_ = 0; nu_ < nao; ++nu_) { \
+                double a_ = 0.0; \
+                for (int32_t mu_ = 0; mu_ < nao; ++mu_) a_ += T[(size_t)mu_ * (size_t)nao + (size_t)nu_] * v[mu_]; \
+                W[nu_] = a_; \
+            } \
+            memcpy(v, W, (size_t)nao * sizeof(double)); \
+        } \
+    } while (0)
+    if (rc == AIM_OK) {
+        AIM_AXIAL_SAMPLE(C_orb);
+        double fmin_ = f[0], fmax_ = f[0];
+        for (int32_t k = 1; k < AIM_SCF_AXIAL_SAMPLES; ++k) { fmin_ = fmin(fmin_, f[k]); fmax_ = fmax(fmax_, f[k]); }
+        variation = (fmax_ - fmin_) / fmax(1.0, fabs(fmax_));
+        srep->axial_variation = variation;
+        if (!(variation > 1e-9)) goto done;      /* axially invariant: nothing to orient */
+        srep->axial_orbit = 1;                   /* the density breaks the axial group: one of a continuous orbit */
+        /* the state is polished before it is oriented, so that the orientation is that of the state and not of its error */
+        C_pol = (double *)calloc(nn, sizeof(double));
+        C_seed = (double *)malloc((size_t)nao * (size_t)n_occ * sizeof(double));
+        C_rot = (double *)calloc(nn, sizeof(double));
+        scratch = (aim_scf_sym_report *)malloc(sizeof(*scratch));
+        if (!C_pol || !C_seed || !C_rot || !scratch) { rc = AIM_ERR_NOMEM; goto done; }
+        aim_scf_pack_start(nao, n_occ, C_orb, C_seed);
+        {
+            aim_scf_quality q_pol;
+            memset(&q_pol, 0, sizeof(q_pol));
+            q_pol.aufbau_ok = 1;
+            aim_scf_solve_report rep_pol;
+            memset(&rep_pol, 0, sizeof(rep_pol));
+            double e_pol = 0.0;
+            memcpy(scratch, srep, sizeof(*scratch));
+            if (aim_geometry_scf_newton(ctx, ints, sym, scratch, nao, n_closed, n_open, S, H, 0.35, 400, C_pol, &e_pol, 0, NULL, &q_pol,
+                                        C_seed, n_occ, &rep_pol, basis, 0, 0, NULL, 1e-3)) {
+                /* the polish replaces the state only when it is the same root: aufbau, stationary, the energy within the
+                 * resolution of the root ties and the occupied space that of the state (aim_scf_lowest_root_match) */
+                double de_pol = NAN, defect_pol = NAN;
+                if (q_pol.aufbau_ok && rep_pol.stationary && isfinite(e_pol) && fabs(e_pol - *e_scf) <= AIM_NATIVE_SCF_ROOT_TIE_TOL &&
+                    aim_scf_lowest_root_match(nao, n_closed, n_open, 0, S, C_orb, C_pol, *e_scf, e_pol, &de_pol, &defect_pol)) {
+                    memcpy(C_orb, C_pol, nn * sizeof(double));
+                    *e_scf = e_pol;
+                    polished = 1;
+                }
+            }
+            free(q_pol.split_V);
+        }
+        AIM_AXIAL_SAMPLE(C_orb);
+        /* the exact trigonometric interpolant and its maximum */
+        enum { NH = AIM_SCF_AXIAL_SAMPLES / 2 - 1, NG = 4096 };
+        double a0 = 0.0, a[NH + 1], b[NH + 1];
+        for (int32_t k = 0; k < AIM_SCF_AXIAL_SAMPLES; ++k) a0 += f[k] / (double)AIM_SCF_AXIAL_SAMPLES;
+        for (int32_t mh = 1; mh <= NH; ++mh) {
+            double ca = 0.0, sb = 0.0;
+            for (int32_t k = 0; k < AIM_SCF_AXIAL_SAMPLES; ++k) {
+                const double ph = two_pi * (double)((int64_t)mh * k % AIM_SCF_AXIAL_SAMPLES) / (double)AIM_SCF_AXIAL_SAMPLES;
+                ca += f[k] * cos(ph);
+                sb += f[k] * sin(ph);
+            }
+            a[mh] = 2.0 * ca / (double)AIM_SCF_AXIAL_SAMPLES;
+            b[mh] = 2.0 * sb / (double)AIM_SCF_AXIAL_SAMPLES;
+        }
+#define AIM_AXIAL_F(phi_, val_, d1_, d2_) do { \
+            double fv_ = a0, f1_ = 0.0, f2_ = 0.0; \
+            for (int32_t mh_ = 1; mh_ <= NH; ++mh_) { \
+                const double c_ = cos(mh_ * (phi_)), s_ = sin(mh_ * (phi_)); \
+                fv_ += a[mh_] * c_ + b[mh_] * s_; \
+                f1_ += mh_ * (-a[mh_] * s_ + b[mh_] * c_); \
+                f2_ -= (double)mh_ * mh_ * (a[mh_] * c_ + b[mh_] * s_); \
+            } \
+            (val_) = fv_; (d1_) = f1_; (d2_) = f2_; \
+        } while (0)
+        /* every local maximum of the grid is refined, and the highest refined maximum is taken; a tie to 1e-12 (the states of a
+         * symmetric orbit repeat the maximum) keeps the first angle of the turn */
+        double fgrid[NG], best = 0.0, phi_best = 0.0;
+        int have_best = 0;
+        for (int32_t g = 0; g < NG; ++g) {
+            double fv, d1, d2;
+            AIM_AXIAL_F(two_pi * (double)g / (double)NG, fv, d1, d2);
+            (void)d1; (void)d2;
+            fgrid[g] = fv;
+        }
+        for (int32_t g = 0; g < NG; ++g) {
+            const double fm = fgrid[(g + NG - 1) % NG], fp = fgrid[(g + 1) % NG];
+            if (!(fgrid[g] >= fm && fgrid[g] > fp)) continue;
+            double ph = two_pi * (double)g / (double)NG;
+            for (int it = 0; it < 12; ++it) {
+                double fv, d1, d2;
+                AIM_AXIAL_F(ph, fv, d1, d2);
+                (void)fv;
+                if (!(d2 < 0.0)) break;
+                const double step = -d1 / d2;
+                if (!isfinite(step) || fabs(step) > two_pi / (double)NG) break;
+                ph += step;
+                if (fabs(step) < 1e-15) break;
+            }
+            double fv, d1, d2;
+            AIM_AXIAL_F(ph, fv, d1, d2);
+            (void)d1; (void)d2;
+            if (!have_best || fv > best + 1e-12 * fmax(1.0, fabs(best))) { best = fv; phi_best = ph; have_best = 1; }
+        }
+        if (!have_best) goto done;
+        angle = fmod(fmod(phi_best, two_pi) + two_pi, two_pi);
+        /* the state at that angle: C <- T(phi) C, verified to be finite and orthonormal in the metric S, and then to be a stationary
+         * state of the same energy and root (the polish solver, one Fock build, asked to converge from it): a rotation that
+         * is not verified is not applied */
+        double R[9], closure = 0.0;
+        AIM_AXIAL_ROT(angle, R);
+        double *Tphi = (double *)calloc(nn, sizeof(double));
+        if (!Tphi) { rc = AIM_ERR_NOMEM; goto done; }
+        int32_t arc = aim_sym_axial_ao_matrix(basis, R, pivot, NULL, tol, Tphi, &closure);
+        if (arc == AIM_OK) arc = aim_dgemm(0, 0, nao, nao, nao, 1.0, Tphi, C_orb, 0.0, C_rot);
+        if (arc == AIM_OK) arc = aim_dgemm(0, 0, nao, nao, nao, 1.0, S, C_rot, 0.0, W);
+        free(Tphi);
+        if (arc == AIM_OK) {
+            int ok_rot = 1;
+            double defect = 0.0;
+            for (size_t i = 0; i < nn && ok_rot; ++i) if (!isfinite(C_rot[i]) || !isfinite(W[i])) ok_rot = 0;
+            for (int32_t p = 0; p < n_occ && ok_rot; ++p)
+                for (int32_t q = 0; q < n_occ && ok_rot; ++q) {
+                    double dot = 0.0;
+                    for (int32_t mu = 0; mu < nao; ++mu) dot += C_rot[(size_t)mu * (size_t)nao + (size_t)p] * W[(size_t)mu * (size_t)nao + (size_t)q];
+                    const double d = fabs(dot - ((p == q) ? 1.0 : 0.0));
+                    if (!isfinite(d)) ok_rot = 0;
+                    defect = fmax(defect, d);
+                }
+            if (ok_rot && defect <= 1e-9) {
+                aim_scf_pack_start(nao, n_occ, C_rot, C_seed);
+                aim_scf_quality q_ver;
+                memset(&q_ver, 0, sizeof(q_ver));
+                q_ver.aufbau_ok = 1;
+                aim_scf_solve_report rep_ver;
+                memset(&rep_ver, 0, sizeof(rep_ver));
+                double e_ver = 0.0, de_ver = NAN, defect_ver = NAN;
+                memcpy(scratch, srep, sizeof(*scratch));
+                if (aim_geometry_scf_newton(ctx, ints, sym, scratch, nao, n_closed, n_open, S, H, 0.35, 400, C_pol, &e_ver, 0, NULL, &q_ver,
+                                            C_seed, n_occ, &rep_ver, basis, 0, 0, NULL, 1e-3) &&
+                    q_ver.aufbau_ok && rep_ver.stationary && isfinite(e_ver) && fabs(e_ver - *e_scf) <= AIM_NATIVE_SCF_ROOT_TIE_TOL &&
+                    aim_scf_lowest_root_match(nao, n_closed, n_open, 0, S, C_rot, C_pol, *e_scf, e_ver, &de_ver, &defect_ver)) {
+                    memcpy(C_orb, C_pol, nn * sizeof(double));
+                    *e_scf = e_ver;
+                    oriented = 1;
+                }
+                free(q_ver.split_V);
+            }
+        }
+    }
+done:
+    if (polished) srep->axial_polished = 1;
+    if (oriented) {
+        srep->axial_oriented = 1;
+        srep->axial_angle = angle;
+    }
+    free(T); free(W); free(X); free(v); free(r); free(f); free(C_pol); free(C_seed); free(C_rot); free(scratch);
+#undef AIM_AXIAL_ROT
+#undef AIM_AXIAL_SAMPLE
+#undef AIM_AXIAL_F
+    return (rc == AIM_ERR_NOMEM) ? rc : AIM_OK;
 }
 
 aim_wfn *aim_wfn_scf_shells_field(
@@ -64749,7 +67806,7 @@ aim_wfn *aim_wfn_scf_shells_field(
             ++srep.normal_newton_core_attempts;
             if (aim_geometry_scf_newton(ctx, NULL, sym, &srep, nao, n_closed, n_open, S, H,
                                         0.35, 400, C_orb, &e_newton, 0, NULL, &newton_quality,
-                                        NULL, 0, &newton_report, seed, 0, 0, NULL)) {
+                                        NULL, 0, &newton_report, seed, 0, 0, NULL, 1.0)) {
                 srep.normal_newton_selected_start = 1;
                 e_scf = e_newton;
                 q_best = newton_quality;
@@ -64816,7 +67873,7 @@ aim_wfn *aim_wfn_scf_shells_field(
                 ++srep.normal_newton_core_attempts;
                 have_core = aim_geometry_scf_newton(
                     ctx, ints, sym, &srep, nao, n_closed, n_open, S, H, 0.35, 400,
-                    C_core, &e_core, 0, NULL, &q_core, NULL, 0, &core_report, seed, 0, 0, NULL);
+                    C_core, &e_core, 0, NULL, &q_core, NULL, 0, &core_report, seed, 0, 0, NULL, 1.0);
                 srep.normal_newton_core_status = core_report.status;
                 srep.normal_newton_core_stationary = core_report.stationary;
                 srep.normal_newton_core_aufbau = q_core.aufbau_ok;
@@ -64844,7 +67901,7 @@ aim_wfn *aim_wfn_scf_shells_field(
                         have_fock = aim_geometry_scf_newton(
                             ctx, ints, sym, &srep, nao, n_closed, n_open, S, H, 0.35, 400,
                             C_fock, &e_fock, 0, NULL, &q_fock, C_fock_start, m_fock,
-                            &fock_report, seed, 0, 0, NULL);
+                            &fock_report, seed, 0, 0, NULL, 1.0);
                         srep.normal_newton_fock_status = fock_report.status;
                         srep.normal_newton_fock_stationary = fock_report.stationary;
                         srep.normal_newton_fock_aufbau = q_fock.aufbau_ok;
@@ -64942,7 +67999,7 @@ aim_wfn *aim_wfn_scf_shells_field(
                 static const double shift[4] = {0.0, 0.0, 0.3, 1.0};
                 static const int damped[4] = {1, 0, 1, 1};
                 static const int max_iter[4] = {120, 60, 200, 400};
-                C_try = (double *)malloc(nn * sizeof(double));
+                C_try = (double *)calloc(nn, sizeof(double));
                 for (int attempt = 0; C_try && attempt < 4 && !(converged && (attempt >= 2 || !ints)); ++attempt) {
                     double e_try = 0.0;
                     aim_scf_quality q_try;
@@ -64965,59 +68022,41 @@ aim_wfn *aim_wfn_scf_shells_field(
                     }
                     converged = 1;
                 }
-                if (converged && n_open == 0 && q_best.n_split > 0 && q_best.split_V && C_try) {
-                    srep.symmetric_tried = 1;
-                    srep.e_broken = e_scf + v_nn;
-                    static const int sign_of[2] = {1, -1};
-                    static const int sym_attempt[2] = {0, 3};
-                    double e_any = 0.0, e_ok = 0.0;
-                    int have_any = 0, have_ok = 0, any_filled = 0;
-                    srep.e_sym_filled = srep.e_sym_emptied = 0.0;
-                    double *C_sym = (double *)malloc(nn * sizeof(double));
-                    for (int v = 0; C_sym && v < 2; ++v) {
-                        aim_scf_force force;
-                        force.V = q_best.split_V;
-                        force.d = q_best.split_members;
-                        force.sign = sign_of[v];
-                        for (int k = 0; k < 2; ++k) {
-                            const int a = sym_attempt[k];
-                            double e_sym = 0.0;
-                            aim_scf_quality q_sym;
-                            memset(&q_sym, 0, sizeof(q_sym));
-                            ++srep.normal_newton_legacy_attempts;
-                            const int conv_sym = aim_geometry_scf_legacy(
-                                ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
-                                shift[a], damped[a], max_iter[a], C_try, &e_sym, 1, &force, &q_sym);
-                            free(q_sym.split_V);
-                            if (!conv_sym) continue;
-                            if (sign_of[v] > 0) srep.e_sym_filled = e_sym + v_nn;
-                            else srep.e_sym_emptied = e_sym + v_nn;
-                            if (!have_any || e_sym < e_any) {
-                                e_any = e_sym;
-                                any_filled = sign_of[v] > 0;
-                                have_any = 1;
-                            }
-                            if (q_sym.aufbau_ok && (!have_ok || e_sym < e_ok)) {
-                                e_ok = e_sym;
-                                memcpy(C_sym, C_try, nn * sizeof(double));
-                                have_ok = 1;
-                            }
-                            break;
+                /* The symmetric comparison is made for the shell of the lowest split state that the searches found: the legacy
+                 * state when it is split, or a split state of the Newton starts (HF in the compact basis, and CO and HCO+,
+                 * whose legacy search ends on the cylindrical saddle above the symmetry-broken minimum that Newton finds). It
+                 * says whether the symmetric configurations of that shell are lower, and certifies the broken states of the
+                 * same shell, whichever member of their orbit of equal states they are. Every other candidate with a split
+                 * shell of its own (one that only the restart from the legacy orbitals finds, for one) is compared below. */
+                aim_scf_shell_comparison cmps[AIM_SCF_MAX_COMPARISONS];
+                int32_t n_cmp = 0;
+                int symmetric_replaced = 0;       /* the symmetric aufbau configuration of cmps[0] replaced the legacy state */
+                memset(cmps, 0, sizeof(cmps));
+                if (n_open == 0 && C_try) {
+                    int source = 0;               /* 1 legacy, 2 core-Hamiltonian Newton, 3 effective-Fock Newton */
+                    double source_energy = INFINITY;
+                    if (converged && q_best.n_split > 0 && q_best.split_V) { source = 1; source_energy = e_scf; }
+                    if (q_core.n_split > 0 && q_core.split_V && aim_scf_lowest_candidate_eligible(have_core, &core_report, &q_core, 1) &&
+                        e_core < source_energy - AIM_NATIVE_SCF_ROOT_TIE_TOL) { source = 2; source_energy = e_core; }
+                    if (q_fock.n_split > 0 && q_fock.split_V && aim_scf_lowest_candidate_eligible(have_fock, &fock_report, &q_fock, 1) &&
+                        e_fock < source_energy - AIM_NATIVE_SCF_ROOT_TIE_TOL) { source = 3; source_energy = e_fock; }
+                    if (source != 0) {
+                        const aim_scf_quality *qs = (source == 1) ? &q_best : (source == 2) ? &q_core : &q_fock;
+                        double *C_sym = (double *)calloc(nn, sizeof(double));
+                        aim_scf_compare_shell(ctx, ints, sym, &srep, nao, n_closed, n_open, S, H, qs, source_energy,
+                                              C_try, C_sym, &cmps[0]);
+                        n_cmp = 1;
+                        /* a symmetric aufbau configuration below both the broken state and the legacy state is the lowest of
+                         * the three: it replaces the legacy state, which Newton then polishes */
+                        if (C_sym && cmps[0].sym.have_ok && cmps[0].sym.e_ok < source_energy - AIM_NATIVE_SCF_ROOT_TIE_TOL &&
+                            (!converged || cmps[0].sym.e_ok < e_scf - AIM_NATIVE_SCF_ROOT_TIE_TOL)) {
+                            e_scf = cmps[0].sym.e_ok;
+                            memcpy(C_orb, C_sym, nn * sizeof(double));
+                            converged = 1;
+                            symmetric_replaced = 1;
                         }
+                        free(C_sym);
                     }
-                    if (have_any) {
-                        srep.e_symmetric = e_any + v_nn;
-                        srep.symmetric_filled = any_filled;
-                    }
-                    srep.symmetric_aufbau_found = have_ok ? 1 : 0;
-                    srep.e_symmetric_aufbau = have_ok ? e_ok + v_nn : NAN;
-                    if (have_ok && e_ok < e_scf - AIM_NATIVE_SCF_ROOT_TIE_TOL) {
-                        e_scf = e_ok;
-                        memcpy(C_orb, C_sym, nn * sizeof(double));
-                        srep.symmetric_used = 1;
-                        srep.e_symmetric = e_ok + v_nn;
-                    }
-                    free(C_sym);
                 }
 
                 double root_energy_delta = NAN, root_density_defect = NAN;
@@ -65043,44 +68082,71 @@ aim_wfn *aim_wfn_scf_shells_field(
                 restart_quality.stability_status = AIM_SCF_STABILITY_UNCLASSIFIED;
                 double e_restart = NAN;
                 int restart_ok = 0;
-                int restart_matches_legacy = 0;
                 double *C_restart = NULL;
                 if (converged && !legacy_matches_start) {
-                    C_restart = (double *)malloc(nn * sizeof(double));
-                    if (C_restart) {
+                    C_restart = (double *)calloc(nn, sizeof(double));
+                    /* The solver reads its start as a packed [nao x n_seed] matrix and the legacy orbitals C_orb have the
+                     * leading dimension nao of every orbital matrix here: the occupied columns are repacked. Handed over as
+                     * they were they were read with the wrong stride, a scrambled determinant (electronic energy +14 Ha for
+                     * HF) from which Newton took about nineteen steps to some other stationary state; for a symmetry-broken
+                     * closed shell, whose states form a continuous orbit under the rotations about the axis, that was
+                     * another member of the orbit that never matched the legacy branch, so that no candidate was certified
+                     * and the state was refused (HF and OH- in the compact basis). */
+                    const int32_t n_seed = n_closed + n_open;
+                    double *C_seed = (double *)malloc((size_t)nao * (size_t)n_seed * sizeof(double));
+                    if (C_restart && C_seed) {
+                        aim_scf_pack_start(nao, n_seed, C_orb, C_seed);
                         /* The legacy result is only an additional starting determinant. Newton's
                          * stationary result is ranked with the other certified geometry candidates;
                          * normal LOWEST has no explicit state identity to preserve. */
                         restart_ok = aim_geometry_scf_newton(
                             ctx, ints, sym, &srep, nao, n_closed, n_open, S, H,
                             0.35, 400, C_restart, &e_restart, 0, NULL, &restart_quality,
-                            C_orb, n_closed + n_open, &restart_report, seed, 0, 0, NULL);
+                            C_seed, n_seed, &restart_report, seed, 0, 0, NULL, 1.0);
                         srep.normal_newton_refinement_iterations = restart_report.iterations;
                     }
+                    free(C_seed);
                 }
+                /* how far each candidate is from the legacy state, for the report of the root search (a split candidate is
+                 * identified by the comparison of its own shell, not by this) */
                 if (converged && restart_ok) {
-                    restart_matches_legacy = aim_scf_lowest_root_match(
+                    (void)aim_scf_lowest_root_match(
                         nao, n_closed, n_open, 0, S, C_orb, C_restart, legacy_energy, e_restart,
                         &root_energy_delta, &root_density_defect);
                 }
-
-                int core_matches_legacy_branch = 0, fock_matches_legacy_branch = 0;
                 if (converged && have_core && q_core.n_split > 0)
-                    core_matches_legacy_branch = aim_scf_lowest_root_match(
+                    (void)aim_scf_lowest_root_match(
                         nao, n_closed, n_open, 0, S, C_orb, C_core, legacy_energy, e_core,
                         &root_energy_delta, &root_density_defect);
                 if (converged && have_fock && q_fock.n_split > 0)
-                    fock_matches_legacy_branch = aim_scf_lowest_root_match(
+                    (void)aim_scf_lowest_root_match(
                         nao, n_closed, n_open, 0, S, C_orb, C_fock, legacy_energy, e_fock,
                         &root_energy_delta, &root_density_defect);
-                const int core_split_ok = aim_scf_lowest_split_branch_certified(
-                    &q_core, core_matches_legacy_branch, &srep);
-                const int fock_split_ok = aim_scf_lowest_split_branch_certified(
-                    &q_fock, fock_matches_legacy_branch, &srep);
+                /* every other candidate with a split shell that the comparison above did not cover (the restart from the legacy
+                 * orbitals can find a shell of its own, and so can the other Newton start) is compared as well: the shell of a
+                 * candidate that was not compared certifies nothing. A symmetric configuration of such a shell that is lower is
+                 * not refined: its broken candidates are not returned, and the state is refused when no other candidate is. */
+                if (n_open == 0 && C_try) {
+                    const aim_scf_quality *cq[3] = {&q_core, &q_fock, &restart_quality};
+                    const double ce[3] = {e_core, e_fock, e_restart};
+                    const int celigible[3] = {
+                        aim_scf_lowest_candidate_eligible(have_core, &core_report, &q_core, 1),
+                        aim_scf_lowest_candidate_eligible(have_fock, &fock_report, &q_fock, 1),
+                        aim_scf_lowest_candidate_eligible(restart_ok, &restart_report, &restart_quality, 1)};
+                    for (int c = 0; c < 3; ++c) {
+                        if (!celigible[c] || cq[c]->n_split == 0 || !cq[c]->split_V) continue;
+                        if (aim_scf_find_comparison(cq[c], cmps, n_cmp) || n_cmp >= AIM_SCF_MAX_COMPARISONS) continue;
+                        aim_scf_compare_shell(ctx, ints, sym, &srep, nao, n_closed, n_open, S, H, cq[c], ce[c], C_try, NULL,
+                                              &cmps[n_cmp]);
+                        ++n_cmp;
+                    }
+                }
+                const aim_scf_shell_comparison *core_cmp = NULL, *fock_cmp = NULL, *restart_cmp = NULL;
+                const int core_split_ok = aim_scf_lowest_split_branch_certified(&q_core, e_core, cmps, n_cmp, &core_cmp);
+                const int fock_split_ok = aim_scf_lowest_split_branch_certified(&q_fock, e_fock, cmps, n_cmp, &fock_cmp);
                 const int core_eligible = aim_scf_lowest_candidate_eligible(have_core, &core_report, &q_core, core_split_ok);
                 const int fock_eligible = aim_scf_lowest_candidate_eligible(have_fock, &fock_report, &q_fock, fock_split_ok);
-                const int restart_split_ok = aim_scf_lowest_split_branch_certified(
-                    &restart_quality, restart_matches_legacy, &srep);
+                const int restart_split_ok = aim_scf_lowest_split_branch_certified(&restart_quality, e_restart, cmps, n_cmp, &restart_cmp);
                 const int restart_eligible = aim_scf_lowest_candidate_eligible(
                     restart_ok, &restart_report, &restart_quality, restart_split_ok);
 
@@ -65107,6 +68173,19 @@ aim_wfn *aim_wfn_scf_shells_field(
                     selected_energy = e_restart;
                     selected_gradient = restart_report.orbital_gradient_max;
                     selected_stability = restart_quality.stability_status;
+                }
+
+                /* A symmetric aufbau configuration of a compared shell that is below the state selected, and that was not refined
+                 * into a candidate, shows that the state is not the lowest found: the comparison of the first split state is the
+                 * exception when its configuration replaced the legacy state, which the restart then polished. */
+                int32_t lower_symmetric = -1;
+                if (selected_start != 0) {
+                    for (int32_t i = 0; i < n_cmp && lower_symmetric < 0; ++i) {
+                        if (i == 0 && symmetric_replaced) continue;
+                        if (cmps[i].sym.have_ok && cmps[i].sym.e_ok < selected_energy - AIM_NATIVE_SCF_ROOT_TIE_TOL)
+                            lower_symmetric = i;
+                    }
+                    if (lower_symmetric >= 0) selected_start = 0;
                 }
 
                 if (selected_start != 0) {
@@ -65155,20 +68234,60 @@ aim_wfn *aim_wfn_scf_shells_field(
                     srep.normal_newton_gradient_max = selected_gradient;
                     srep.normal_newton_root_energy_delta = root_energy_delta;
                     srep.normal_newton_root_density_defect = root_density_defect;
-                    const int selected_symmetric_branch = srep.symmetric_used &&
-                        isfinite(srep.e_symmetric_aufbau) &&
-                        fabs((e_scf + v_nn) - srep.e_symmetric_aufbau) <= 1e-8;
-                    if (q_best.n_split == 0 && !selected_symmetric_branch) {
-                        srep.symmetric_tried = 0;
-                        srep.symmetric_used = 0;
-                        srep.e_symmetric = 0.0;
-                        srep.e_broken = 0.0;
-                        srep.symmetric_aufbau_found = 0;
-                        srep.e_symmetric_aufbau = NAN;
+                    /* The comparison in the report is that of the state that is returned: of the broken state when it is split
+                     * (its shell was compared, whichever member of the orbit of equal states it is), of the symmetric configuration
+                     * when that replaced the legacy state and is what the solver ended on (a saddle that was escaped to a split
+                     * state was not returned), and none otherwise. */
+                    const aim_scf_shell_comparison *used_cmp = (selected_start == 1) ? core_cmp : (selected_start == 2) ? fock_cmp : restart_cmp;
+                    if (q_best.n_split > 0 && used_cmp) {
+                        aim_scf_publish_comparison(&srep, used_cmp, v_nn, e_scf, 0);
+                    } else if (q_best.n_split == 0 && symmetric_replaced && n_cmp > 0 && cmps[0].sym.have_ok &&
+                               fabs(e_scf - cmps[0].sym.e_ok) <= 1e-8) {
+                        aim_scf_publish_comparison(&srep, &cmps[0], v_nn, cmps[0].e_source, 1);
+                    } else {
+                        aim_scf_clear_comparison(&srep);
                     }
                 } else {
+                    /* The reason, in words, before the numbers: a state that is stationary, aufbau and free of a certified negative
+                     * mode, but whose broken symmetry was not compared with the symmetric configurations of its shell, is the lowest
+                     * one found and is not returned. */
+                    char why[400];
+                    why[0] = '\0';
+                    if (lower_symmetric >= 0) {
+                        snprintf(why, sizeof(why),
+                                 "broken symmetry not certified: a symmetric configuration of a split shell (E %.9f Ha, %d members) is "
+                                 "lower than the state found (E %.9f Ha) and is not refined; not returned; the symmetric "
+                                 "multiconfigurational state is available through GASSCF. ",
+                                 cmps[lower_symmetric].sym.e_ok + v_nn, (int)cmps[lower_symmetric].level_members, selected_energy + v_nn);
+                    }
+                    const int broken_core = have_core && core_report.status == AIM_OK && q_core.n_split > 0 &&
+                                            aim_scf_lowest_candidate_eligible(have_core, &core_report, &q_core, 1);
+                    const int broken_fock = have_fock && fock_report.status == AIM_OK && q_fock.n_split > 0 &&
+                                            aim_scf_lowest_candidate_eligible(have_fock, &fock_report, &q_fock, 1);
+                    const int broken_restart = restart_ok && restart_report.status == AIM_OK && restart_quality.n_split > 0 &&
+                                               aim_scf_lowest_candidate_eligible(restart_ok, &restart_report, &restart_quality, 1);
+                    if (lower_symmetric < 0 && (broken_core || broken_fock || broken_restart)) {
+                        /* the lowest of the broken candidates: the state that the refusal is about, with the comparison of its own shell */
+                        double e_b = INFINITY;
+                        int32_t n_b = 0;
+                        const aim_scf_shell_comparison *cb = NULL;
+                        if (broken_core && e_core + v_nn < e_b) { e_b = e_core + v_nn; n_b = q_core.n_split; cb = core_cmp; }
+                        if (broken_fock && e_fock + v_nn < e_b) { e_b = e_fock + v_nn; n_b = q_fock.n_split; cb = fock_cmp; }
+                        if (broken_restart && e_restart + v_nn < e_b) { e_b = e_restart + v_nn; n_b = restart_quality.n_split; cb = restart_cmp; }
+                        const char *what = (n_open > 0)
+                            ? "the comparison with the symmetric configurations of a split shell exists for a closed shell only"
+                            : !cb ? "the symmetric configurations of its shell were not compared"
+                            : !cb->sym.have_any ? "no symmetric configuration of its shell converged, so that none was compared"
+                            : (cb->sym.have_ok && cb->sym.e_ok + v_nn < e_b - AIM_NATIVE_SCF_ROOT_TIE_TOL)
+                                ? "a symmetric configuration of its shell is lower"
+                                : "its symmetric configurations could not be compared";
+                        snprintf(why, sizeof(why),
+                                 "broken symmetry not certified (E %.9f Ha, %d split shells): %s; not returned; the symmetric "
+                                 "multiconfigurational state is available through GASSCF. ", e_b, (int)n_b, what);
+                    }
                     aim_error_detail_set(
-                        "LOWEST no eligible Newton (legacy=%d): core rc%d it%d g%.1e E%.9f A%d gap%.1e H%d/%+.1e split%d sym%s/%d ov%.1e lin%.1e (%.24s); Fock rc%d it%d g%.1e E%.9f A%d gap%.1e H%d/%+.1e split%d sym%s/%d ov%.1e lin%.1e (%.24s); restart rc%d it%d g%.1e A%d H%d/%+.1e split%d (%.24s)",
+                        "%sLOWEST no eligible Newton (legacy=%d): core rc%d it%d g%.1e E%.9f A%d gap%.1e H%d/%+.1e split%d sym%s/%d ov%.1e lin%.1e (%.24s); Fock rc%d it%d g%.1e E%.9f A%d gap%.1e H%d/%+.1e split%d sym%s/%d ov%.1e lin%.1e (%.24s); restart rc%d it%d g%.1e A%d H%d/%+.1e split%d (%.24s)",
+                        why,
                         (int)converged,
                         (int)core_report.status, (int)core_report.iterations, core_report.orbital_gradient_max,
                         e_core + v_nn, (int)q_core.aufbau_ok, q_core.aufbau_gap,
@@ -65187,6 +68306,12 @@ aim_wfn *aim_wfn_scf_shells_field(
                 }
                 free(C_restart);
                 free(restart_quality.split_V);
+            }
+            /* A state that breaks the continuous axial group of a linear molecule is polished and put in its canonical orientation
+             * (aim_scf_axial_orientation); the other states are left as they are. */
+            if (converged && normal_newton_ok) {
+                if (aim_scf_axial_orientation(ctx, ints, sym, &srep, seed, nao, n_closed, n_open, S, H, electric_field_xyz,
+                                              C_orb, &e_scf) == AIM_ERR_NOMEM) normal_newton_ok = 0;
             }
             free(q_core.split_V);
             free(q_fock.split_V);
@@ -65228,6 +68353,11 @@ aim_wfn *aim_wfn_scf_shells_field(
      * independently certified Newton candidate is the returned LOWEST state. */
     aim_error_detail_clear();
     if (srep.symmetric_tried) {
+        /* the shell that was compared (a symmetric configuration that was returned has no split shell of its own) */
+        const int32_t sh_members = srep.compared_shell_members > 0 ? srep.compared_shell_members : srep.split_members;
+        const int32_t sh_occupied = srep.compared_shell_members > 0 ? srep.compared_shell_occupied : srep.split_occupied;
+        const double sh_energy = srep.compared_shell_members > 0 ? srep.compared_shell_energy : srep.split_energy;
+        const double sh_spread = srep.compared_shell_members > 0 ? srep.compared_shell_spread : srep.split_spread;
         /* "higher by x Ha", "lower by x Ha" or "did not converge" for each of the two symmetric configurations */
         char fill_txt[40], empty_txt[40];
         if (srep.e_sym_filled == 0.0) snprintf(fill_txt, sizeof(fill_txt), "did not converge");
@@ -65241,21 +68371,32 @@ aim_wfn *aim_wfn_scf_shells_field(
             snprintf(srep.flag, sizeof(srep.flag),
                      "the first state had a shell of %d degenerate orbitals (core-Hamiltonian energy %.6g Ha) split across occupied and virtual "
                      "orbitals; a symmetric configuration is lower and is the state returned (the shell filled: %s; the shell emptied: %s)",
-                     (int)srep.split_members, srep.split_energy, fill_txt, empty_txt);
+                     (int)sh_members, sh_energy, fill_txt, empty_txt);
         } else if (any_lower) {
             snprintf(srep.flag, sizeof(srep.flag),
                      "symmetry-broken solution: the shell of %d degenerate orbitals (core-Hamiltonian energy %.6g Ha) is split across occupied "
                      "and virtual orbitals (%d occupied, occupation spread %.3g); a symmetric configuration is lower but not aufbau, so the "
-                     "state returned is not the lowest (the shell filled: %s; the shell emptied: %s)",
-                     (int)srep.split_members, srep.split_energy, (int)srep.split_occupied, srep.split_spread, fill_txt, empty_txt);
+                     "state returned is not the lowest (the shell filled: %s; the shell emptied: %s); the symmetric multiconfigurational "
+                     "state is available through GASSCF",
+                     (int)sh_members, sh_energy, (int)sh_occupied, sh_spread, fill_txt, empty_txt);
         } else {
             snprintf(srep.flag, sizeof(srep.flag),
                      "symmetry-broken solution: the shell of %d degenerate orbitals (core-Hamiltonian energy %.6g Ha) is split across occupied "
                      "and virtual orbitals (%d occupied, occupation spread %.3g); the symmetric configurations are not lower (the shell "
-                     "filled: %s; the shell emptied: %s)%s",
-                     (int)srep.split_members, srep.split_energy, (int)srep.split_occupied, srep.split_spread, fill_txt, empty_txt,
+                     "filled: %s; the shell emptied: %s)%s; the symmetric multiconfigurational state is available through GASSCF",
+                     (int)sh_members, sh_energy, (int)sh_occupied, sh_spread, fill_txt, empty_txt,
                      (srep.e_sym_filled != 0.0 && srep.e_sym_emptied != 0.0) ? ": genuine broken symmetry" : "");
         }
+        aim_error_detail_set("%s", srep.flag);
+    } else if (srep.axial_orbit) {
+        /* a state whose density breaks the continuous axial group without splitting the occupations of a degenerate level of
+         * the core Hamiltonian (N2 in the compact basis, the triplet O2): said, and not compared */
+        snprintf(srep.flag, sizeof(srep.flag),
+                 "symmetry-broken solution: the density breaks the continuous axial symmetry of the molecule (a continuous orbit of "
+                 "states of equal energy, relative range %.3g of the orientation functional) and %s; its symmetric "
+                 "configurations were not compared; the symmetric multiconfigurational state is available through GASSCF",
+                 srep.axial_variation, srep.axial_oriented ? "is returned in a canonical orientation"
+                                                          : "its orientation about the axis could not be fixed");
         aim_error_detail_set("%s", srep.flag);
     }
 
@@ -65340,13 +68481,18 @@ const char *aim_wfn_scf_flag(const aim_wfn *wfn)
     return wfn ? wfn->scf_sym.flag : "";
 }
 
-aim_wfn *aim_wfn_from_geometry_field(
+/* The compact built-in basis with the SCF target of the caller: LOWEST is aim_wfn_from_geometry_field, FULL_GROUP the stationary
+ * determinant that keeps the whole certified group (the cylindrical state of a linear molecule), which is a saddle above the
+ * symmetry-broken minimum where the lowest RHF state of the basis breaks the symmetry. The fixtures that exercise a partition or a
+ * response on a symmetric density ask for it by name (aim_corpus_build_wfn). */
+aim_wfn *aim_wfn_from_geometry_target_field(
     aim_ctx *ctx,
     int32_t n_atoms,
     const double *atomic_Z,
     const double *atom_xyz,
     int32_t net_charge,
     int32_t multiplicity,
+    aim_scf_state_target target,
     const double electric_field_xyz[3],
     double *scf_energy_out)
 {
@@ -65484,11 +68630,29 @@ aim_wfn *aim_wfn_from_geometry_field(
         }
     }
 
-    aim_wfn *res = aim_wfn_scf_shells_field(
-        ctx, n_atoms, atomic_Z, atom_xyz, n_sh, sh_a, sh_l, sh_n, exps, cfs,
-        0, 1, net_charge, multiplicity, electric_field_xyz, scf_energy_out);
+    aim_wfn *res = (target == AIM_SCF_TARGET_LOWEST)
+        ? aim_wfn_scf_shells_field(
+              ctx, n_atoms, atomic_Z, atom_xyz, n_sh, sh_a, sh_l, sh_n, exps, cfs,
+              0, 1, net_charge, multiplicity, electric_field_xyz, scf_energy_out)
+        : aim_wfn_scf_shells_target_field(
+              ctx, n_atoms, atomic_Z, atom_xyz, n_sh, sh_a, sh_l, sh_n, exps, cfs,
+              0, 1, net_charge, multiplicity, target, electric_field_xyz, scf_energy_out);
     free(sh_a); free(sh_l); free(sh_n); free(exps); free(cfs);
     return res;
+}
+
+aim_wfn *aim_wfn_from_geometry_field(
+    aim_ctx *ctx,
+    int32_t n_atoms,
+    const double *atomic_Z,
+    const double *atom_xyz,
+    int32_t net_charge,
+    int32_t multiplicity,
+    const double electric_field_xyz[3],
+    double *scf_energy_out)
+{
+    return aim_wfn_from_geometry_target_field(
+        ctx, n_atoms, atomic_Z, atom_xyz, net_charge, multiplicity, AIM_SCF_TARGET_LOWEST, electric_field_xyz, scf_energy_out);
 }
 
 aim_wfn *aim_wfn_from_geometry(
@@ -66000,7 +69164,7 @@ static aim_wfn *aim_wfn_run_scf_core(
     else if (rc == AIM_OK && !aim_geometry_scf_newton(ctx, solver_ints, sym, &sym_report, seed->nao, n_closed, n_open,
                                                        S, H, 0.35, 400, C_out, &e_electronic, 0, NULL, &quality,
                                                        C_initial, n_occ, use_report, seed, 0, 1,
-                                                       &seed_initially_stationary))
+                                                       &seed_initially_stationary, 1.0))
         rc = use_report->status;
     else if (rc == AIM_OK) rc = AIM_OK;
     /* The Newton driver initializes its own report. Preserve the overlap
@@ -66109,6 +69273,7 @@ static aim_wfn *aim_wfn_run_scf_core(
             (void)aim_error_detail_set("native RHF/ROHF seed refinement failed while evaluating the current Hamiltonian (status %d)", (int)rc);
         if (!report->detail[0]) snprintf(report->detail, sizeof(report->detail), "%.*s", (int)sizeof(report->detail) - 1, aim_last_error_detail());
     }
+    free(quality.split_V);   /* the split analysis of the refinement, allocated by the solver when a shell is split */
     free(C_out); free(C_initial); free(S); free(H); free(V); free(dip); free(ov); free(SC);
     aim_ints_sym_destroy(sym);
     aim_ints_destroy(ints);
@@ -68436,7 +71601,8 @@ int32_t aim_wfn_set_em_field(aim_wfn *wfn, const aim_em_field_spec *spec)
     wfn->em_time_au = spec->time_au;
     wfn->em_time_step_index = spec->time_step_index;
     wfn->has_ext_field_frame = 1;
-    return AIM_OK;
+    /* London orbitals: the electron count of the state is that of the phased functions, and the pair density goes */
+    return aim_wfn_london_refresh(wfn, NULL);
 }
 
 int32_t aim_wfn_get_em_pulse_modes(
@@ -69399,6 +72565,13 @@ int32_t aim_h5_read_native_energy_terms(const char *h5_path, aim_native_energy_t
     return AIM_ERR_UNSUPPORTED;
 }
 
+int32_t aim_h5_read_xc_definition(const char *h5_path, aim_ks_xc_definition *out)
+{
+    if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    return AIM_ERR_UNSUPPORTED;
+}
+
 int32_t aim_h5_read_species_count(const char *h5_path, int32_t *n_species_out)
 {
     if (!h5_path || !*h5_path || !n_species_out) return AIM_ERR_ARG;
@@ -69413,10 +72586,27 @@ int32_t aim_h5_read_two_electron_approximation(const char *h5_path, aim_two_elec
     return AIM_ERR_UNSUPPORTED;
 }
 
+int32_t aim_h5_read_one_electron_operator(const char *h5_path, aim_one_electron_operator *out)
+{
+    if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    return AIM_ERR_UNSUPPORTED;
+}
+
 int32_t aim_h5_audit_native_terms(
     const char *h5_path, const double aim_terms[4], const char *one_electron_reason, aim_native_terms_audit *out)
 {
     (void)aim_terms; (void)one_electron_reason;
+    if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    return AIM_ERR_UNSUPPORTED;
+}
+
+int32_t aim_h5_audit_native_terms_ks(
+    const char *h5_path, const double aim_terms[4], double xc_term, double xc_limit,
+    const char *one_electron_reason, aim_native_terms_audit *out)
+{
+    (void)aim_terms; (void)xc_term; (void)xc_limit; (void)one_electron_reason;
     if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
     memset(out, 0, sizeof(*out));
     return AIM_ERR_UNSUPPORTED;
@@ -70916,6 +74106,72 @@ AIM_INTERNAL int aim_h5_read_two_electron_approximation_group(hid_t g_sys, aim_t
     free(robust);
     H5Gclose(g);
     return 1;
+}
+
+/* A text field of the definition group: whole when it fits, truncated (the field's own limit) when it does not */
+static void aim_h5_xc_text(hid_t g, const char *name, char *dst, size_t cap)
+{
+    dst[0] = '\0';
+    if (!aim_h5_h5_link_exists(g, name)) return;
+    char tmp[512];
+    if (!aim_h5_h5_get_str_scalar(g, name, tmp, sizeof(tmp))) return;
+    tmp[sizeof(tmp) - 1u] = '\0';
+    size_t len = strlen(tmp);
+    if (len >= cap) len = cap - 1u;
+    memcpy(dst, tmp, len);
+    dst[len] = '\0';
+    while (len > 0 && isspace((unsigned char)dst[len - 1u])) dst[--len] = '\0';
+}
+
+AIM_INTERNAL int aim_h5_read_xc_definition_group(hid_t g_sys, aim_ks_xc_definition *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!aim_h5_h5_link_exists(g_sys, "xc_definition")) return 0;
+    hid_t g = aim_h5_h5_group_open_opt(g_sys, "xc_definition");
+    if (g < 0) return -1;
+    int status = -1;
+    int32_t version = -1;
+    if (!aim_h5_h5_get_i32_scalar(g, "version", &version) || version < 0) goto done;
+    out->version = version;
+    if (version != 1) { status = 1; goto done; } /* another version is kept as its number alone */
+    {
+        size_t nx = 0, nid = 0, nc = 0, nn = 0, stride = 0;
+        double *exx = aim_h5_h5_link_exists(g, "exact_exchange") ? aim_h5_h5_read_f64_all(g, "exact_exchange", NULL, NULL, &nx) : NULL;
+        int32_t *ids = aim_h5_h5_link_exists(g, "component_libxc_id") ? aim_h5_h5_read_i32_all(g, "component_libxc_id", NULL, NULL, &nid) : NULL;
+        double *coef = aim_h5_h5_link_exists(g, "component_coefficient") ? aim_h5_h5_read_f64_all(g, "component_coefficient", NULL, NULL, &nc) : NULL;
+        char *names = aim_h5_h5_link_exists(g, "component_name") ? aim_h5_h5_read_str_arr(g, "component_name", &nn, &stride) : NULL;
+        int32_t exch = -1, spin_ok = 0;
+        char spin[32];
+        aim_h5_xc_text(g, "spin_form", spin, sizeof(spin));
+        if (strcmp(spin, "collinear") == 0) spin_ok = 1;
+        else if (strcmp(spin, "noncollinear") == 0) { spin_ok = 1; out->noncollinear = 1; }
+        const int have_exch = aim_h5_h5_get_i32_scalar(g, "exchange_in_two_electron", &exch) && (exch == 0 || exch == 1);
+        if (exx && nx == 3u && ids && coef && nid == nc && nid >= 1u && nid <= (size_t)AIM_KS_MAX_COMPONENTS &&
+            names && nn == nid && stride > 0 && spin_ok && have_exch) {
+            out->n_components = (int32_t)nid;
+            out->exchange_in_two_electron = exch;
+            for (int k = 0; k < 3; ++k) out->exact_exchange[k] = exx[k];
+            for (size_t k = 0; k < nid; ++k) {
+                out->component_number[k] = ids[k];
+                out->component_coefficient[k] = coef[k];
+                size_t len = strnlen(names + k * stride, stride);
+                if (len >= sizeof(out->component_name[k])) len = sizeof(out->component_name[k]) - 1u;
+                memcpy(out->component_name[k], names + k * stride, len);
+                out->component_name[k][len] = '\0';
+                while (len > 0 && isspace((unsigned char)out->component_name[k][len - 1u])) out->component_name[k][--len] = '\0';
+            }
+            aim_h5_xc_text(g, "name", out->name, sizeof(out->name));
+            aim_h5_xc_text(g, "evaluator", out->evaluator, sizeof(out->evaluator));
+            aim_h5_xc_text(g, "quadrature", out->quadrature, sizeof(out->quadrature));
+            aim_h5_xc_text(g, "unknown_keys", out->unknown_keys, sizeof(out->unknown_keys));
+            status = out->evaluator[0] ? 1 : -1;
+        }
+        free(exx); free(ids); free(coef); free(names);
+    }
+done:
+    H5Gclose(g);
+    if (status < 0) memset(out, 0, sizeof(*out));
+    return status;
 }
 
 /* -------------------------------------------------------------------------
@@ -74737,6 +77993,23 @@ static int aim_h5_store_native_operator(hid_t g_sys, const char *buf, const char
         free(body);
         if (!ok) return 0;
     }
+    found = aim_wfx_unique_block(buf, end, "AIM One-Electron Operator", &v, &close);
+    if (found < 0) return 0;
+    if (found) {
+        /* the whole record or a refusal naming the line: the body, trimmed, is kept as written (CONVENTIONS.md 4.11.15) */
+        aim_one_electron_operator record;
+        if (aim_wfx_parse_one_electron_operator(v, close, &record) != AIM_OK) return 0;
+        while (v < close && isspace((unsigned char)*v)) ++v;
+        while (close > v && isspace((unsigned char)close[-1])) --close;
+        const size_t n = (size_t)(close - v);
+        char *body = (char *)malloc(n + 1u);
+        if (!body) return 0;
+        memcpy(body, v, n);
+        body[n] = '\0';
+        const int ok = aim_h5_h5_put_str_scalar(g_sys, "one_electron_operator", body);
+        free(body);
+        if (!ok) return 0;
+    }
     found = aim_wfx_unique_block(buf, end, "AIM Native Energy Terms", &v, &close);
     if (found < 0) return 0;
     if (found) {
@@ -74774,6 +78047,72 @@ static int aim_h5_emit_two_electron_approximation(hid_t g_sys, aim_h5_sbuf *sb)
         aim_h5_sbuf_printf(sb, "</AIM Two-Electron Approximation>\n");
     }
     return 1;
+}
+
+/* <AIM Exchange-Correlation Functional Definition> to /system/xc_definition (CONVENTIONS.md 4.11.14): the whole record or a
+ * refusal that names the line (a part of it, or none, would leave a Kohn-Sham state to be read as a determinant). */
+static int aim_h5_store_xc_definition(hid_t g_sys, const char *buf, const char *end)
+{
+    const char *v = NULL, *close = NULL;
+    const int found = aim_wfx_unique_block(buf, end, "AIM Exchange-Correlation Functional Definition", &v, &close);
+    if (found < 0) {
+        aim_error_detail_set("xc functional definition: the record is given twice or never closed");
+        return 0;
+    }
+    if (!found) return 1;
+    aim_ks_xc_definition d;
+    if (aim_ks_definition_parse(v, close, &d) != AIM_OK) return 0; /* aim_last_error_detail has the line */
+    hid_t g = aim_h5_h5_ensure_group(g_sys, "xc_definition");
+    if (g < 0) return 0;
+    int ok = aim_h5_h5_put_i32_scalar(g, "version", d.version);
+    if (ok && d.version == 1) {
+        hsize_t d3[1] = {3}, dn[1] = {(hsize_t)d.n_components};
+        char names[AIM_KS_MAX_COMPONENTS * 48];
+        memset(names, 0, sizeof(names));
+        for (int32_t k = 0; k < d.n_components; ++k) memcpy(names + (size_t)k * 48u, d.component_name[k], 47u);
+        ok = aim_h5_h5_put_str_scalar(g, "evaluator", d.evaluator) &&
+             aim_h5_h5_put_str_scalar(g, "spin_form", d.noncollinear ? "noncollinear" : "collinear") &&
+             aim_h5_h5_put_f64_arr(g, "exact_exchange", 1, d3, d.exact_exchange) &&
+             aim_h5_h5_put_i32_scalar(g, "exchange_in_two_electron", d.exchange_in_two_electron) &&
+             aim_h5_h5_put_i32_arr(g, "component_libxc_id", 1, dn, d.component_number) &&
+             aim_h5_h5_put_f64_arr(g, "component_coefficient", 1, dn, d.component_coefficient) &&
+             aim_h5_h5_put_str_arr(g, "component_name", (size_t)d.n_components, 48u, names);
+        if (ok && d.name[0]) ok = aim_h5_h5_put_str_scalar(g, "name", d.name);
+        if (ok && d.quadrature[0]) ok = aim_h5_h5_put_str_scalar(g, "quadrature", d.quadrature);
+        if (ok && d.unknown_keys[0]) ok = aim_h5_h5_put_str_scalar(g, "unknown_keys", d.unknown_keys);
+    }
+    H5Gclose(g);
+    if (!ok) aim_error_detail_set("xc functional definition: the record could not be written to /system/xc_definition");
+    return ok;
+}
+
+/* The record again from /system/xc_definition */
+static int aim_h5_emit_xc_definition(hid_t g_sys, aim_h5_sbuf *sb)
+{
+    aim_ks_xc_definition d;
+    const int found = aim_h5_read_xc_definition_group(g_sys, &d);
+    if (found == 0) return 1;
+    if (found < 0) {
+        aim_error_detail_set("xc functional definition: /system/xc_definition is malformed");
+        return 0;
+    }
+    char *text = aim_ks_definition_format(&d);
+    if (!text) return 0;
+    aim_h5_sbuf_printf(sb, "<AIM Exchange-Correlation Functional Definition>\n%s</AIM Exchange-Correlation Functional Definition>\n", text);
+    free(text);
+    return 1;
+}
+
+/* Top-level <AIM One-Electron Operator> from /system/one_electron_operator, the body as it was stored. */
+static int aim_h5_emit_one_electron_operator(hid_t g_sys, aim_h5_sbuf *sb)
+{
+    if (!aim_h5_h5_link_exists(g_sys, "one_electron_operator")) return 1;
+    char *body = aim_h5_h5_get_str_scalar_alloc(g_sys, "one_electron_operator");
+    aim_one_electron_operator record;
+    const int ok = body && aim_wfx_parse_one_electron_operator(body, body + strlen(body), &record) == AIM_OK;
+    if (ok) aim_h5_sbuf_printf(sb, "<AIM One-Electron Operator>\n%s\n</AIM One-Electron Operator>\n", body);
+    free(body);
+    return ok;
 }
 
 /* Top-level <AIM Native Energy Terms> from /system/native_energy_terms. */
@@ -75307,6 +78646,9 @@ static double aim_h5_atomic_number_from_charge(double charge)
     return (isfinite(z) && fabs(z) <= (double)AIM_H5_MAX_ATOMIC_NUMBER) ? z : 0.0;
 }
 
+static int aim_h5_put_spin_free_image(hid_t g_sys, hid_t g_orb, hid_t g_rdm, const char *buf, const char *end,
+                                      int32_t n_prims);
+
 static int aim_h5_write_four_component(
     hid_t fid, hid_t g_geom, hid_t g_sys, hid_t g_basis, hid_t g_orb, hid_t g_rdm,
     hid_t g_fields, hid_t g_meta, hid_t g_resp, const char *buf, size_t len)
@@ -75490,6 +78832,7 @@ static int aim_h5_write_four_component(
             ok = aim_h5_h5_put_i32_scalar(g_sys, "n_perturbations", npert);
         }
         if (ok) ok = aim_h5_store_xc_functional(g_sys, buf, end);
+        if (ok) ok = aim_h5_store_xc_definition(g_sys, buf, end);
         if (ok) ok = aim_h5_store_native_operator(g_sys, buf, end);
         if (ok && ham[0]) ok = aim_h5_h5_put_str_scalar(g_sys, "relativistic_hamiltonian", ham);
         if (ok && ksm[0]) ok = aim_h5_h5_put_str_scalar(g_sys, "kramers_symmetry_mode", ksm);
@@ -75830,7 +79173,228 @@ static int aim_h5_write_four_component(
         }
         aim_wfn_destroy(fields);
     }
+    if (ok) ok = aim_h5_put_spin_free_image(g_sys, g_orb, g_rdm, buf, end, n_prim_l);
     (void)g_resp;
+    return ok;
+}
+
+/* <Extended MO Count> and <Extended MO Primitive Coefficients> -> /orbitals/extended_mo_count and extended_prim_coeffs_re.
+ * Nothing to write is success. */
+static int aim_h5_put_extended_mos(hid_t g_orb, const char *buf, const char *end, int32_t n_prims)
+{
+    int ok = 1;
+    /* Optional Extended MO Primitive Coefficients + State Specific 1-RDMs */
+    int32_t n_ext = 0;
+    const char *ec_c = NULL;
+    const char *ec_b = aim_h5_find_tag_span(buf, end, "Extended MO Primitive Coefficients", &ec_c);
+    if (ok && ec_b && ec_c && aim_h5_block_ints_span(buf, end, "Extended MO Count", 1, &n_ext) && n_ext > 0) {
+        double *ecoef = (double *)calloc((size_t)n_ext * (size_t)n_prims, sizeof(double));
+        if (!ecoef) {
+            ok = 0;
+        } else {
+            const char *cur = ec_b;
+            for (int32_t im = 0; ok && im < n_ext; ++im) {
+                const char *mn_c = NULL;
+                const char *mn_b = aim_h5_find_tag_span(cur, ec_c, "MO Number", &mn_c);
+                int32_t mn = 0;
+                if (!mn_b || !mn_c) { ok = 0; break; }
+                const char *mcur = mn_b;
+                if (!aim_h5_read_ints_cur(&mcur, mn_c, 1, &mn)) { ok = 0; break; }
+                cur = mn_c + strlen("</MO Number>");
+                if (!aim_h5_read_reals_cur(&cur, ec_c, (size_t)n_prims,
+                                          ecoef + (size_t)im * (size_t)n_prims)) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) {
+                hsize_t d_ex[2] = {(hsize_t)n_ext, (hsize_t)n_prims};
+                ok = aim_h5_h5_put_i32_scalar(g_orb, "extended_mo_count", n_ext) &&
+                     aim_h5_h5_put_f64_arr(g_orb, "extended_prim_coeffs_re", 2, d_ex, ecoef);
+            }
+            free(ecoef);
+        }
+    }
+    return ok;
+}
+
+/* The dimension of the extended orbitals of a file: <Extended MO Count>, else the fallback. */
+static int32_t aim_h5_extended_dimension(const char *buf, const char *end, int32_t fallback)
+{
+    int32_t n_ext_dim = 0;
+    (void)aim_h5_block_ints_span(buf, end, "Extended MO Count", 1, &n_ext_dim);
+    return n_ext_dim > 0 ? n_ext_dim : fallback;
+}
+
+/* <State Specific 1-RDMs> -> /rdm/state_specific_1rdm. Nothing to write is success. */
+static int aim_h5_put_state_specific_1rdm(hid_t g_rdm, const char *buf, const char *end, int32_t n_ext_dim)
+{
+    int ok = 1;
+    /* /rdm: State Specific 1-RDMs */
+    const char *ss_c = NULL;
+    const char *ss_b = aim_h5_find_tag_span(buf, end, "State Specific 1-RDMs", &ss_c);
+    if (ss_b && ss_c) {
+        int32_t nblk = 0;
+        const char *cur = ss_b;
+        while (cur < ss_c) {
+            const char *bc = NULL;
+            const char *bb = aim_h5_find_tag_span(cur, ss_c, "RDM Block", &bc);
+            if (!bb || !bc) break;
+            ++nblk;
+            cur = bc + strlen("</RDM Block>");
+        }
+        if (nblk > 0) {
+            hid_t gss = aim_h5_h5_group_create(g_rdm, "state_specific_1rdm");
+            if (gss < 0) {
+                ok = 0;
+            } else {
+                size_t n2 = 0;
+                int fits = aim_h5_block_size((size_t)(ss_c - ss_b) / (size_t)nblk, n_ext_dim, 2, &n2);
+                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
+                double *mats = fits ? calloc((size_t)nblk * n2, sizeof(double)) : NULL;
+                ok = st_idx && kbuf && mats;
+                cur = ss_b;
+                for (int32_t b = 0; ok && b < nblk; ++b) {
+                    const char *bc = NULL;
+                    const char *bb = aim_h5_find_tag_span(cur, ss_c, "RDM Block", &bc);
+                    if (!bb || !bc) { ok = 0; break; }
+                    const char *hcur = bb;
+                    int32_t sv = 0;
+                    char kd_tok[32];
+                    if (!aim_h5_read_ints_cur(&hcur, bc, 1, &sv) ||
+                        !aim_h5_read_token_cur(&hcur, bc, kd_tok, sizeof(kd_tok))) {
+                        ok = 0;
+                        break;
+                    }
+                    if (sv < 1) { ok = 0; break; }
+                    st_idx[b] = sv - 1;
+                    (void)snprintf(kbuf + (size_t)b * 32u, 32u, "%s", kd_tok);
+                    /* Advance to end of header line in case extra token was present */
+                    const char *nl = strchr(hcur, '\n');
+                    if (nl && nl < bc) hcur = nl + 1;
+                    if (!aim_h5_read_reals_cur(&hcur, bc, n2, mats + (size_t)b * n2)) {
+                        ok = 0;
+                        break;
+                    }
+                    cur = bc + strlen("</RDM Block>");
+                }
+                if (ok) {
+                    hsize_t db1[1] = {(hsize_t)nblk};
+                    hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)n_ext_dim, (hsize_t)n_ext_dim};
+                    ok = aim_h5_h5_put_i32_scalar(gss, "block_count", nblk) &&
+                         aim_h5_h5_put_i32_scalar(gss, "dimension", n_ext_dim) &&
+                         aim_h5_h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
+                         aim_h5_h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
+                         aim_h5_h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
+                }
+                free(st_idx); free(kbuf); free(mats);
+                H5Gclose(gss);
+            }
+        }
+    }
+    return ok;
+}
+
+/* <Active 2-RDMs> -> /rdm/active_2rdm. Nothing to write is success. */
+static int aim_h5_put_active_2rdm(hid_t g_rdm, const char *buf, const char *end, int32_t n_ext_dim)
+{
+    int ok = 1;
+    /* /rdm: Active 2-RDMs */
+    const char *a2_c = NULL;
+    const char *a2_b = aim_h5_find_tag_span(buf, end, "Active 2-RDMs", &a2_c);
+    if (ok && a2_b && a2_c) {
+        const char *cur = a2_b;
+        int32_t n_act = -1;
+        if (!aim_h5_read_ints_cur(&cur, a2_c, 1, &n_act) || n_act < 0 || n_act > 200) {
+            ok = 0;
+        } else {
+            hid_t ga2 = aim_h5_h5_group_create(g_rdm, "active_2rdm");
+            if (ga2 < 0) {
+                ok = 0;
+            } else {
+                ok = aim_h5_h5_put_i32_scalar(ga2, "n_active", n_act);
+                if (ok && n_act > 0) {
+                    int32_t *aidx = (int32_t *)calloc((size_t)n_act, sizeof(int32_t));
+                    if (!aidx || !aim_h5_read_ints_cur(&cur, a2_c, (size_t)n_act, aidx) ||
+                        !aim_h5_valid_indices(aidx, (size_t)n_act, 1, n_ext_dim)) {
+                        ok = 0;
+                    } else {
+                        for (int32_t u = 0; u < n_act; ++u) aidx[u] -= 1;
+                        hsize_t da[1] = {(hsize_t)n_act};
+                        ok = aim_h5_h5_put_i32_arr(ga2, "active_mo_indices", 1, da, aidx);
+                        if (ok) {
+                            int32_t nblk = 0;
+                            const char *bcur = cur;
+                            while (bcur < a2_c) {
+                                const char *bc = NULL;
+                                const char *bb = aim_h5_find_tag_span(bcur, a2_c, "2RDM Block", &bc);
+                                if (!bb || !bc) break;
+                                ++nblk;
+                                bcur = bc + strlen("</2RDM Block>");
+                            }
+                            ok = aim_h5_h5_put_i32_scalar(ga2, "block_count", nblk);
+                            if (ok && nblk > 0) {
+                                size_t n4 = 0;
+                                int fits = aim_h5_block_size((size_t)(a2_c - cur) / (size_t)nblk, n_act, 4, &n4);
+                                int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
+                                double *tens = fits ? calloc((size_t)nblk * n4, sizeof(double)) : NULL;
+                                ok = st_idx && tens;
+                                bcur = cur;
+                                for (int32_t b = 0; ok && b < nblk; ++b) {
+                                    const char *bc = NULL;
+                                    const char *bb = aim_h5_find_tag_span(bcur, a2_c, "2RDM Block", &bc);
+                                    if (!bb || !bc) { ok = 0; break; }
+                                    const char *tcur = bb;
+                                    int32_t sv = 0;
+                                    if (!aim_h5_read_ints_cur(&tcur, bc, 1, &sv) || sv < 1 ||
+                                        !aim_h5_read_reals_cur(&tcur, bc, n4, tens + (size_t)b * n4)) {
+                                        ok = 0;
+                                        break;
+                                    }
+                                    st_idx[b] = sv - 1;
+                                    bcur = bc + strlen("</2RDM Block>");
+                                }
+                                if (ok) {
+                                    hsize_t db1[1] = {(hsize_t)nblk};
+                                    hsize_t dt2[2] = {(hsize_t)nblk, (hsize_t)n4};
+                                    ok = aim_h5_h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
+                                         aim_h5_h5_put_f64_arr(ga2, "tensors", 2, dt2, tens);
+                                }
+                                free(st_idx); free(tens);
+                            }
+                        }
+                    }
+                    free(aidx);
+                }
+                H5Gclose(ga2);
+            }
+        }
+    }
+    return ok;
+}
+
+/* <AIM Spin-Free Image> -> /system/spin_free_image_kind and spin_free_image_ordinal, with the scalar sections it declares
+ * (the extended orbitals, the state-specific 1-RDM and the active pair) kept in their groups. A file without the declaration
+ * writes nothing here. The reader returns them as the same tags, so that the declaration survives the container. */
+static int aim_h5_put_spin_free_image(hid_t g_sys, hid_t g_orb, hid_t g_rdm, const char *buf, const char *end,
+                                      int32_t n_prims)
+{
+    const char *c = NULL;
+    const char *b = aim_h5_find_tag_span(buf, end, "AIM Spin-Free Image", &c);
+    if (!b || !c) return 1;
+    const char *cur = b;
+    char kind[64];
+    int32_t ordinal = 0;
+    if (!aim_h5_read_token_cur(&cur, c, kind, sizeof(kind)) || !aim_h5_read_ints_cur(&cur, c, 1, &ordinal) || ordinal < 1)
+        return 0;
+    const int32_t n_ext_dim = aim_h5_extended_dimension(buf, end, 0);
+    if (n_ext_dim <= 0) return 0;
+    int ok = aim_h5_h5_put_str_scalar(g_sys, "spin_free_image_kind", kind) &&
+             aim_h5_h5_put_i32_scalar(g_sys, "spin_free_image_ordinal", ordinal);
+    if (ok) ok = aim_h5_put_extended_mos(g_orb, buf, end, n_prims);
+    if (ok) ok = aim_h5_put_state_specific_1rdm(g_rdm, buf, end, n_ext_dim);
+    if (ok) ok = aim_h5_put_active_2rdm(g_rdm, buf, end, n_ext_dim);
     return ok;
 }
 
@@ -76096,6 +79660,7 @@ static int aim_h5_write_scalar_or_wide(
              aim_h5_h5_put_i32_scalar(g_sys, "no_exchange", file_has_no_exch ? 1 : 0);
         if (ok && wfn->gasscf_constraint[0]) ok = aim_h5_h5_put_str_scalar(g_sys, "gasscf_constraint", wfn->gasscf_constraint);
         if (ok && has_nuclei) ok = aim_h5_store_xc_functional(g_sys, buf, end);
+        if (ok && has_nuclei) ok = aim_h5_store_xc_definition(g_sys, buf, end);
         if (ok && has_nuclei) ok = aim_h5_store_native_operator(g_sys, buf, end);
         if (ok && has_file_xc_tier) {
             ok = aim_h5_h5_put_i32_scalar(g_sys, "xc_tier", file_xc_tier);
@@ -76191,180 +79756,15 @@ static int aim_h5_write_scalar_or_wide(
             }
             free(ene);
 
-            /* Optional Extended MO Primitive Coefficients + State Specific 1-RDMs */
-            int32_t n_ext = 0;
-            const char *ec_c = NULL;
-            const char *ec_b = aim_h5_find_tag_span(buf, end, "Extended MO Primitive Coefficients", &ec_c);
-            if (ok && ec_b && ec_c && aim_h5_block_ints_span(buf, end, "Extended MO Count", 1, &n_ext) && n_ext > 0) {
-                double *ecoef = (double *)calloc((size_t)n_ext * (size_t)n_prims, sizeof(double));
-                if (!ecoef) {
-                    ok = 0;
-                } else {
-                    const char *cur = ec_b;
-                    for (int32_t im = 0; ok && im < n_ext; ++im) {
-                        const char *mn_c = NULL;
-                        const char *mn_b = aim_h5_find_tag_span(cur, ec_c, "MO Number", &mn_c);
-                        int32_t mn = 0;
-                        if (!mn_b || !mn_c) { ok = 0; break; }
-                        const char *mcur = mn_b;
-                        if (!aim_h5_read_ints_cur(&mcur, mn_c, 1, &mn)) { ok = 0; break; }
-                        cur = mn_c + strlen("</MO Number>");
-                        if (!aim_h5_read_reals_cur(&cur, ec_c, (size_t)n_prims,
-                                                  ecoef + (size_t)im * (size_t)n_prims)) {
-                            ok = 0;
-                            break;
-                        }
-                    }
-                    if (ok) {
-                        hsize_t d_ex[2] = {(hsize_t)n_ext, (hsize_t)n_prims};
-                        ok = aim_h5_h5_put_i32_scalar(g_orb, "extended_mo_count", n_ext) &&
-                             aim_h5_h5_put_f64_arr(g_orb, "extended_prim_coeffs_re", 2, d_ex, ecoef);
-                    }
-                    free(ecoef);
-                }
-            }
+            if (ok) ok = aim_h5_put_extended_mos(g_orb, buf, end, n_prims);
         }
     }
 
     if (ok && has_nuclei) {
-        /* /rdm: State Specific 1-RDMs */
-        const char *ss_c = NULL;
-        const char *ss_b = aim_h5_find_tag_span(buf, end, "State Specific 1-RDMs", &ss_c);
-        int32_t n_ext_dim = 0;
-        (void)aim_h5_block_ints_span(buf, end, "Extended MO Count", 1, &n_ext_dim);
-        if (n_ext_dim <= 0) n_ext_dim = n_mo_occ;
-        if (ss_b && ss_c) {
-            int32_t nblk = 0;
-            const char *cur = ss_b;
-            while (cur < ss_c) {
-                const char *bc = NULL;
-                const char *bb = aim_h5_find_tag_span(cur, ss_c, "RDM Block", &bc);
-                if (!bb || !bc) break;
-                ++nblk;
-                cur = bc + strlen("</RDM Block>");
-            }
-            if (nblk > 0) {
-                hid_t gss = aim_h5_h5_group_create(g_rdm, "state_specific_1rdm");
-                if (gss < 0) {
-                    ok = 0;
-                } else {
-                    size_t n2 = 0;
-                    int fits = aim_h5_block_size((size_t)(ss_c - ss_b) / (size_t)nblk, n_ext_dim, 2, &n2);
-                    int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
-                    char *kbuf = (char *)calloc((size_t)nblk * 32u, 1u);
-                    double *mats = fits ? calloc((size_t)nblk * n2, sizeof(double)) : NULL;
-                    ok = st_idx && kbuf && mats;
-                    cur = ss_b;
-                    for (int32_t b = 0; ok && b < nblk; ++b) {
-                        const char *bc = NULL;
-                        const char *bb = aim_h5_find_tag_span(cur, ss_c, "RDM Block", &bc);
-                        if (!bb || !bc) { ok = 0; break; }
-                        const char *hcur = bb;
-                        int32_t sv = 0;
-                        char kd_tok[32];
-                        if (!aim_h5_read_ints_cur(&hcur, bc, 1, &sv) ||
-                            !aim_h5_read_token_cur(&hcur, bc, kd_tok, sizeof(kd_tok))) {
-                            ok = 0;
-                            break;
-                        }
-                        if (sv < 1) { ok = 0; break; }
-                        st_idx[b] = sv - 1;
-                        (void)snprintf(kbuf + (size_t)b * 32u, 32u, "%s", kd_tok);
-                        /* Advance to end of header line in case extra token was present */
-                        const char *nl = strchr(hcur, '\n');
-                        if (nl && nl < bc) hcur = nl + 1;
-                        if (!aim_h5_read_reals_cur(&hcur, bc, n2, mats + (size_t)b * n2)) {
-                            ok = 0;
-                            break;
-                        }
-                        cur = bc + strlen("</RDM Block>");
-                    }
-                    if (ok) {
-                        hsize_t db1[1] = {(hsize_t)nblk};
-                        hsize_t dm3[3] = {(hsize_t)nblk, (hsize_t)n_ext_dim, (hsize_t)n_ext_dim};
-                        ok = aim_h5_h5_put_i32_scalar(gss, "block_count", nblk) &&
-                             aim_h5_h5_put_i32_scalar(gss, "dimension", n_ext_dim) &&
-                             aim_h5_h5_put_i32_arr(gss, "state_index", 1, db1, st_idx) &&
-                             aim_h5_h5_put_str_arr(gss, "kind", (size_t)nblk, 32u, kbuf) &&
-                             aim_h5_h5_put_f64_arr(gss, "matrices", 3, dm3, mats);
-                    }
-                    free(st_idx); free(kbuf); free(mats);
-                    H5Gclose(gss);
-                }
-            }
-        }
-
-        /* /rdm: Active 2-RDMs */
-        const char *a2_c = NULL;
-        const char *a2_b = aim_h5_find_tag_span(buf, end, "Active 2-RDMs", &a2_c);
-        if (ok && a2_b && a2_c) {
-            const char *cur = a2_b;
-            int32_t n_act = -1;
-            if (!aim_h5_read_ints_cur(&cur, a2_c, 1, &n_act) || n_act < 0 || n_act > 200) {
-                ok = 0;
-            } else {
-                hid_t ga2 = aim_h5_h5_group_create(g_rdm, "active_2rdm");
-                if (ga2 < 0) {
-                    ok = 0;
-                } else {
-                    ok = aim_h5_h5_put_i32_scalar(ga2, "n_active", n_act);
-                    if (ok && n_act > 0) {
-                        int32_t *aidx = (int32_t *)calloc((size_t)n_act, sizeof(int32_t));
-                        if (!aidx || !aim_h5_read_ints_cur(&cur, a2_c, (size_t)n_act, aidx) ||
-                            !aim_h5_valid_indices(aidx, (size_t)n_act, 1, n_ext_dim)) {
-                            ok = 0;
-                        } else {
-                            for (int32_t u = 0; u < n_act; ++u) aidx[u] -= 1;
-                            hsize_t da[1] = {(hsize_t)n_act};
-                            ok = aim_h5_h5_put_i32_arr(ga2, "active_mo_indices", 1, da, aidx);
-                            if (ok) {
-                                int32_t nblk = 0;
-                                const char *bcur = cur;
-                                while (bcur < a2_c) {
-                                    const char *bc = NULL;
-                                    const char *bb = aim_h5_find_tag_span(bcur, a2_c, "2RDM Block", &bc);
-                                    if (!bb || !bc) break;
-                                    ++nblk;
-                                    bcur = bc + strlen("</2RDM Block>");
-                                }
-                                ok = aim_h5_h5_put_i32_scalar(ga2, "block_count", nblk);
-                                if (ok && nblk > 0) {
-                                    size_t n4 = 0;
-                                    int fits = aim_h5_block_size((size_t)(a2_c - cur) / (size_t)nblk, n_act, 4, &n4);
-                                    int32_t *st_idx = (int32_t *)calloc((size_t)nblk, sizeof(int32_t));
-                                    double *tens = fits ? calloc((size_t)nblk * n4, sizeof(double)) : NULL;
-                                    ok = st_idx && tens;
-                                    bcur = cur;
-                                    for (int32_t b = 0; ok && b < nblk; ++b) {
-                                        const char *bc = NULL;
-                                        const char *bb = aim_h5_find_tag_span(bcur, a2_c, "2RDM Block", &bc);
-                                        if (!bb || !bc) { ok = 0; break; }
-                                        const char *tcur = bb;
-                                        int32_t sv = 0;
-                                        if (!aim_h5_read_ints_cur(&tcur, bc, 1, &sv) || sv < 1 ||
-                                            !aim_h5_read_reals_cur(&tcur, bc, n4, tens + (size_t)b * n4)) {
-                                            ok = 0;
-                                            break;
-                                        }
-                                        st_idx[b] = sv - 1;
-                                        bcur = bc + strlen("</2RDM Block>");
-                                    }
-                                    if (ok) {
-                                        hsize_t db1[1] = {(hsize_t)nblk};
-                                        hsize_t dt2[2] = {(hsize_t)nblk, (hsize_t)n4};
-                                        ok = aim_h5_h5_put_i32_arr(ga2, "state_index", 1, db1, st_idx) &&
-                                             aim_h5_h5_put_f64_arr(ga2, "tensors", 2, dt2, tens);
-                                    }
-                                    free(st_idx); free(tens);
-                                }
-                            }
-                        }
-                        free(aidx);
-                    }
-                    H5Gclose(ga2);
-                }
-            }
-        }
+        /* /rdm: the state-specific 1-RDMs and the active 2-RDMs, in the extended orbitals */
+        const int32_t n_ext_dim = aim_h5_extended_dimension(buf, end, n_mo_occ);
+        if (ok) ok = aim_h5_put_state_specific_1rdm(g_rdm, buf, end, n_ext_dim);
+        if (ok) ok = aim_h5_put_active_2rdm(g_rdm, buf, end, n_ext_dim);
     }
 
     if (ok) {
@@ -76490,6 +79890,11 @@ static int32_t aim_h5_write_raw_wfx_into_mol_root(
             (void)aim_h5_h5_replace_str_attr(mol_root, "source_format", "PGA-WFX-2.0");
             ok = aim_h5_write_four_component(mol_root, g_geom, g_sys, g_bas, g_orb, g_rdm,
                                             g_fld, g_meta, g_resp, canonical, first_len);
+            /* A multicomponent state exported in the spinor layout (ChronusQ NEO in a four-component frame) carries its
+             * quantum species as the scalar layout does: without them the project of its .wfx would read as an
+             * electronic-only state, and its audit would differ from that of the host's own container. */
+            if (ok && strstr(canonical, "<Non-BO Quantum Species>"))
+                ok = aim_h5_write_multicomp_from_wfx(g_mc, canonical, canonical + first_len);
         } else {
             ok = aim_h5_write_scalar_or_wide(mol_root, g_geom, g_sys, g_bas, g_orb, g_rdm,
                                             g_fld, g_mc, g_meta, canonical, first_len);
@@ -78794,8 +82199,10 @@ static char *aim_h5_read_as_wfx_buf_ex(
         double tmp_r = 0.0;
         int32_t tmp_i = 0;
         if (!aim_h5_emit_xc_functional(g_sys, &sb)) ok = 0;
+        if (!aim_h5_emit_xc_definition(g_sys, &sb)) ok = 0;
         if (!aim_h5_emit_potential_family(g_geom, &sb)) ok = 0;
         if (!aim_h5_emit_two_electron_approximation(g_sys, &sb)) ok = 0;
+        if (!aim_h5_emit_one_electron_operator(g_sys, &sb)) ok = 0;
         if (!aim_h5_emit_native_terms(g_sys, &sb)) ok = 0;
         if (!is_spinor && aim_h5_h5_link_exists(g_sys, "c_au")) {
             aim_h5_sbuf_printf(&sb, "<Speed of Light au>\n %.17e\n</Speed of Light au>\n", c_au);
@@ -78859,8 +82266,14 @@ static char *aim_h5_read_as_wfx_buf_ex(
         }
     }
 
-    /* Extended MOs + Scalar State Specific 1-RDMs + Active 2-RDMs */
-    if (!is_spinor && g_orb >= 0 && aim_h5_h5_link_exists(g_orb, "extended_mo_count")) {
+    /* Extended MOs + Scalar State Specific 1-RDMs + Active 2-RDMs. A spinor file whose host declared the spin-free image of
+     * its state (<AIM Spin-Free Image>) has them too: they are the image, and the declaration is written with them. */
+    char image_kind[64] = "";
+    int32_t image_ordinal = 0;
+    const int has_image = is_spinor && g_sys >= 0 &&
+        aim_h5_h5_get_str_scalar(g_sys, "spin_free_image_kind", image_kind, sizeof(image_kind)) && image_kind[0] &&
+        aim_h5_h5_get_i32_scalar(g_sys, "spin_free_image_ordinal", &image_ordinal) && image_ordinal >= 1;
+    if ((!is_spinor || has_image) && g_orb >= 0 && aim_h5_h5_link_exists(g_orb, "extended_mo_count")) {
         int32_t n_ext = 0;
         size_t n_ec = 0;
         double *ec = aim_h5_h5_read_f64_all(g_orb, "extended_prim_coeffs_re", NULL, NULL, &n_ec);
@@ -78879,7 +82292,7 @@ static char *aim_h5_read_as_wfx_buf_ex(
         }
         free(ec);
     }
-    if (!is_spinor && g_rdm >= 0) {
+    if ((!is_spinor || has_image) && g_rdm >= 0) {
         hid_t gss = aim_h5_h5_group_open_opt(g_rdm, "state_specific_1rdm");
         if (gss >= 0) {
             int32_t nblk = 0, dim = 0;
@@ -78944,6 +82357,9 @@ static char *aim_h5_read_as_wfx_buf_ex(
             aim_h5_sbuf_printf(&sb, "</Active 2-RDMs>\n");
             H5Gclose(ga2);
         }
+    }
+    if (has_image) {
+        aim_h5_sbuf_printf(&sb, "<AIM Spin-Free Image>\n %s %d\n</AIM Spin-Free Image>\n", image_kind, (int)image_ordinal);
     }
 
     aim_h5_emit_fields_to_sbuf(&sb, g_fld);
@@ -80525,6 +83941,27 @@ int32_t aim_h5_read_4c_native(const char *h5_path, aim_h5_4c_native_record *out)
     return rc;
 }
 
+int32_t aim_h5_read_xc_definition(const char *h5_path, aim_ks_xc_definition *out)
+{
+    if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    aim_h5_io_lock();
+    H5E_auto2_t old_func = NULL; void *old_client = NULL;
+    aim_h5_silence_h5_errors_begin(&old_func, &old_client);
+    hid_t fid = -1, mol = -1;
+    int close_mol = 0;
+    int32_t rc = AIM_ERR_IO;
+    hid_t group = aim_h5_open_mol_subgroup_ro_locked(h5_path, "system", &fid, &mol, &close_mol, &rc);
+    if (group >= 0) {
+        const int found = aim_h5_read_xc_definition_group(group, out);
+        rc = found > 0 ? AIM_OK : (found == 0 ? AIM_ERR_UNSUPPORTED : AIM_ERR_PARSE);
+    }
+    aim_h5_close_mol_handles(fid, mol, close_mol, group);
+    aim_h5_silence_h5_errors_end(old_func, old_client);
+    aim_h5_io_unlock();
+    return rc;
+}
+
 int32_t aim_h5_read_native_energy_terms(const char *h5_path, aim_native_energy_terms *out)
 {
     if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
@@ -80628,16 +84065,45 @@ int32_t aim_h5_read_two_electron_approximation(const char *h5_path, aim_two_elec
     return rc;
 }
 
+int32_t aim_h5_read_one_electron_operator(const char *h5_path, aim_one_electron_operator *out)
+{
+    if (!h5_path || !*h5_path || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    aim_h5_io_lock();
+    H5E_auto2_t old_func = NULL; void *old_client = NULL;
+    aim_h5_silence_h5_errors_begin(&old_func, &old_client);
+    hid_t fid = -1, mol = -1;
+    int close_mol = 0;
+    int32_t rc = AIM_ERR_IO;
+    hid_t group = aim_h5_open_mol_subgroup_ro_locked(h5_path, "system", &fid, &mol, &close_mol, &rc);
+    if (group >= 0) {
+        rc = AIM_ERR_UNSUPPORTED;
+        if (aim_h5_h5_link_exists(group, "one_electron_operator")) {
+            char *body = aim_h5_h5_get_str_scalar_alloc(group, "one_electron_operator");
+            /* a record that is there and cannot be read is a malformed file, not an absent declaration */
+            rc = body ? aim_wfx_parse_one_electron_operator(body, body + strlen(body), out) : AIM_ERR_PARSE;
+            free(body);
+        }
+    }
+    aim_h5_close_mol_handles(fid, mol, close_mol, group);
+    aim_h5_silence_h5_errors_end(old_func, old_client);
+    aim_h5_io_unlock();
+    return rc;
+}
+
 /* The comparison, once the host's manifest is read */
-static int32_t aim_h5_audit_manifest(const char *h5_path, const double aim_terms[4], const char *one_electron_reason,
+static int32_t aim_h5_audit_manifest(const char *h5_path, const double aim_terms[4], double xc_term, double xc_limit,
+                                     const char *one_electron_reason,
                                      const aim_native_energy_terms *man, aim_native_terms_audit *out)
 {
     static const char *const names[4] = {"one_electron", "nuclear_repulsion", "two_electron", "small_small_model"};
-    double host[4] = {NAN, NAN, NAN, NAN}, total = NAN;
+    double host[4] = {NAN, NAN, NAN, NAN}, total = NAN, host_xc = NAN;
+    const int xc_supplied = isfinite(xc_term) && xc_limit > 0.0;
     for (int32_t k = 0; k < man->n_terms; ++k) {
         int audited = 0;
         for (int q = 0; q < 4; ++q) if (strcmp(man->names[k], names[q]) == 0) { host[q] = man->values[k]; audited = 1; }
         if (strcmp(man->names[k], "total") == 0) { total = man->values[k]; audited = 1; }
+        if (xc_supplied && strcmp(man->names[k], "exchange_correlation") == 0) { host_xc = man->values[k]; audited = 1; }
         if (!audited && man->values[k] != 0.0) {
             const size_t used = strlen(out->unevaluated), cap = sizeof(out->unevaluated);
             const size_t need = strlen(man->names[k]) + (used ? 1u : 0u);
@@ -80703,8 +84169,44 @@ static int32_t aim_h5_audit_manifest(const char *h5_path, const double aim_terms
     if (one_electron_reason && strstr(out->aim_unavailable, "one_electron")) {
         (void)snprintf(out->one_electron_reason, sizeof(out->one_electron_reason), "%s", one_electron_reason);
     }
+    if (xc_supplied) {
+        /* a quadrature, not an analytic integral: held to the limit the caller derived, not to 1e-6 hartree */
+        if (isfinite(host_xc)) {
+            out->xc_residual = xc_term - host_xc;
+            out->xc_limit = xc_limit;
+            if (fabs(out->xc_residual) > xc_limit) failed = 1;
+        } else {
+            size_t used = strlen(out->aim_unavailable);
+            (void)snprintf(out->aim_unavailable + used, sizeof(out->aim_unavailable) - used, "%sexchange_correlation",
+                           used ? "," : "");
+            unresolved = 1;
+        }
+    }
     out->status = failed ? AIM_NATIVE_TERMS_FAILED : (unresolved ? AIM_NATIVE_TERMS_UNRESOLVED : AIM_NATIVE_TERMS_PASSED);
     return AIM_OK;
+}
+
+int32_t aim_h5_audit_native_terms_ks(
+    const char *h5_path, const double aim_terms[4], double xc_term, double xc_limit,
+    const char *one_electron_reason, aim_native_terms_audit *out)
+{
+    if (!h5_path || !*h5_path || !aim_terms || !out) return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    out->manifest_total = NAN;
+    out->approximation_difference = NAN;
+    out->xc_residual = NAN;
+    out->xc_limit = NAN;
+    for (int q = 0; q < 4; ++q) out->residual[q] = NAN;
+    out->status = AIM_NATIVE_TERMS_UNRESOLVED;
+    aim_native_energy_terms man;
+    if (aim_h5_read_native_energy_terms(h5_path, &man) != AIM_OK || man.n_terms <= 0) {
+        aim_native_energy_terms_free(&man);
+        (void)snprintf(out->reason, sizeof(out->reason), "host_energy_manifest_absent");
+        return AIM_OK;
+    }
+    const int32_t rc = aim_h5_audit_manifest(h5_path, aim_terms, xc_term, xc_limit, one_electron_reason, &man, out);
+    aim_native_energy_terms_free(&man);
+    return rc;
 }
 
 int32_t aim_h5_audit_native_terms(
@@ -80714,6 +84216,8 @@ int32_t aim_h5_audit_native_terms(
     memset(out, 0, sizeof(*out));
     out->manifest_total = NAN;
     out->approximation_difference = NAN;
+    out->xc_residual = NAN;
+    out->xc_limit = NAN;
     for (int q = 0; q < 4; ++q) out->residual[q] = NAN;
     out->status = AIM_NATIVE_TERMS_UNRESOLVED;
 
@@ -80724,7 +84228,7 @@ int32_t aim_h5_audit_native_terms(
         (void)snprintf(out->reason, sizeof(out->reason), "host_energy_manifest_absent");
         return AIM_OK;
     }
-    const int32_t rc = aim_h5_audit_manifest(h5_path, aim_terms, one_electron_reason, &man, out);
+    const int32_t rc = aim_h5_audit_manifest(h5_path, aim_terms, NAN, 0.0, one_electron_reason, &man, out);
     aim_native_energy_terms_free(&man);
     return rc;
 }
@@ -81498,6 +85002,43 @@ static int aim_h5_scene_cp_valid(const aim_cp *cp)
             (cp->signature == -1 && cp->type == AIM_CP_BOND) ||
             (cp->signature == 1 && cp->type == AIM_CP_RING) ||
             (cp->signature == 3 && cp->type == AIM_CP_CAGE));
+}
+
+int32_t aim_h5_read_project_nuclei(
+    const char *h5_path, int32_t *n_out, double **atomic_numbers_out, double **xyz_out)
+{
+    if (!h5_path || !*h5_path || !n_out || !atomic_numbers_out || !xyz_out) return AIM_ERR_ARG;
+    *n_out = 0;
+    *atomic_numbers_out = NULL;
+    *xyz_out = NULL;
+    aim_h5_io_lock();
+    H5E_auto2_t old_f = NULL; void *old_c = NULL;
+    aim_h5_silence_h5_errors_begin(&old_f, &old_c);
+    hid_t fid = -1, mol = -1; int close_mol = 0; int32_t open_rc = AIM_ERR_IO;
+    hid_t ggeom = aim_h5_open_mol_subgroup_ro_locked(h5_path, "geometry", &fid, &mol, &close_mol, &open_rc);
+    int32_t rc = ggeom >= 0 ? AIM_ERR_PARSE : (fid >= 0 ? AIM_ERR_UNSUPPORTED : open_rc);
+    double *z = NULL, *xyz = NULL;
+    if (ggeom >= 0) {
+        size_t n_z = 0, n_xyz = 0;
+        int rank = 0;
+        hsize_t dims[8] = {0};
+        z = aim_h5_h5_read_f64_all(ggeom, "atomic_numbers", NULL, NULL, &n_z);
+        xyz = aim_h5_h5_read_f64_all(ggeom, "coordinates_bohr", &rank, dims, &n_xyz);
+        if (z && xyz && n_z > 0 && n_z <= (size_t)INT32_MAX && rank == 2 && dims[0] == (hsize_t)n_z && dims[1] == 3 &&
+            n_xyz == 3u * n_z && aim_all_finite(z, n_z) && aim_all_finite(xyz, n_xyz)) {
+            *n_out = (int32_t)n_z;
+            *atomic_numbers_out = z;
+            *xyz_out = xyz;
+            z = xyz = NULL;
+            rc = AIM_OK;
+        }
+    }
+    free(z);
+    free(xyz);
+    aim_h5_close_mol_handles(fid, mol, close_mol, ggeom);
+    aim_h5_silence_h5_errors_end(old_f, old_c);
+    aim_h5_io_unlock();
+    return rc;
 }
 
 /* Read only a completed scalar/Pauli-2c rho topology with a complete report and intact CP records. Files without
@@ -83714,6 +87255,17 @@ static int aim_h5_4c_field_native_manifest_matches_state(
     return 1;
 }
 
+/* The state declares an X2C one-electron operator: by the one-electron operator record, or by a Hamiltonian label that
+ * names X2C (aim_hamiltonian_one_electron_evaluated names the family) */
+static int aim_h5_declares_x2c_operator(const char *h5_path, const aim_wfx_4c_density *d)
+{
+    aim_one_electron_operator record;
+    if (aim_h5_read_one_electron_operator(h5_path, &record) == AIM_OK) return strcmp(record.kind, "X2C_ONE_ELECTRON") == 0;
+    char reason[96];
+    return d && aim_hamiltonian_one_electron_evaluated(d->hamiltonian, NULL, reason, sizeof(reason)) == 0 &&
+           strcmp(reason, "host_one_electron_operator_x2c_not_evaluated") == 0;
+}
+
 static int32_t aim_h5_4c_field_native_scope(
     aim_ctx *ctx, const aim_wfx_4c_density *density, uint32_t source_op,
     double native_host_terms_out[4], double native_aim_terms_out[4], double native_residual_out[4])
@@ -83744,15 +87296,78 @@ static int32_t aim_h5_4c_field_native_scope(
     return AIM_OK;
 }
 
+/* The independent analytic molecular references that close the twelve field channels: the
+ * population, signed kinetic, nuclear attraction and electronic dipole, and the whole-molecule
+ * DC, DCG and DCB energies. */
+typedef struct aim_h5_4c_field_references {
+    double n, t, vne, dipole[3];
+    double dc, dcg, dcb;
+} aim_h5_4c_field_references;
+
+/* Evaluate every reference before any field integration. The channels of the field record are
+ * closed against all of them (Coulomb against DC, Gaunt against DCG - DC, retardation against
+ * DCB - DCG and the direct Breit channel against DCB - DC), so a reference the analytic
+ * contraction cannot supply refuses the partition. That is known in seconds, so it is decided
+ * here and not after an integration that can take hours. A refusal names the reference and, when
+ * the contraction was refused for its size, the limit it exceeded; it is never reduced to the
+ * references that could be evaluated. */
+static int32_t aim_h5_4c_field_references_evaluate(
+    aim_ctx *ctx, const aim_wfx_4c_density *density, aim_h5_4c_field_references *refs,
+    const char **code_out, char *reason, size_t reason_cap)
+{
+    if (!ctx || !density || !refs || !code_out || !reason || reason_cap == 0u) return AIM_ERR_ARG;
+    memset(refs, 0, sizeof(*refs));
+    refs->n = refs->t = refs->vne = refs->dc = refs->dcg = refs->dcb = NAN;
+    for (int32_t k = 0; k < 3; ++k) refs->dipole[k] = NAN;
+    *code_out = NULL;
+    reason[0] = '\0';
+    aim_error_detail_clear();
+    const char *failed = NULL;
+    int32_t rc = aim_4c_mol_ref_1e(ctx, density, &refs->n, &refs->t, &refs->vne, refs->dipole);
+    if (rc != AIM_OK) failed = "one-electron (population, kinetic, nuclear attraction and dipole)";
+    if (!failed) {
+        rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_COULOMB, &refs->dc);
+        if (rc != AIM_OK) failed = "Dirac-Coulomb (DC)";
+    }
+    if (!failed) {
+        rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_GAUNT, &refs->dcg);
+        if (rc != AIM_OK) failed = "Dirac-Coulomb-Gaunt (DCG)";
+    }
+    if (!failed) {
+        rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_BREIT, &refs->dcb);
+        if (rc != AIM_OK) failed = "Dirac-Coulomb-Breit (DCB)";
+    }
+    if (!failed && !(isfinite(refs->n) && isfinite(refs->t) && isfinite(refs->vne) && isfinite(refs->dc) &&
+                     isfinite(refs->dcg) && isfinite(refs->dcb) && isfinite(refs->dipole[0]) &&
+                     isfinite(refs->dipole[1]) && isfinite(refs->dipole[2]))) {
+        rc = AIM_ERR_RANGE;
+        failed = "molecular";
+    }
+    if (!failed) return AIM_OK;
+    const char *detail = aim_last_error_detail();
+    const int limited = rc == AIM_ERR_UNSUPPORTED && detail && detail[0] != '\0';
+    *code_out = limited ? "field_reference_too_large" : "field_reference_unavailable";
+    if (limited)
+        (void)snprintf(reason, reason_cap,
+                       "punctured_maxwell_field closes its field channels against independent molecular references "
+                       "and the %s reference could not be evaluated: %s", failed, detail);
+    else
+        (void)snprintf(reason, reason_cap,
+                       "punctured_maxwell_field closes its field channels against independent molecular references "
+                       "and the %s reference could not be evaluated (status %d)", failed, (int)rc);
+    return rc;
+}
+
 static int32_t aim_h5_4c_field_prepare(
     aim_ctx *ctx, const aim_wfx_4c_density *density, uint32_t source_op,
     const aim_4c_allspace_field_result *field, const aim_h5_4c_adaptive_region *regions,
+    const aim_h5_4c_field_references *refs,
     const double native_host_terms[4],
     const double native_aim_terms[4], const double native_host_minus_aim[4],
     int32_t native_status, int32_t native_state_matches,
     aim_h5_4c_field_diagnostics *diag, double *selected_energy_out)
 {
-    if (!ctx || !density || !field || !native_host_terms || !native_aim_terms || !native_host_minus_aim ||
+    if (!ctx || !density || !field || !refs || !native_host_terms || !native_aim_terms || !native_host_minus_aim ||
         !diag || !selected_energy_out) return AIM_ERR_ARG;
     if (source_op != AIM_4C_BIE_COULOMB && source_op != AIM_4C_BIE_GAUNT && source_op != AIM_4C_BIE_BREIT)
         return AIM_ERR_UNSUPPORTED;
@@ -83760,16 +87375,11 @@ static int32_t aim_h5_4c_field_prepare(
     const int has_pair_interaction = density->rdm_trace > 1.0 + 1e-8;
     if (has_pair_interaction && (native_status != 1 || native_state_matches != 1)) return AIM_ERR_UNSUPPORTED;
 
-    double ref_n = NAN, ref_t = NAN, ref_vne = NAN, dipole[3] = {NAN, NAN, NAN};
-    int32_t rc = aim_4c_mol_ref_1e(ctx, density, &ref_n, &ref_t, &ref_vne, dipole);
-    if (rc != AIM_OK) return rc;
-    double ref_dc = NAN, ref_dcg = NAN, ref_dcb = NAN;
-    rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_COULOMB, &ref_dc);
-    if (rc != AIM_OK) return rc;
-    rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_GAUNT, &ref_dcg);
-    if (rc != AIM_OK) return rc;
-    rc = aim_4c_mol_ref_energy(ctx, density, AIM_4C_BIE_BREIT, &ref_dcb);
-    if (rc != AIM_OK) return rc;
+    /* Evaluated by aim_h5_4c_field_references_evaluate before the integration. */
+    const double ref_n = refs->n, ref_t = refs->t, ref_vne = refs->vne;
+    const double dipole[3] = {refs->dipole[0], refs->dipole[1], refs->dipole[2]};
+    const double ref_dc = refs->dc, ref_dcg = refs->dcg, ref_dcb = refs->dcb;
+    int32_t rc = AIM_OK;
 
     const double ref_c = ref_dc - ref_t - ref_vne - field->reference_V_nn;
     const double ref_g = ref_dcg - ref_dc;
@@ -86793,7 +90403,16 @@ static int32_t aim_h5_run_1c_topological_bk(
                 atoms_out[dst].V_BIE = NAN;
                 atoms_out[dst].E_BIE = NAN;
             }
-            errs_out[dst].radial_error_N = fb[k].estimated_error[0];
+            /* The estimates of the flow are differences of embedded rules over the streams that completed: a stream that
+             * failed adds nothing to the rule or to either embedded rule, and the difference cannot see what is missing
+             * (water with a radial budget that no line can meet wrote errors of 0 to 8e-6 for a shortfall of 9.17
+             * electrons, the carbons of tetrahedrane 0.15 for 0.33 each). A basin that the flow
+             * leaves unconverged reports at least the closure residual of the run as its error (CONVENTIONS.md,
+             * Principle 4); the populations stay the raw results. */
+            double error_n = fb[k].estimated_error[0];
+            if (!fb[k].converged && isfinite(frep.closure_residual) && fabs(frep.closure_residual) > error_n)
+                error_n = fabs(frep.closure_residual);
+            errs_out[dst].radial_error_N = error_n;
             errs_out[dst].radial_error_L = fb[k].estimated_error[4] + fb[k].estimated_error[5];
             errs_out[dst].n_points = (b_pts && b_pts[k] > 0) ? (int64_t)b_pts[k] : fb[k].n_streams;
             errs_out[dst].n_unconverged_panels = fb[k].converged ? 0 : 1;
@@ -87198,6 +90817,34 @@ static int32_t aim_h5_refuse_partition(
     return rc;
 }
 
+/* London (GIAO) spinors in a magnetic field: the two- and four-component evaluators (the spinor amplitudes, the low-rank
+ * J0 factorizations and shifted-Gaussian log-density caches built from the real Gaussian jets, the spinor symmetry
+ * proofs) do not apply the phase factors, so no observable of such a state is reported (CONVENTIONS.md Section 4.12). */
+static int aim_h5_4c_london_active(const aim_wfx_4c_density *d)
+{
+    return d && d->em_london_giao && (d->em_bfield[0] != 0.0 || d->em_bfield[1] != 0.0 || d->em_bfield[2] != 0.0);
+}
+
+static int32_t aim_h5_refuse_london_spinor(aim_ctx *ctx, const char *h5_path, const aim_h5_project_options *opt,
+                                           const struct timespec *t0, int32_t eff_df_mode, int32_t compute_bie,
+                                           const double bfield[3])
+{
+    char why[256];
+    (void)snprintf(why, sizeof(why), "London (GIAO) spinors in a magnetic field (B = %.6g, %.6g, %.6g au): the "
+                   "two- and four-component evaluators do not apply the phase factors of the basis functions, so no "
+                   "observable is reported", bfield[0], bfield[1], bfield[2]);
+    const double cutoff = (opt->density_cutoff > 0.0) ? opt->density_cutoff : 1e-12;
+    const double tolerance = (opt->population_tolerance > 0.0) ? opt->population_tolerance : 1e-4;
+    int32_t rc = aim_h5_refuse_partition(ctx, h5_path, "london_spinor_unsupported", why, t0, opt, eff_df_mode, cutoff,
+                                         tolerance);
+    if (rc == AIM_OK) {
+        rc = aim_h5_write_bie_status(h5_path, compute_bie != AIM_H5_BIE_OFF ? "unsupported" : "not_requested",
+                                     compute_bie != AIM_H5_BIE_OFF ? "london_spinor_unsupported" : "bie_disabled");
+    }
+    aim_error_detail_set("London (GIAO) spinors in a magnetic field are not supported");
+    return rc != AIM_OK ? rc : AIM_ERR_UNSUPPORTED;
+}
+
 static int32_t aim_h5_selector_report_set(
     const char *requested_selector, const char *representation_id,
     aim_h5_selector_report *report)
@@ -87421,6 +91068,13 @@ static int32_t aim_h5_run_project_4c(
     int32_t st = AIM_OK;
     aim_wfx_4c_density *d4 = aim_wfx_4c_density_load_project_state(h5_path, &st);
     if (!d4) return (st != AIM_OK) ? st : AIM_ERR_PARSE;
+    if (aim_h5_4c_london_active(d4)) {
+        const double bf[3] = {d4->em_bfield[0], d4->em_bfield[1], d4->em_bfield[2]};
+        const int32_t refuse_rc = aim_h5_refuse_london_spinor(
+            use_ctx, h5_path, opt, t0_total, aim_ctx_df_mode(use_ctx), opt->compute_bie, bf);
+        aim_wfx_4c_density_destroy(d4);
+        return refuse_rc;
+    }
     int population_closure_ok = 0;
     int field_closure_ok = 0;
 
@@ -87678,6 +91332,11 @@ static int32_t aim_h5_run_project_4c(
     }
 
     int field_one_candidate = 0, field_mirror_candidate = 0;
+    aim_h5_4c_field_references field_refs;
+    memset(&field_refs, 0, sizeof(field_refs));
+    int32_t gate_rc = AIM_ERR_UNSUPPORTED;
+    char field_reference_reason[512];
+    field_reference_reason[0] = '\0';
     if (field_partition_requested) {
         field_one_candidate = rc_cp == AIM_OK && nat == 1 && full_nat == 1 && d4->real_n_atoms == 1 &&
             cp_rep.n_written == 1 && cp_rep.n_found == 1 && cp_rep.euler == 1 && cp_rep.n_degenerate == 0 &&
@@ -87687,9 +91346,8 @@ static int32_t aim_h5_run_project_4c(
             cp_rep.n_written == 3 && cp_rep.n_found == 3 && cp_rep.euler == 1 && cp_rep.status_flags == 0 &&
             cp_rep.counts_nbrc[0] == 2 && cp_rep.counts_nbrc[1] == 1 && sym_mode_run == AIM_SYM_MODE_AUTO &&
             source_op == AIM_4C_BIE_BREIT && d4->n_active_spinors == 2 && d4->n_prims <= 48;
-        const int has_supported_pair = eff_df_mode != AIM_DF_MODE_ONLY && d4->n_prim_s > 0 &&
-                                       !d4->has_active_2rdm && !d4->pair_unavailable &&
-                                       d4->xc_tier != AIM_XC_UNAVAILABLE;
+        const int has_supported_pair = eff_df_mode != AIM_DF_MODE_ONLY &&
+                                       aim_4c_field_pair_density_supported(d4);
         const int state_source_valid = st4_val >= 0 && sk4_buf[0] != '\0' && isfinite(n_elec_4c) &&
                                        isfinite(rdm_tr_4c) && fabs(n_elec_4c - rdm_tr_4c) <= 1e-6;
         const int supported_operator = source_op == AIM_4C_BIE_COULOMB ||
@@ -87703,15 +91361,39 @@ static int32_t aim_h5_run_project_4c(
         } else if (opt_dc > 0.0) {
             code = "field_density_cutoff_unsupported";
             reason = "punctured_maxwell_field does not accept an explicit density cutoff";
+        } else if (aim_h5_declares_x2c_operator(h5_path, d4)) {
+            /* The state of an X2C one-electron operator is no four-component state: there is no J^0 of the Dirac
+             * operator to partition, whatever the variant (CONVENTIONS.md 4.11.15), so the refusal names the operator
+             * and not a missing pair density that a four-component state would have. */
+            code = "x2c_operator_not_partitionable";
+            reason = "the one-electron operator of this state is an X2C operator: its picture change is not undone, and no Dirac "
+                     "four-current of the operator exists to partition";
         } else if (!has_supported_pair) {
             code = "field_pair_density_unsupported";
-            reason = "punctured_maxwell_field requires a full supported spinor determinant pair density without an active cumulant";
+            reason = "punctured_maxwell_field requires the exact pair density of the selected state: the determinant pair density of its spinor 1-RDM, plus a loaded exact active 2-RDM cumulant when the state has one; unavailable, approximated or inconsistent pair data are refused";
+            aim_ks_xc_definition ks_definition;
+            if (d4->pair_unavailable && aim_h5_read_xc_definition(h5_path, &ks_definition) == AIM_OK) {
+                /* a Kohn-Sham state of spinors: its host gave a functional definition, and the model of CONVENTIONS.md
+                 * 4.11.14 is a collinear one-component model; the refusal names the state, not the pair density */
+                code = "ks_noncollinear_spinor_functional_unsupported";
+                reason = "a two- or four-component Kohn-Sham state has no collinear semilocal model that aim partitions";
+            }
         } else if (!state_source_valid) {
             code = "field_selected_state_unresolved";
             reason = "punctured_maxwell_field requires a selected WFX state ordinal, density kind, and matching finite RDM trace";
         } else if (!supported_operator) {
             code = "field_operator_unresolved";
             reason = "punctured_maxwell_field requires a recognized 4C-DC, 4C-DCG, or fully supported 4C-DCB operator";
+        }
+        if (!reason) {
+            /* Before the native scope, which runs the same contraction and would otherwise report
+             * a size refusal as an operator-scope failure. */
+            const int32_t refs_rc = aim_h5_4c_field_references_evaluate(
+                use_ctx, d4, &field_refs, &code, field_reference_reason, sizeof(field_reference_reason));
+            if (refs_rc != AIM_OK) {
+                reason = field_reference_reason;
+                if (refs_rc != AIM_ERR_UNSUPPORTED) gate_rc = refs_rc;
+            }
         }
         if (!reason && rdm_tr_4c > 1.0 + 1e-8) {
             const int32_t native_rc = aim_h5_4c_field_native_scope(
@@ -87733,7 +91415,7 @@ static int32_t aim_h5_run_project_4c(
         if (reason) {
             aim_error_detail_set("%s", reason);
             const int native_terms_mismatch = strcmp(code, "field_native_terms_mismatch") == 0;
-            if (automatic_field_optional && !native_terms_mismatch) {
+            if (automatic_field_optional && !native_terms_mismatch && gate_rc == AIM_ERR_UNSUPPORTED) {
                 field_partition_requested = 0;
                 compute_bie = AIM_H5_BIE_OFF;
                 bie_status_result = topology_unresolved ? "convergence_unresolved" : "unavailable";
@@ -87753,7 +91435,7 @@ static int32_t aim_h5_run_project_4c(
                 if (native_terms_mismatch) return refuse_rc == AIM_OK ? AIM_ERR_UNSUPPORTED : refuse_rc;
                 if (topology_unresolved && rc_cp == AIM_ERR_CONVERGE)
                     return refuse_rc == AIM_OK ? AIM_ERR_CONVERGE : refuse_rc;
-                return refuse_rc == AIM_OK ? AIM_ERR_UNSUPPORTED : refuse_rc;
+                return refuse_rc == AIM_OK ? gate_rc : refuse_rc;
             }
         }
     }
@@ -87823,6 +91505,7 @@ static int32_t aim_h5_run_project_4c(
             }
             if (field_rc == AIM_OK) {
                 field_rc = aim_h5_4c_field_prepare(use_ctx, d4, source_op, &field_result, regional_result.regions,
+                                                   &field_refs,
                                                    field_native_host_terms, field_native_aim_terms,
                                                    field_native_residual, field_native_status,
                                                    field_native_state_matches, &field_diag,
@@ -88819,7 +92502,7 @@ static int32_t aim_h5_run_project_selected_core_impl(
             }
         }
     }
-    if (wfn && aim_ctx_param_is_set_key(use_ctx, "ints.det_ortho_tol") &&
+    if (wfn && aim_ctx_param_is_set_key(use_ctx, "ints.det_ortho_tol") && !aim_wfn_london_active(wfn) &&
         isfinite(ortho_err) && fabs(wfn->nelec - 1.0) >= 1e-10 && wfn->n_edf == 0) {
         double det_tol = aim_ctx_param_f64_or(use_ctx, "ints.det_ortho_tol", 1e-3);
         if (ortho_err > det_tol && !wfn->pair_unavailable) {
@@ -88841,6 +92524,15 @@ static int32_t aim_h5_run_project_selected_core_impl(
     if (wfn && wfn->pair_unavailable && wfn->n_edf == 0 &&
         !aim_h5_wfn_is_hollow_ecp(wfn) && !aim_h5_h5_has_ecp_pseudopotential(h5_path)) {
         aim_wfx_4c_density *d2c = aim_wfx_4c_density_load_project_state(h5_path, NULL);
+        if (d2c && aim_h5_4c_london_active(d2c)) {
+            const double bf[3] = {d2c->em_bfield[0], d2c->em_bfield[1], d2c->em_bfield[2]};
+            aim_wfx_4c_density_destroy(d2c);
+            aim_wfn_destroy(wfn);
+            const int32_t refuse_rc = aim_h5_refuse_london_spinor(use_ctx, h5_path, &opt, &t0, eff_df_mode,
+                                                                  compute_bie, bf);
+            if (own_ctx) aim_ctx_destroy(own_ctx);
+            return refuse_rc;
+        }
         if (d2c) {
             const int32_t is_dirac_4c = d2c->n_prim_s > 0;
             int32_t select_rc = aim_h5_selector_report_set(
@@ -88875,6 +92567,60 @@ static int32_t aim_h5_run_project_selected_core_impl(
         aim_wfn_destroy(wfn);
         if (own_ctx) aim_ctx_destroy(own_ctx);
         return AIM_ERR_UNSUPPORTED;
+    }
+    /* London (GIAO) orbitals in a magnetic field (CONVENTIONS.md Section 4.12). The topology and the populations are
+     * those of the phased orbitals (aim_london.c, the density evaluators) and are reported. What needs more than the
+     * density is refused, each with its own code: the pair density and the energy terms of the London orbitals, the field-free
+     * integrals that would be stored as theirs, the Gaussian density fit built from the field-free density matrix, a
+     * state that the evaluators cannot phase (an explicit vector potential or pulse, an effective-core density, a basis
+     * function on more than one centre), and the quantum species of a multicomponent state, whose phases are those of
+     * their own charge. */
+    if (wfn && aim_wfn_london_active(wfn)) {
+        char support[128];
+        int32_t n_species = 0;
+        const char *london_code = NULL;
+        const char *london_why = NULL;
+        char why[300];
+        if (aim_wfn_london_supported(wfn, support, sizeof(support)) != AIM_OK) {
+            (void)snprintf(why, sizeof(why), "London (GIAO) orbitals in a magnetic field cannot be phased: %s", support);
+            london_code = "london_orbitals_unsupported";
+            london_why = why;
+        } else if (aim_h5_read_species_count(h5_path, &n_species) == AIM_OK && n_species > 0) {
+            london_code = "london_multicomponent_unsupported";
+            london_why = "London (GIAO) orbitals of a multicomponent state: the quantum species carry the phases of their "
+                         "own charge, which are not applied";
+        } else if (eff_df_mode == AIM_DF_MODE_POLISH || eff_df_mode == AIM_DF_MODE_ONLY) {
+            london_code = "london_density_fit_unsupported";
+            london_why = "London (GIAO) orbitals in a magnetic field: the Gaussian density fit is built from the "
+                         "field-free density matrix, which has no phases";
+        } else if (compute_bie == AIM_H5_BIE_ON || bie_partition_selection != AIM_H5_BIE_PARTITION_SELECT_AUTO) {
+            london_code = AIM_LONDON_BIE_CODE;
+            london_why = "basin interaction energies of London (GIAO) orbitals in a magnetic field: the pair density of the "
+                         "phased orbitals and the energy terms of the field (kinetic energy of the mechanical momentum, "
+                         "Zeeman terms) are not evaluated; run without --bie on";
+        } else if (!populate_integrals_auto && populate_integrals > 0) {
+            london_code = "london_integrals_unsupported";
+            london_why = "London (GIAO) orbitals in a magnetic field: the stored overlap, kinetic and potential integrals "
+                         "would be those of the field-free basis, not the London one";
+        }
+        if (london_code) {
+            const double london_cutoff = (opt.density_cutoff > 0.0) ? opt.density_cutoff : 1e-12;
+            const double london_tolerance = (opt.population_tolerance > 0.0) ? opt.population_tolerance : 1e-4;
+            int32_t refuse_rc = aim_h5_refuse_partition(use_ctx, h5_path, london_code, london_why, &t0, &opt,
+                                                        eff_df_mode, london_cutoff, london_tolerance);
+            if (refuse_rc == AIM_OK) {
+                refuse_rc = aim_h5_write_bie_status(h5_path, compute_bie != AIM_H5_BIE_OFF ? "unsupported" : "not_requested",
+                                                    compute_bie != AIM_H5_BIE_OFF ? london_code : "bie_disabled");
+            }
+            if (own_ctx) aim_ctx_destroy(own_ctx);
+            aim_wfn_destroy(wfn);
+            if (n_atoms_out) *n_atoms_out = 0;
+            if (n_cps_out) *n_cps_out = 0;
+            aim_error_detail_set("%s", london_why);
+            return refuse_rc != AIM_OK ? refuse_rc : AIM_ERR_UNSUPPORTED;
+        }
+        /* the pair density of the state was withheld by the loader (aim_wfn_london_refresh), so an automatic BIE request
+         * is answered unavailable with its reason by the pair gate below */
     }
     if (!wfn) {
         if (aim_h5_periodic_grid_info(h5_path, NULL, NULL) == AIM_OK) {
@@ -89020,7 +92766,9 @@ static int32_t aim_h5_run_project_selected_core_impl(
 
     int32_t select_rc = aim_h5_selector_report_set(
         requested_selector, (wfn && wfn->wfx_is_spinor) ? "pauli_2c" : "scalar", selector_report);
-    if (populate_integrals_auto) populate_integrals = (wfn && !gdf_only) ? 1 : 0;
+    /* the integrals of a London state are not the field-free ones that the engine evaluates: none are stored on request of
+     * the default (an explicit request was refused above) */
+    if (populate_integrals_auto) populate_integrals = (wfn && !gdf_only && !aim_wfn_london_active(wfn)) ? 1 : 0;
     if (standalone_df) populate_integrals = 0;
     opt.populate_integrals = populate_integrals;
     selector_report->n_selected_basins = opt.graph_only ? 0 : opt.n_selected_basins;
@@ -89340,6 +93088,15 @@ static int32_t aim_h5_run_project_selected_core_impl(
     }
     int32_t bie_status_code = compute_bie == AIM_H5_BIE_OFF ? 0 : 1; /* 0: not requested; 1: pending; 2: unavailable */
     char bie_status_reason[128] = {0};
+    /* A Kohn-Sham model has the canonical punctured-Maxwell partition (the semilocal energy density is one more term of
+     * the field energy density located in each basin); the component sum is not defined for it, and is refused by name
+     * rather than computed without that term (CONVENTIONS.md 4.11.14) */
+    const int ks_component_sum_refused = eval_wfn->ks_defined && try_bie &&
+        bie_partition_selection == AIM_H5_BIE_PARTITION_SELECT_TOPOLOGICAL_COMPONENT_SUM;
+    if (ks_component_sum_refused) {
+        p2_ray_gate_status = AIM_ERR_UNSUPPORTED;
+        (void)snprintf(bie_status_reason, sizeof(bie_status_reason), "ks_component_sum_partition_unsupported");
+    }
     if (p2_route_requested && opt.n_selected_basins <= 0 && !p2_ray_eligible &&
         (p2_ray_gate_status == AIM_ERR_UNSUPPORTED || p2_ray_gate_status == AIM_ERR_CONVERGE)) {
         aim_h5_p2_ray_gate_reason(eval_wfn, h5_path, gdf_only != NULL, opt.density_cutoff,
@@ -89352,10 +93109,10 @@ static int32_t aim_h5_run_project_selected_core_impl(
             got_bie = 0;
         }
     }
-    const int strict_p2_gate_refusal =
-        p2_route_requested && opt.n_selected_basins <= 0 && !p2_ray_eligible &&
-        (bie_partition_selection == AIM_H5_BIE_PARTITION_SELECT_PUNCTURED_MAXWELL_RAY ||
-         compute_bie == AIM_H5_BIE_ON);
+    const int strict_p2_gate_refusal = ks_component_sum_refused ||
+        (p2_route_requested && opt.n_selected_basins <= 0 && !p2_ray_eligible &&
+         (bie_partition_selection == AIM_H5_BIE_PARTITION_SELECT_PUNCTURED_MAXWELL_RAY ||
+          compute_bie == AIM_H5_BIE_ON));
     const int p2_general_regional = p2_ray_eligible && !p2_legacy_one_to_one && opt.n_selected_basins <= 0;
     if (p2_ray_gate_status != AIM_OK && p2_ray_gate_status != AIM_ERR_UNSUPPORTED &&
         p2_ray_gate_status != AIM_ERR_CONVERGE) {
@@ -89608,9 +93365,14 @@ static int32_t aim_h5_run_project_selected_core_impl(
             char refusal[256];
             const char *code = p2_ray_gate_status == AIM_ERR_CONVERGE
                 ? "canonical_bie_topology_unverified" : "canonical_bie_unsupported";
-            (void)snprintf(refusal, sizeof(refusal),
-                           "canonical punctured-Maxwell BIE route refused: %s",
-                           bie_status_reason[0] ? bie_status_reason : "route_not_supported");
+            if (ks_component_sum_refused) {
+                (void)snprintf(refusal, sizeof(refusal),
+                               "the component-sum partition does not cover a Kohn-Sham model: %s", bie_status_reason);
+            } else {
+                (void)snprintf(refusal, sizeof(refusal),
+                               "canonical punctured-Maxwell BIE route refused: %s",
+                               bie_status_reason[0] ? bie_status_reason : "route_not_supported");
+            }
             const int32_t refuse_rc = aim_h5_refuse_partition(
                 use_ctx, h5_path, code, refusal, &t0, &opt, eff_df_mode,
                 eff_density_cutoff, eff_population_tolerance);
@@ -90152,6 +93914,16 @@ int32_t aim_h5_run_all_molecules(
 }
 
 #else /* AIM_HAVE_HDF5 */
+
+int32_t aim_h5_read_project_nuclei(
+    const char *h5_path, int32_t *n_out, double **atomic_numbers_out, double **xyz_out)
+{
+    if (!h5_path || !*h5_path || !n_out || !atomic_numbers_out || !xyz_out) return AIM_ERR_ARG;
+    *n_out = 0;
+    *atomic_numbers_out = NULL;
+    *xyz_out = NULL;
+    return AIM_ERR_UNSUPPORTED;
+}
 
 int32_t aim_h5_read_completed_scene_topology(
     const char *h5_spec, aim_cp **cps_out, int32_t *n_cps_out,
@@ -99463,6 +103235,12 @@ int32_t aim_eval_observables_batch(
 {
     if (!wfn || n_pts < 0 || (n_pts > 0 && (!xyz_pts || !out))) return AIM_ERR_ARG;
     if (n_pts == 0) return AIM_OK;
+    /* the observables are formed from the real Gaussian jets of orbitals without phases: not the London orbitals */
+    if (aim_wfn_london_active(wfn)) {
+        aim_error_detail_set("London (GIAO) orbitals in a magnetic field: the point observables are formed from real Gaussian "
+                             "jets and are not evaluated");
+        return AIM_ERR_UNSUPPORTED;
+    }
     if ((uint64_t)n_pts > SIZE_MAX / sizeof(aim_point_observables) ||
         (uint64_t)n_pts > SIZE_MAX / (3u * sizeof(double))) return AIM_ERR_RANGE;
 
@@ -100611,7 +104389,10 @@ static int32_t aim_aom_integrate(
         return AIM_ERR_ARG;
     }
     if (n_atoms != wfn->n_atoms) return AIM_ERR_ARG;
-    if (wfn->n_edf || wfn->pair_unavailable || (wfn->nelec > 1.0 + 1e-6 && !wfn->xc_is_det_exchange))
+    /* the localization and delocalization indices come from the exchange of the determinant; a Kohn-Sham model carries
+     * that exchange scaled by the exact-exchange coefficient, which no index of the determinant is */
+    if (wfn->n_edf || wfn->pair_unavailable || wfn->xc_tier == AIM_XC_KS_DFT ||
+        (wfn->nelec > 1.0 + 1e-6 && !wfn->xc_is_det_exchange))
         return AIM_ERR_UNSUPPORTED;
     for (int32_t i = 0; i < wfn->n_no; ++i)
         if (!(wfn->no_occ[i] >= 0.0 && wfn->no_occ[i] <= 2.0 + AIM_OCC_TOL))
@@ -101537,7 +105318,7 @@ int32_t aim_compute_aromaticity(
     }
     const int32_t nat = wfn->n_atoms;
     if (nat < 3) return AIM_OK;
-    if (wfn->mo_C_im || !wfn->xc_is_det_exchange) return AIM_ERR_UNSUPPORTED;
+    if (wfn->mo_C_im || !wfn->xc_is_det_exchange || wfn->xc_tier == AIM_XC_KS_DFT) return AIM_ERR_UNSUPPORTED;
 
     int32_t max_ring_size = (int32_t)aim_ctx_param_i64_or(
         ctx, "obs.max_ring_size", AIM_DEFAULT_MAX_RING_MEMBERS);
@@ -102232,6 +106013,23 @@ static aim_wfn *aim_corpus_build_li2(
         ctx, 2, Z, xyz, 12, sh_a, sh_l, sh_n, exps, cfs, 0, 1, 0, 1, field_opt, scf_energy_out);
 }
 
+/* In the compact built-in basis (a code-test basis) the cylindrical RHF state of these entries is a saddle of the orbital energy
+ * with a symmetry-broken minimum below it (PySCF stability analysis, mEh below the cylindrical state: N2 14.6, CO2 116.5, N2O 73.3,
+ * HCN 70.6, C2H2 8.6, H2CO 18.0, CN- 12.5, LiF 221.6; HNC's lowest state is itself broken, 260.4 below its symmetric state; CO 19.1
+ * and HCO+ 19.1 as well; CONVENTIONS.md, Section 5, Molecular Auto Mode). The fixtures that partition a density or take a response
+ * on the symmetric density ask for that state by name: AIM_SCF_TARGET_FULL_GROUP, flagged by the SCF as the symmetric stationary
+ * state that was asked for and not the lowest. HF, OH- and HCO+ stay on the lowest state, which breaks the symmetry, as their
+ * tests describe, and so does CO (the state of examples/example_keith_bader_revisited.c). OCS is not in the list: its full-group
+ * state cannot be certified in this basis (the target is refused, status 2), so it takes the lowest, a broken minimum (56.7 mEh
+ * below its cylindrical state), whose response the evaluation refuses with the named null mode. */
+static int aim_corpus_wants_symmetric_state(const char *slug)
+{
+    static const char *const names[] = {"N2", "CO2", "N2O", "HCN", "HNC", "C2H2", "H2CO", "CN-", "LiF"};
+    for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); ++k)
+        if (strcmp(slug, names[k]) == 0) return 1;
+    return 0;
+}
+
 aim_wfn *aim_corpus_build_wfn(
     aim_ctx *ctx,
     int32_t index,
@@ -102251,6 +106049,14 @@ aim_wfn *aim_corpus_build_wfn(
     if (strcmp(spec.slug, "Li2") == 0) {
         return aim_corpus_build_li2(ctx, spec.nuclear_charges, spec.coordinates_bohr,
                                     electric_field_opt, scf_energy_out);
+    }
+    if (aim_corpus_wants_symmetric_state(spec.slug)) {
+        aim_wfn *symmetric = aim_wfn_from_geometry_target_field(
+            ctx, spec.n_atoms, spec.nuclear_charges, spec.coordinates_bohr,
+            spec.net_charge, spec.multiplicity, AIM_SCF_TARGET_FULL_GROUP, electric_field_opt, scf_energy_out);
+        if (symmetric || aim_sym_mode(ctx) == AIM_SYM_MODE_AUTO) return symmetric;
+        /* the full-group state is certified under the group of the integrals; with the symmetry off (sym.mode=off or report,
+         * --c1) there is none, and the lowest state is built, with its flag */
     }
     return aim_wfn_from_geometry_field(
         ctx, spec.n_atoms, spec.nuclear_charges, spec.coordinates_bohr,
@@ -104123,8 +107929,8 @@ static int32_t aim_scene_add_contours(aim_ctx *ctx, aim_scene *sc, const aim_wfn
 }
 
 enum {
-    AIM_SCENE_FLOW_AZIMUTH = 12,
-    AIM_SCENE_FLOW_N_DIRECTIONS = 3 * AIM_SCENE_FLOW_AZIMUTH + 2,
+    AIM_SCENE_FLOW_RING_AZIMUTH = 12, /* the optional out-of-plane rings (scene.flow_rings) */
+    AIM_SCENE_FLOW_MAX_FEATURES = 64, /* exact rays at in-plane bond and ring critical points, per attractor */
     AIM_SCENE_FLOW_MAX_POINTS = 256
 };
 
@@ -104593,7 +108399,47 @@ static int aim_scene_flow_seed_exists(const aim_scene_flow_seed *seeds, int32_t 
     return 0;
 }
 
+/* The phase of the presentation fan of an attractor: its zero direction in the plane (u, v) of the scene. It is the
+ * bisector of the directions to the nearest bond critical points in the plane (all those within a relative 1e-6 of the
+ * least distance), so it depends on the density alone and not on whether the run uses the symmetry of the molecule.
+ * The set of nearest bond critical points is mapped onto itself by every operation that fixes the attractor, so the
+ * bisector lies on every in-plane mirror line of the site: the fan starts on the symmetry element (the two-fold axis
+ * of the oxygen in water, the diagonal of a corner of a square). When the bisector vanishes (bonds in balanced
+ * directions) the fan starts on the first of them; when no bond lies in the plane it starts on u. */
+static double aim_scene_flow_phase(const double center[3], const double u[3], const double v[3],
+                                   const aim_cp *cps, int32_t n_cps)
+{
+    double best = INFINITY;
+    for (int32_t i = 0; i < n_cps; ++i) {
+        if (cps[i].type != AIM_CP_BOND) continue;
+        double d[3];
+        for (int k = 0; k < 3; ++k) d[k] = cps[i].xyz[k] - center[k];
+        const double du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+        const double dv = d[0] * v[0] + d[1] * v[1] + d[2] * v[2];
+        const double r = hypot(du, dv);
+        if (r > 1e-6 && r < best) best = r;
+    }
+    if (!isfinite(best)) return 0.0;
+    double su = 0.0, sv = 0.0, first = 0.0;
+    int have_first = 0;
+    for (int32_t i = 0; i < n_cps; ++i) {
+        if (cps[i].type != AIM_CP_BOND) continue;
+        double d[3];
+        for (int k = 0; k < 3; ++k) d[k] = cps[i].xyz[k] - center[k];
+        const double du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+        const double dv = d[0] * v[0] + d[1] * v[1] + d[2] * v[2];
+        const double r = hypot(du, dv);
+        if (!(r > 1e-6) || r > best * (1.0 + 1e-6)) continue;
+        su += du / r;
+        sv += dv / r;
+        if (!have_first) { first = atan2(dv, du); have_first = 1; }
+    }
+    if (hypot(su, sv) > 1e-6) return atan2(sv, su);
+    return first;
+}
+
 static int32_t aim_scene_add_gradflow(aim_scene *sc, const aim_wfn *wfn,
+                                      int32_t n_fan, int32_t rings,
                                       const aim_cp *cps, int32_t n_cps,
                                       const aim_sym_group *state_grp, int have_state_sym,
                                       const aim_sym_group *seed_grp, int have_seed_sym)
@@ -104713,16 +108559,18 @@ static int32_t aim_scene_add_gradflow(aim_scene *sc, const aim_wfn *wfn,
     }
     for (int k = 0; k < 3; ++k) normal[k] /= nrm;
     const double pi = 3.14159265358979323846;
-    const double elevations[3] = {-0.78539816339744830962, 0.0, 0.78539816339744830962};
+    /* The presentation fan: n_fan lines at equal angles in the plane of the scene around every attractor, as in the
+     * classical gradient-path figures; scene.flow_rings adds the out-of-plane rings at +-45 degrees and the poles. */
+    const int32_t n_directions = n_fan + AIM_SCENE_FLOW_MAX_FEATURES + (rings ? 2 * AIM_SCENE_FLOW_RING_AZIMUTH + 2 : 0);
     size_t source_reps = 0;
     for (int32_t i = 0; i < n_sources; ++i) if (sources[i].rep == i) ++source_reps;
     const size_t max_ops = (size_t)n_seed_ops;
-    if (source_reps > SIZE_MAX / AIM_SCENE_FLOW_N_DIRECTIONS ||
-        source_reps * AIM_SCENE_FLOW_N_DIRECTIONS > SIZE_MAX / max_ops) {
+    if (n_fan < 1 || source_reps > SIZE_MAX / (size_t)n_directions ||
+        source_reps * (size_t)n_directions > SIZE_MAX / max_ops) {
         free(atom_cp); free(cp_owner); free(atom_cp_dist); free(sources);
         return AIM_ERR_RANGE;
     }
-    const size_t max_seeds = source_reps * AIM_SCENE_FLOW_N_DIRECTIONS * max_ops;
+    const size_t max_seeds = source_reps * (size_t)n_directions * max_ops;
     if (max_seeds > (size_t)INT32_MAX || max_seeds > SIZE_MAX / sizeof(aim_scene_flow_seed)) {
         free(atom_cp); free(cp_owner); free(atom_cp_dist); free(sources);
         return AIM_ERR_RANGE;
@@ -104737,11 +108585,63 @@ static int32_t aim_scene_add_gradflow(aim_scene *sc, const aim_wfn *wfn,
     for (int32_t si = 0; si < n_sources; ++si) {
         if (sources[si].rep != si) continue;
         const int32_t ng = sources[si].orbit_complete ? n_seed_ops : 1;
-        for (int32_t ie = 0; ie < 3; ++ie) {
-            const double elev = elevations[ie];
+        const double phase = aim_scene_flow_phase(sources[si].center, u, v, cps, n_cps);
+        /* The in-plane angles: the regular fan from the phase (n_fan a multiple of 24, so the multiples of pi/12 from
+         * the symmetry element -- 0, 30, 45, 60, 90 degrees -- are all rays), then an exact ray at every ring critical
+         * point of the plane that the fan does not already hit. A direction towards a bond critical point of the plane
+         * is the bond path itself, which the scene draws; a gradient line started on it ends on the saddle and any
+         * rounding sends it to one side or the other, so the fan leaves those directions to the bond path. */
+        double feature[AIM_SCENE_FLOW_MAX_FEATURES];
+        int32_t n_feature = 0;
+        double bond_dir[AIM_SCENE_FLOW_MAX_FEATURES];
+        int32_t n_bond_dir = 0;
+        for (int32_t c = 0; c < n_cps && n_bond_dir < AIM_SCENE_FLOW_MAX_FEATURES; ++c) {
+            if (cps[c].type != AIM_CP_BOND) continue;
+            double d[3];
+            for (int k = 0; k < 3; ++k) d[k] = cps[c].xyz[k] - sources[si].center[k];
+            const double du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+            const double dv = d[0] * v[0] + d[1] * v[1] + d[2] * v[2];
+            const double dn = d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2];
+            const double r = hypot(du, dv);
+            if (!(r > 1e-6) || fabs(dn) > 1e-6 * fmax(1.0, r)) continue;
+            bond_dir[n_bond_dir++] = atan2(dv, du);
+        }
+        for (int32_t c = 0; c < n_cps && n_feature < AIM_SCENE_FLOW_MAX_FEATURES; ++c) {
+            if (cps[c].type != AIM_CP_RING) continue;
+            double d[3];
+            for (int k = 0; k < 3; ++k) d[k] = cps[c].xyz[k] - sources[si].center[k];
+            const double du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+            const double dv = d[0] * v[0] + d[1] * v[1] + d[2] * v[2];
+            const double dn = d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2];
+            const double r = hypot(du, dv);
+            if (!(r > 1e-6) || fabs(dn) > 1e-6 * fmax(1.0, r)) continue; /* in the plane only */
+            const double ang = atan2(dv, du);
+            double off = fmod(ang - phase, 2.0 * pi / (double)n_fan);
+            if (off < 0.0) off += 2.0 * pi / (double)n_fan;
+            if (off < 1e-6 || 2.0 * pi / (double)n_fan - off < 1e-6) continue; /* already a fan ray */
+            int dup = 0;
+            for (int32_t f = 0; f < n_feature; ++f) {
+                double df = fabs(feature[f] - ang);
+                if (df > pi) df = 2.0 * pi - df;
+                if (df < 1e-6) { dup = 1; break; }
+            }
+            if (!dup) feature[n_feature++] = ang;
+        }
+        for (int32_t ie = 0; ie < (rings ? 3 : 1); ++ie) {
+            const double elev = ie == 0 ? 0.0 : (ie == 1 ? -0.78539816339744830962 : 0.78539816339744830962);
             const double ce = cos(elev), se = sin(elev);
-            for (int ir = 0; ir < AIM_SCENE_FLOW_AZIMUTH; ++ir) {
-                const double az = 2.0 * pi * (double)ir / (double)AIM_SCENE_FLOW_AZIMUTH;
+            const int32_t n_az = ie == 0 ? n_fan + n_feature : AIM_SCENE_FLOW_RING_AZIMUTH;
+            for (int ir = 0; ir < n_az; ++ir) {
+                const double az = ie == 0 && ir >= n_fan ? feature[ir - n_fan]
+                                : phase + 2.0 * pi * (double)ir / (double)(ie == 0 ? n_fan : n_az);
+                if (ie == 0) {
+                    int on_bond = 0;
+                    for (int32_t b = 0; b < n_bond_dir; ++b) {
+                        double db = fabs(remainder(az - bond_dir[b], 2.0 * pi));
+                        if (db < 1e-6) { on_bond = 1; break; }
+                    }
+                    if (on_bond) continue; /* the bond path */
+                }
                 const double ca = cos(az), sa = sin(az);
                 double direction[3];
                 for (int k = 0; k < 3; ++k) direction[k] = ce * (ca * u[k] + sa * v[k]) + se * normal[k];
@@ -104766,7 +108666,7 @@ static int32_t aim_scene_add_gradflow(aim_scene *sc, const aim_wfn *wfn,
                 }
             }
         }
-        for (int32_t pole = -1; pole <= 1; pole += 2) {
+        for (int32_t pole = -1; rings && pole <= 1; pole += 2) {
             double start[3];
             for (int k = 0; k < 3; ++k) start[k] = sources[si].center[k] + (double)pole * sources[si].radius * normal[k];
             for (int32_t g = 0; g < ng; ++g) {
@@ -105183,7 +109083,11 @@ static int32_t aim_scene_build_with_points(aim_ctx *ctx, const aim_wfn *wfn, con
         }
         if (status != AIM_OK) goto finish_scene;
         const int have_flow_seed_sym = flow_seed_grp.n_ops > 1;
-        status = aim_scene_add_gradflow(out, eval_wfn, cps, n_cps,
+        /* a multiple of 24, so that every multiple of pi/12 from the fan's symmetry element is a ray */
+        const int32_t n_fan_req = (int32_t)aim_ctx_param_i64_or(ctx, "scene.flow_directions", 72);
+        const int32_t n_fan = ((n_fan_req + 23) / 24) * 24;
+        const int32_t flow_rings = (int32_t)aim_ctx_param_i64_or(ctx, "scene.flow_rings", 1);
+        status = aim_scene_add_gradflow(out, eval_wfn, n_fan, flow_rings, cps, n_cps,
                                         &sc_grp, have_sc_sym, &flow_seed_grp, have_flow_seed_sym);
         if (status != AIM_OK) goto finish_scene;
     }
@@ -105434,6 +109338,116 @@ int32_t aim_scene_build(aim_ctx *ctx, const aim_wfn *wfn, const char *title_opt,
 
     rc = aim_scene_build_with_points(ctx, wfn, title_opt, flags, saved_cps, n_saved_cps, out);
     free(saved_cps);
+    return rc;
+}
+
+/* A scene from what a completed project stores, with no evaluation of its density: the nuclei of /geometry, the critical
+ * points of /aim/topology and the bond paths of /aim/debug/traced_paths (the two ascending branches of each bond critical
+ * point, joined at the saddle). It is the scene of a project whose density aim_scene_build cannot evaluate, such as a
+ * four-component J0 project; the layers that need the density (gradient flow, interatomic surfaces, contours, basin
+ * sections, symmetry planes, lone pairs) are not stored and are refused. */
+int32_t aim_scene_build_stored(const char *h5_path, const char *title_opt, uint32_t flags, aim_scene *out)
+{
+    const uint32_t stored = (uint32_t)AIM_SCENE_INCLUDE_CPS | (uint32_t)AIM_SCENE_INCLUDE_BONDS;
+    if (!h5_path || !*h5_path || !out || (flags & ~((uint32_t)AIM_SCENE_ALL_WITH_BASINS_AND_SYMMETRY_AND_LONE_PAIRS)))
+        return AIM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    if (flags & ~stored) return AIM_ERR_UNSUPPORTED;
+    const char *title = title_opt && *title_opt ? title_opt : "AIM Molecular Graph";
+    if (!aim_scene_utf8(title)) return AIM_ERR_ARG;
+    size_t len = strlen(title);
+    if (len >= sizeof(out->title)) {
+        len = sizeof(out->title) - 1;
+        while (((unsigned char)title[len] & 0xc0u) == 0x80u) --len;
+    }
+    memcpy(out->title, title, len);
+    out->bounds_min[0] = out->bounds_min[1] = out->bounds_min[2] = DBL_MAX;
+    out->bounds_max[0] = out->bounds_max[1] = out->bounds_max[2] = -DBL_MAX;
+    out->eval_mode = AIM_DF_MODE_EXACT;
+
+    int32_t rc = aim_h5_read_project_nuclei(h5_path, &out->n_atoms, &out->atom_Z, &out->atom_xyz);
+    if (rc != AIM_OK) {
+        aim_scene_free(out);
+        return rc;
+    }
+    for (int32_t a = 0; a < out->n_atoms; ++a) aim_scene_expand_bounds(out, out->atom_xyz + 3 * a);
+
+    int32_t n_cps = 0;
+    aim_cp *cps = NULL;
+    rc = aim_h5_read_topology(h5_path, &n_cps, 0, NULL, NULL);
+    if (rc == AIM_OK && n_cps <= 0) rc = AIM_ERR_UNSUPPORTED;
+    if (rc == AIM_OK) {
+        cps = (aim_cp *)calloc((size_t)n_cps, sizeof(*cps));
+        int32_t n_read = 0;
+        rc = cps ? aim_h5_read_topology(h5_path, &n_read, n_cps, cps, NULL) : AIM_ERR_NOMEM;
+        if (rc == AIM_OK && n_read != n_cps) rc = AIM_ERR_PARSE;
+    }
+    if (rc == AIM_OK && (flags & AIM_SCENE_INCLUDE_CPS)) {
+        out->cps = (aim_scene_cp *)calloc((size_t)n_cps, sizeof(aim_scene_cp));
+        if (!out->cps) rc = AIM_ERR_NOMEM;
+        for (int32_t i = 0; rc == AIM_OK && i < n_cps; ++i) {
+            out->cps[i].signature = cps[i].signature;
+            out->cps[i].rank = cps[i].rank;
+            memcpy(out->cps[i].xyz, cps[i].xyz, 3u * sizeof(double));
+            out->cps[i].rho = cps[i].rho;
+            snprintf(out->cps[i].label, sizeof(out->cps[i].label), "%s", aim_cp_signature_label(cps[i].signature));
+            aim_scene_expand_bounds(out, cps[i].xyz);
+        }
+        if (rc == AIM_OK) out->n_cps = n_cps;
+    }
+
+    aim_h5_traced_path_meta *meta = NULL;
+    double *pts = NULL, *joined = NULL;
+    if (rc == AIM_OK && (flags & AIM_SCENE_INCLUDE_BONDS)) {
+        int32_t n_paths = 0, total = 0;
+        rc = aim_h5_read_traced_paths(h5_path, &n_paths, &total, 0, NULL, 0, NULL, NULL, NULL);
+        if (rc == AIM_OK && (n_paths <= 0 || total <= 0)) rc = AIM_ERR_UNSUPPORTED;
+        if (rc == AIM_OK) {
+            meta = (aim_h5_traced_path_meta *)calloc((size_t)n_paths, sizeof(*meta));
+            pts = (double *)calloc(3u * (size_t)total, sizeof(double));
+            joined = (double *)calloc(3u * (size_t)total, sizeof(double));
+            int32_t n_read = 0, total_read = 0;
+            rc = (meta && pts && joined)
+                ? aim_h5_read_traced_paths(h5_path, &n_read, &total_read, n_paths, meta, (size_t)total, pts, NULL, NULL)
+                : AIM_ERR_NOMEM;
+            if (rc == AIM_OK && (n_read != n_paths || total_read != total)) rc = AIM_ERR_PARSE;
+        }
+        for (int32_t m = 0; rc == AIM_OK && m < n_paths; ++m) {
+            const aim_h5_traced_path_meta *lo = &meta[m];
+            if (lo->path_kind != AIM_H5_PATH_BOND_BRANCH || lo->branch_sign != -1) continue;
+            const aim_h5_traced_path_meta *hi = NULL;
+            for (int32_t k = 0; k < n_paths; ++k) {
+                if (meta[k].path_kind == AIM_H5_PATH_BOND_BRANCH && meta[k].branch_sign == 1 &&
+                    meta[k].source_cp_index == lo->source_cp_index) { hi = &meta[k]; break; }
+            }
+            if (!hi) continue;
+            if (lo->n_points < 1 || hi->n_points < 1 || lo->point_offset < 0 || hi->point_offset < 0 ||
+                lo->n_points > total - lo->point_offset || hi->n_points > total - hi->point_offset) {
+                rc = AIM_ERR_PARSE;
+                break;
+            }
+            /* The descending half is reversed so that the line runs from one attractor through the saddle to the other;
+             * both halves start at the saddle, which is kept once. */
+            int32_t tot = 0;
+            for (int32_t k = lo->n_points - 1; k >= 0; --k, ++tot)
+                memcpy(joined + 3 * tot, pts + 3 * ((size_t)lo->point_offset + (size_t)k), 3u * sizeof(double));
+            const double *h0 = pts + 3 * (size_t)hi->point_offset;
+            const double *l0 = pts + 3 * (size_t)lo->point_offset;
+            const int32_t skip = (h0[0] == l0[0] && h0[1] == l0[1] && h0[2] == l0[2]) ? 1 : 0;
+            for (int32_t k = skip; k < hi->n_points; ++k, ++tot)
+                memcpy(joined + 3 * tot, pts + 3 * ((size_t)hi->point_offset + (size_t)k), 3u * sizeof(double));
+            const int32_t s = lo->source_cp_index;
+            const double level = (s >= 0 && s < n_cps) ? cps[s].rho : 0.0;
+            if (tot >= 2 && !aim_scene_append_line(out, AIM_SCENE_LINE_BOND_PATH, lo->terminus_atom_index,
+                                                   hi->terminus_atom_index, level, tot, joined))
+                rc = AIM_ERR_NOMEM;
+        }
+    }
+    free(meta);
+    free(pts);
+    free(joined);
+    free(cps);
+    if (rc != AIM_OK) aim_scene_free(out);
     return rc;
 }
 
@@ -109118,6 +113132,8 @@ static int32_t aim_sel_eval_current_jet2(
         return AIM_OK;
     }
 
+    /* the current of London orbitals is that of the mechanical momentum, which this evaluator does not form */
+    if (aim_wfn_london_active(h->primary_wfn)) return AIM_ERR_UNSUPPORTED;
     if (h->primary_wfn->n_no > 0) {
         const aim_wfn *w = h->primary_wfn;
         const int32_t nao = w->nao;
@@ -140423,6 +144439,7 @@ int32_t aim_recompute_total_energy(
 {
     if (!wfn || !out) return AIM_ERR_ARG;
     memset(out, 0, sizeof(*out));
+    out->e_xc_semilocal = out->e_xc_semilocal_error = NAN;
     int32_t nao = wfn->nao;
     int32_t nat = wfn->n_atoms;
     if (nao <= 0 || nat <= 0 || !wfn->no_C || !wfn->no_occ) return AIM_ERR_ARG;
@@ -140514,6 +144531,19 @@ int32_t aim_recompute_total_energy(
                 out->e_uniform_electric -= wfn->ext_efield[d] * dipole[d];
         }
         out->e_total = out->e_1e + out->e_2e + out->e_Vnn + out->e_uniform_electric;
+        if (rc == AIM_OK && wfn->ks_defined) {
+            /* a Kohn-Sham model: the semilocal exchange-correlation energy of the density, by atom-centred quadrature that
+             * does not use the basin partition (CONVENTIONS.md 4.11.14) */
+            double exc = NAN, err = NAN;
+            rc = aim_ks_molecular_xc_energy(ctx, wfn, &exc, &err);
+            if (rc == AIM_OK) {
+                out->e_xc_semilocal = exc;
+                out->e_xc_semilocal_error = err;
+                out->e_total += exc;
+            } else {
+                out->e_total = NAN;
+            }
+        }
         out->e_mvd_rel_corr = NAN;
         if (aim_md_int1e_rel_scalar(wfn, MV, DW) == AIM_OK) {
             double emv = 0.0, edw = 0.0;
@@ -148353,14 +152383,44 @@ AIM_INTERNAL void aim_4c_field_workspace_free(aim_4c_field_workspace *work)
     memset(work, 0, sizeof(*work));
 }
 
+/* The pair density is Gamma_pqrs = D_pq D_rs - D_ps D_rq + kappa_pqrs. The determinant part follows
+ * from the selected 1-RDM alone. kappa is the cumulant that aim_wfx_4c.c forms on the active block
+ * as the loaded exact 2-RDM minus that same determinant expression, so it is zero outside the
+ * active spinors and for a determinant. Every contraction of the field kernel is linear in Gamma,
+ * and aim_4c_pair_contract_fast streams kappa from the engine's nonzero list into each of them. */
+AIM_INTERNAL int32_t aim_4c_field_pair_density_supported(const aim_wfx_4c_density *density)
+{
+    if (!density || density->pair_unavailable || density->xc_tier == AIM_XC_UNAVAILABLE ||
+        density->n_prim_s <= 0 || density->n_active_spinors <= 0 ||
+        !isfinite(density->electron_count) || density->electron_count < 0.0) return 0;
+    if (!density->has_active_2rdm) {
+        /* The same tiers that the pair kernel accepts without a cumulant: Hartree-only exactness
+         * holds for at most one electron, and a determinant's exchange follows from D alone. */
+        if (density->xc_tier != AIM_XC_NONE && density->xc_tier != AIM_XC_HF_EXCHANGE) return 0;
+        if (density->xc_tier == AIM_XC_NONE && density->electron_count > 1.0 + 1e-12) return 0;
+        return density->n_k2_act == 0 && !density->k2_act_spinors && !density->k2_cum_re &&
+               !density->k2_cum_im;
+    }
+    if (density->xc_tier != AIM_XC_EXACT_2RDM || density->n_k2_act <= 0 ||
+        density->n_k2_act > density->n_active_spinors || density->n_k2_act > (int32_t)UINT16_MAX + 1 ||
+        !density->k2_act_spinors || !density->k2_cum_re || !density->k2_cum_im ||
+        !isfinite(density->rdm2_trace)) return 0;
+    for (int32_t u = 0; u < density->n_k2_act; ++u) {
+        const int32_t p = density->k2_act_spinors[u];
+        if (p < 0 || p >= density->n_active_spinors) return 0;
+        for (int32_t v = 0; v < u; ++v)
+            if (density->k2_act_spinors[v] == p) return 0;
+    }
+    return 1;
+}
+
 AIM_INTERNAL int32_t aim_4c_field_plan_init(aim_4c_field_plan *plan, const aim_wfx_4c_density *density)
 {
     if (!plan || !density || plan->density) return AIM_ERR_ARG;
     const int32_t centers = density->n_atoms;
     if (centers <= 0 || centers > INT32_MAX / 3 || density->real_n_atoms != centers ||
         !density->atomic_Z || !density->atom_xyz || !density->real_atom_xyz || !density->center_role ||
-        density->has_active_2rdm || density->pair_unavailable || density->xc_tier == AIM_XC_UNAVAILABLE ||
-        density->n_active_spinors <= 0 || density->n_prim_s <= 0 ||
+        !aim_4c_field_pair_density_supported(density) ||
         !isfinite(density->c_light) || density->c_light <= 0.0 ||
         !isfinite(density->electron_count) || density->electron_count <= 0.0 ||
         !isfinite(density->rdm_trace) || fabs(density->rdm_trace - density->electron_count) > 1e-6 ||
@@ -148405,6 +152465,19 @@ AIM_INTERNAL int32_t aim_4c_field_plan_init(aim_4c_field_plan *plan, const aim_w
         rc = aim_4c_bie_engine_build(density, AIM_4C_BIE_COULOMB | AIM_4C_BIE_GAUNT | AIM_4C_BIE_BREIT,
                                      &plan->engine);
     if (rc == AIM_OK && (!plan->engine.d_dense_re || !plan->engine.d_dense_im)) rc = AIM_ERR_UNSUPPORTED;
+    if (rc == AIM_OK && density->has_active_2rdm) {
+        /* The engine must carry exactly the loaded cumulant: its active dimension and every nonzero
+         * entry (an index into the active map and a finite value). A refusal here is at plan time;
+         * a cumulant that the kernel could not stream is never replaced by its determinant part. */
+        const aim_4c_bie_engine *eng = &plan->engine;
+        if (eng->n_k2_act != density->n_k2_act || (eng->n_k2_nz > 0u && !eng->k2_nz)) rc = AIM_ERR_PARSE;
+        for (size_t nz = 0u; rc == AIM_OK && nz < eng->n_k2_nz; ++nz) {
+            const aim_4c_k2_nz *k = &eng->k2_nz[nz];
+            if ((int32_t)k->u >= density->n_k2_act || (int32_t)k->v >= density->n_k2_act ||
+                (int32_t)k->x >= density->n_k2_act || (int32_t)k->y >= density->n_k2_act ||
+                !isfinite(k->lr) || !isfinite(k->li)) rc = AIM_ERR_PARSE;
+        }
+    }
     if (rc == AIM_OK) rc = aim_4c_pair_transition_basis_build(density, &plan->basis);
     if (rc == AIM_OK) aim_4c_pair_transition_basis_prepare(&plan->basis, SIZE_MAX);
     if (rc != AIM_OK) aim_4c_field_plan_free(plan);
@@ -152660,12 +156733,30 @@ static int32_t aim_4c_mol_ref_2e_becke_xc(
     return converged ? AIM_OK : AIM_ERR_CONVERGE;
 }
 
+/* Cost guards of the analytic exchange contraction. The primitive pair density is held as a dense
+ * complex (2 n)^2 matrix and the contraction visits one primitive-pair quartet for each pair of
+ * primitive shell-pair products that survives the screen below. A caller that allows quadrature
+ * switches to the Becke exchange when either quadrature limit is passed (the component-sum route
+ * relies on that switch and keeps its limits). An exact reference (no quadrature allowed) is
+ * never replaced by it: its larger limits are sized from the measured cost of the contraction
+ * (CONVENTIONS.md) and past them the reference is refused with a message naming the limit. */
+#define AIM_4C_REF_QUADRATURE_MAX_QUARTETS UINT64_C(25000000)
+#define AIM_4C_REF_QUADRATURE_MAX_PRIMS 512
+#define AIM_4C_REF_EXACT_MAX_QUARTETS UINT64_C(10000000000)
+#define AIM_4C_REF_EXACT_MAX_MATRIX_BYTES (UINT64_C(1) << 30)
+
+static const char *aim_4c_ref_operator_label(const aim_4c_bie_engine *eng)
+{
+    return eng->need_breit ? "Coulomb+Gaunt+retardation" : eng->need_gaunt ? "Coulomb+Gaunt" : "Coulomb";
+}
+
 static int32_t aim_4c_mol_ref_2e(
     const aim_ctx *ctx, const aim_wfx_4c_density *d,
     const aim_4c_bie_engine *eng, double pop_tol, int allow_quadrature,
     int32_t *exact_analytical_out,
     double *ref_coul_out, double *ref_gaunt_out, double *ref_breit_retard_out,
-    double *hc_out, double *xcc_out, double *hg_out, double *xcg_out, double *hb_out, double *xcb_out)
+    double *hc_out, double *xcc_out, double *hg_out, double *xcg_out, double *hb_out, double *xcb_out,
+    const aim_4c_ref_limits *limits)
 {
     *exact_analytical_out = 1;
     *ref_coul_out = 0.0;
@@ -152682,7 +156773,21 @@ static int32_t aim_4c_mol_ref_2e(
     }
     if (d->fixed_number_zero_pair && !hc_out && !xcc_out && !hg_out && !xcg_out && !hb_out && !xcb_out)
         return AIM_OK;
-    if (!allow_quadrature && eng->n_act_prims > 512) return AIM_ERR_UNSUPPORTED;
+    uint64_t exact_quartets = AIM_4C_REF_EXACT_MAX_QUARTETS;
+    uint64_t exact_matrix_bytes = AIM_4C_REF_EXACT_MAX_MATRIX_BYTES;
+    if (limits && limits->max_quartets) exact_quartets = limits->max_quartets;
+    if (limits && limits->max_matrix_bytes) exact_matrix_bytes = limits->max_matrix_bytes;
+    if (!allow_quadrature) {
+        const double dim = 2.0 * (double)eng->n_act_prims;
+        const double matrix_bytes = 2.0 * dim * dim * (double)sizeof(double);
+        if (matrix_bytes > (double)exact_matrix_bytes) {
+            aim_error_detail_set("the exact analytic %s molecular reference holds a dense pair-density matrix of "
+                                 "%.0f MiB for %d active primitives, above its limit of %.0f MiB",
+                                 aim_4c_ref_operator_label(eng), matrix_bytes / 1048576.0,
+                                 (int)eng->n_act_prims, (double)exact_matrix_bytes / 1048576.0);
+            return AIM_ERR_UNSUPPORTED;
+        }
+    }
 
     int32_t max_L_top = 0;
     for (size_t i = 0; i < eng->n_sp_pairs; ++i) {
@@ -152796,26 +156901,27 @@ static int32_t aim_4c_mol_ref_2e(
     free(sh_cmax); free(F_buf); free(seed_buf); free(RC_buf);
 
     const double screen_tol = 1e-13;
-    size_t est_quartets = 0;
-    const size_t q_budget = 25000000u;
+    uint64_t est_quartets = 0;
+    const uint64_t q_budget = allow_quadrature ? AIM_4C_REF_QUADRATURE_MAX_QUARTETS : exact_quartets;
     const int have_k2 = (eng->n_k2_act > 0 && eng->n_k2_nz > 0 && eng->c_k2_pack != NULL);
     const int use_k2_modes = have_k2 && eng->n_k2_act <= 32 && eng->n_k2_prims > 0;
-    const size_t k2_c_mul = (have_k2 && !use_k2_modes) ? (1u + (size_t)eng->n_k2_nz) : 1u;
-    const size_t k2_ls_mul = (have_k2 && !use_k2_modes) ? (1u + (size_t)eng->n_k2_nz * (eng->need_breit ? 9u : 3u)) : 1u;
+    const uint64_t k2_c_mul = (have_k2 && !use_k2_modes) ? (UINT64_C(1) + (uint64_t)eng->n_k2_nz) : UINT64_C(1);
+    const uint64_t k2_ls_mul = (have_k2 && !use_k2_modes)
+        ? (UINT64_C(1) + (uint64_t)eng->n_k2_nz * (eng->need_breit ? UINT64_C(9) : UINT64_C(3))) : UINT64_C(1);
     for (size_t i = 0; i < n_sp && est_quartets <= q_budget; ++i) {
         const aim_4c_sp_pair *sp1 = &eng->sp_pairs[i];
-        const size_t nc1 = (size_t)sp1->n_pp_ll + (size_t)sp1->n_pp_ss;
-        const size_t nl1 = (size_t)sp1->n_pp_ls;
+        const uint64_t nc1 = (uint64_t)sp1->n_pp_ll + (uint64_t)sp1->n_pp_ss;
+        const uint64_t nl1 = (uint64_t)sp1->n_pp_ls;
         for (size_t j = i; j < n_sp; ++j) {
             const aim_4c_sp_pair *sp2 = &eng->sp_pairs[j];
             if (eng->need_coul && nc1 > 0u && (sp2->n_pp_ll + sp2->n_pp_ss) > 0u &&
                 (q_sp_c[i] * q_sp_c[j] * p_bound >= screen_tol)) {
-                const size_t add_c = nc1 * ((size_t)sp2->n_pp_ll + (size_t)sp2->n_pp_ss);
+                const uint64_t add_c = nc1 * ((uint64_t)sp2->n_pp_ll + (uint64_t)sp2->n_pp_ss);
                 est_quartets += (add_c > q_budget / k2_c_mul) ? (q_budget + 1u) : (add_c * k2_c_mul);
             }
             if (eng->need_gaunt && nl1 > 0u && sp2->n_pp_ls > 0u &&
                 (q_sp_ls[i] * q_sp_ls[j] * p_bound >= screen_tol)) {
-                const size_t add_l = nl1 * (size_t)sp2->n_pp_ls;
+                const uint64_t add_l = nl1 * (uint64_t)sp2->n_pp_ls;
                 est_quartets += (add_l > q_budget / k2_ls_mul) ? (q_budget + 1u) : (add_l * k2_ls_mul);
             }
             if (est_quartets > q_budget) break;
@@ -152823,8 +156929,16 @@ static int32_t aim_4c_mol_ref_2e(
     }
 
     double h_c = 0.0, h_g = 0.0, h_b = 0.0;
-    status = est_quartets > q_budget && !allow_quadrature ? AIM_ERR_UNSUPPORTED :
-             aim_4c_mol_ref_2e_hartree(ctx, eng, &htab, &h_c, &h_g, &h_b);
+    if (est_quartets > q_budget && !allow_quadrature) {
+        /* The estimate stops at the limit, so the count is a lower bound. */
+        aim_error_detail_set("the exact analytic %s molecular reference needs more than %llu primitive-pair "
+                             "quartets, above its limit of %llu",
+                             aim_4c_ref_operator_label(eng), (unsigned long long)q_budget,
+                             (unsigned long long)q_budget);
+        status = AIM_ERR_UNSUPPORTED;
+    } else {
+        status = aim_4c_mol_ref_2e_hartree(ctx, eng, &htab, &h_c, &h_g, &h_b);
+    }
     if (status != AIM_OK) {
         free(q_sp_c); free(q_sp_ls);
         aim_4c_ref_herm_tab_free(&htab);
@@ -152835,7 +156949,8 @@ static int32_t aim_4c_mol_ref_2e(
         xc_c = -h_c;
         xc_g = -h_g;
         xc_b = -h_b;
-    } else if (est_quartets <= q_budget && eng->n_act_prims <= 512) {
+    } else if (est_quartets <= q_budget &&
+               (!allow_quadrature || eng->n_act_prims <= AIM_4C_REF_QUADRATURE_MAX_PRIMS)) {
         *exact_analytical_out = 1;
         const int32_t n_ap = eng->n_act_prims;
         const int32_t n_act = d->n_active_spinors;
@@ -152976,6 +157091,9 @@ static int32_t aim_4c_mol_ref_2e(
                 xc_b += kb;
             }
         }
+    } else if (!allow_quadrature) {
+        /* Not reachable: an exact reference past a limit was refused above. It is never quadrature. */
+        status = AIM_ERR_UNSUPPORTED;
     } else {
         *exact_analytical_out = 0;
         status = aim_4c_mol_ref_2e_becke_xc(ctx, d, eng, h_c, pop_tol, &xc_c, &xc_g, &xc_b);
@@ -153297,8 +157415,9 @@ static double aim_4c_vnn_half_atom(const aim_wfx_4c_density *density, int32_t a)
     return vnn;
 }
 
-int32_t aim_4c_mol_ref_energy(
-    aim_ctx *ctx, const aim_wfx_4c_density *d, uint32_t operator_flag, double *energy_out)
+AIM_INTERNAL int32_t aim_4c_mol_ref_energy_limited(
+    aim_ctx *ctx, const aim_wfx_4c_density *d, uint32_t operator_flag,
+    const aim_4c_ref_limits *limits, double *energy_out)
 {
     if (!d || !energy_out) return AIM_ERR_ARG;
     *energy_out = NAN;
@@ -153318,7 +157437,7 @@ int32_t aim_4c_mol_ref_energy(
         int32_t analytic;
         double coulomb, gaunt, retardation;
         status = aim_4c_mol_ref_2e(ctx, d, &eng, 0.0, 0, &analytic, &coulomb, &gaunt, &retardation,
-                                   NULL, NULL, NULL, NULL, NULL, NULL);
+                                   NULL, NULL, NULL, NULL, NULL, NULL, limits);
         aim_4c_bie_engine_free(&eng);
         if (status != AIM_OK) return status;
         energy += coulomb + gaunt + retardation;
@@ -153326,6 +157445,12 @@ int32_t aim_4c_mol_ref_energy(
     if (!isfinite(energy)) return AIM_ERR_RANGE;
     *energy_out = energy;
     return AIM_OK;
+}
+
+int32_t aim_4c_mol_ref_energy(
+    aim_ctx *ctx, const aim_wfx_4c_density *d, uint32_t operator_flag, double *energy_out)
+{
+    return aim_4c_mol_ref_energy_limited(ctx, d, operator_flag, NULL, energy_out);
 }
 
 /* ---- Native host operator (CONVENTIONS.md 4.2, 4.4) ------------------------------------ */
@@ -153395,10 +157520,7 @@ static int aim_4c_native_dcb_state_matches(const aim_wfx_4c_density *d,
 {
     if (!d || !m || !m->has_state_id || m->wfx_state != d->wfx_state ||
         strcmp(m->density_kind, d->density_kind) != 0) return 0;
-    const int metadata_kind = strcmp(m->density_kind, "CI_UNRELAXED") == 0 ? AIM_WFX_CI_UNRELAXED :
-                              strcmp(m->density_kind, "ZVEC_RELAXED") == 0 ? AIM_WFX_ZVEC_RELAXED :
-                              (strcmp(m->density_kind, "DHF") == 0 || strcmp(m->density_kind, "SCF") == 0 ||
-                               strcmp(m->density_kind, "PRIMARY_ORBITALS") == 0) ? AIM_WFX_DEFAULT_ORBITALS : -1;
+    const int metadata_kind = (int)aim_wfx_density_kind_from_token(m->density_kind);
     const aim_wfx_state_identity *id = &d->state_identity;
     if (!id->identity_record_present || !id->selected || !id->solved || !id->converged ||
         id->state_id != m->state_id || id->wfx_state != d->wfx_state || id->density_kind != metadata_kind ||
@@ -153552,7 +157674,7 @@ static int32_t aim_4c_masked_ref(aim_ctx *ctx, const aim_wfx_4c_density *d, uint
     if (st != AIM_OK) return st;
     int32_t exact = 1;
     double c = 0.0, g = 0.0, b = 0.0, hc = 0.0, xcc = 0.0;
-    st = aim_4c_mol_ref_2e(ctx, d, &meng, pop_tol, 1, &exact, &c, &g, &b, &hc, &xcc, NULL, NULL, NULL, NULL);
+    st = aim_4c_mol_ref_2e(ctx, d, &meng, pop_tol, 1, &exact, &c, &g, &b, &hc, &xcc, NULL, NULL, NULL, NULL, NULL);
     aim_4c_bie_engine_free(&meng);
     if ((st == AIM_OK || st == AIM_ERR_CONVERGE) && exact != 0) {
         *h_out = hc;
@@ -153715,7 +157837,7 @@ int32_t aim_4c_mol_ref_native_terms(aim_ctx *ctx, const aim_wfx_4c_density *d, d
     if (st != AIM_OK) return st;
     int32_t exact;
     double coul = 0.0, gaunt = 0.0, ret = 0.0;
-    st = aim_4c_mol_ref_2e(ctx, d, &eng, 0.0, 0, &exact, &coul, &gaunt, &ret, NULL, NULL, NULL, NULL, NULL, NULL);
+    st = aim_4c_mol_ref_2e(ctx, d, &eng, 0.0, 0, &exact, &coul, &gaunt, &ret, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     aim_4c_bie_engine_free(&eng);
     if (st != AIM_OK) return st;
     double block = 0.0;
@@ -153724,7 +157846,7 @@ int32_t aim_4c_mol_ref_native_terms(aim_ctx *ctx, const aim_wfx_4c_density *d, d
                                      (pl.need_ll ? AIM_4C_BIE_INT_KEEP_L : AIM_4C_BIE_INT_KEEP_S), &eng);
         if (st != AIM_OK) return st;
         double mg = 0.0, mb = 0.0;
-        st = aim_4c_mol_ref_2e(ctx, d, &eng, 0.0, 0, &exact, &block, &mg, &mb, NULL, NULL, NULL, NULL, NULL, NULL);
+        st = aim_4c_mol_ref_2e(ctx, d, &eng, 0.0, 0, &exact, &block, &mg, &mb, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         aim_4c_bie_engine_free(&eng);
         if (st != AIM_OK) return st;
     }
@@ -153978,7 +158100,7 @@ AIM_INTERNAL int32_t aim_wfx_4c_bie_basin_errors_work(
             if (eng.need_coul || eng.need_gaunt || eng.need_breit) {
                 reference_status = aim_4c_mol_ref_2e(
                     use_ctx, density, &eng, outer_tol, 1, &ref_vee_exact,
-                    &ref_vee_c, &ref_vee_g, &ref_vee_b, &hc, &xcc, &hg, &xcg, &hb, &xcb);
+                    &ref_vee_c, &ref_vee_g, &ref_vee_b, &hc, &xcc, &hg, &xcg, &hb, &xcb, NULL);
                 if (reference_status != AIM_OK && reference_status != AIM_ERR_CONVERGE) {
                     status = reference_status; aim_4c_bie_engine_free(&eng); free(basins); goto cleanup_ctx;
                 }
@@ -154885,7 +159007,7 @@ AIM_INTERNAL int32_t aim_wfx_4c_bie_basin_errors_work(
     if (eng_need_coul || eng_need_gaunt || eng_need_breit) {
         reference_status = aim_4c_mol_ref_2e(use_ctx, density, &eng, outer_pop_tol, 1,
                                      &ref_vee_exact, &ref_vee_c, &ref_vee_g, &ref_vee_b,
-                                     NULL, NULL, NULL, NULL, NULL, NULL);
+                                     NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         if (reference_status != AIM_OK && reference_status != AIM_ERR_CONVERGE) {
             status = reference_status;
             aim_4c_bie_engine_free(&eng);
@@ -154902,7 +159024,7 @@ AIM_INTERNAL int32_t aim_wfx_4c_bie_basin_errors_work(
         int32_t ex = 1;
         double mc = 0.0, mg = 0.0, mb = 0.0;
         int32_t ms = aim_4c_mol_ref_2e(use_ctx, density, me, outer_pop_tol, 1, &ex, &mc, &mg, &mb,
-                                       NULL, NULL, NULL, NULL, NULL, NULL);
+                                       NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         if (ms != AIM_OK && ms != AIM_ERR_CONVERGE) {
             nplan.status = -1;
             (void)snprintf(nplan.reason, sizeof(nplan.reason), "masked_reference_failed");
@@ -155306,6 +159428,10 @@ struct aim_mc_state {
     /* Optional electronic sector: owned aim_wfn, borrowed aim_wfn, or callback source */
     aim_wfn            *e_owned_wfn;
     const aim_wfn      *e_wfn;
+    const aim_wfx_4c_density *e_4c;          /* four-component electrons behind the source, borrowed or owned */
+    aim_wfx_4c_density *e_owned_4c;          /* the same density when the state owns it (the file loader) */
+    int32_t               e_field;           /* enum aim_mc_electron_field */
+    uint32_t              diagnostics;       /* AIM_MC_DIAG_* bits for aim_mc_integrate_basins; cleared when the electron slot changes */
     int32_t               e_has_source;
     aim_density_source  e_src;
     aim_kinetic_eval_fn e_kin;
@@ -155346,6 +159472,33 @@ static int32_t aim_mc_resolve_selector_tier(void)
     aim_selector_info info;
     if (aim_selector_get(idx, &info) != AIM_OK) return AIM_TIER_RED;
     return info.tier;
+}
+
+/* The field the state partitions, by the picture of its electron slot (Gamma_MC^rel only for J^0 of a Dirac state) */
+static const char *aim_mc_field_label(int32_t electron_field)
+{
+    if (electron_field == AIM_MC_ELECTRON_FIELD_J0) return "gamma_mc_rel";
+    if (electron_field == AIM_MC_ELECTRON_FIELD_2C_PICTURE) return "gamma_mc_2c_picture";
+    return "gamma_mc";
+}
+
+/* Registry tier of that field; the two-component picture is not in the registry and keeps the tier of gamma_MC */
+static int32_t aim_mc_field_tier(const aim_mc_state *mc)
+{
+    const char *id = mc && mc->e_field == AIM_MC_ELECTRON_FIELD_J0 ? "gamma_mc_rel" : "gamma_MC";
+    int32_t idx = aim_selector_find(id);
+    aim_selector_info info;
+    if (idx < 0 || aim_selector_get(idx, &info) != AIM_OK) return AIM_TIER_RED;
+    return info.tier;
+}
+
+/* The picture of a scalar wavefunction: nonrelativistic unless the file declares a relativistic Hamiltonian other than
+ * the Levy-Leblond limit, which makes it an effective two-component source */
+static int32_t aim_mc_wfn_field(const aim_wfn *w)
+{
+    const char *h = w ? w->hamiltonian : "";
+    if (!h[0] || strcmp(h, "LEVY-LEBLOND") == 0 || strcmp(h, "LEVY_LEBLOND") == 0) return AIM_MC_ELECTRON_FIELD_RHO;
+    return AIM_MC_ELECTRON_FIELD_2C_PICTURE;
 }
 
 static int32_t aim_mc_total_species_count(const aim_mc_state *mc)
@@ -155671,7 +159824,7 @@ static int32_t aim_mc_validate_ea_2rdm(
     if (!mc || !sp || !gamma_ea || n_e_orb <= 0 || n_sp_orb <= 0) return AIM_ERR_ARG;
     const aim_wfn *ew = mc->e_wfn;
     if (mc->rdm_norm != AIM_MC_NORM_PARTICLE_COUNTING || !ew || mc->e_has_source ||
-        ew->mo_C_im || ew->n_no <= 0 || ew->nao <= 0 || !ew->no_C || !ew->dm1_ao ||
+        ew->mo_C_im || aim_wfn_london_active(ew) || ew->n_no <= 0 || ew->nao <= 0 || !ew->no_C || !ew->dm1_ao ||
         sp->is_callback || sp->n_orb <= 0 || !sp->mo_C || !sp->gamma_prim ||
         n_e_orb != ew->n_no || n_sp_orb != sp->n_orb ||
         !aim_mc_integer_particle_count(mc->e_n_electrons) ||
@@ -156086,6 +160239,7 @@ void aim_mc_state_destroy(aim_mc_state *mc)
 {
     if (!mc) return;
     if (mc->e_owned_wfn) aim_wfn_destroy(mc->e_owned_wfn);
+    if (mc->e_owned_4c) aim_wfx_4c_density_destroy(mc->e_owned_4c);
     if (mc->species) {
         for (int32_t i = 0; i < mc->n_species; ++i) aim_mc_species_free(&mc->species[i]);
         free(mc->species);
@@ -156103,6 +160257,7 @@ static int32_t aim_mc_replace_electrons(aim_mc_state *mc, aim_mc_state *next)
     aim_mc_update_scratch_size(next);
     free(mc->center_xyz);
     if (mc->e_owned_wfn != next->e_owned_wfn) aim_wfn_destroy(mc->e_owned_wfn);
+    if (mc->e_owned_4c && mc->e_owned_4c != next->e_owned_4c) aim_wfx_4c_density_destroy(mc->e_owned_4c);
     *mc = *next;
     return AIM_OK;
 }
@@ -156116,6 +160271,10 @@ int32_t aim_mc_state_attach_electrons_wfn(aim_mc_state *mc, const aim_wfn *wfn_b
     aim_mc_state next = *mc;
     if (wfn_borrowed != next.e_owned_wfn) next.e_owned_wfn = NULL;
     next.e_wfn = wfn_borrowed;
+    next.e_4c = NULL;
+    next.e_owned_4c = NULL;
+    next.diagnostics = 0;
+    next.e_field = aim_mc_wfn_field(wfn_borrowed);
     next.e_has_source = 0;
     memset(&next.e_src, 0, sizeof(next.e_src));
     next.e_kin = NULL;
@@ -156151,6 +160310,10 @@ int32_t aim_mc_state_attach_electrons_source(
     aim_mc_state next = *mc;
     next.e_owned_wfn = NULL;
     next.e_wfn = NULL;
+    next.e_4c = NULL;
+    next.e_owned_4c = NULL;
+    next.diagnostics = 0;
+    next.e_field = AIM_MC_ELECTRON_FIELD_UNSPECIFIED;
     next.e_has_source = 1;
     next.e_src = *source;
     next.e_kin = kinetic_eval;
@@ -156158,6 +160321,86 @@ int32_t aim_mc_state_attach_electrons_source(
     next.e_kin_n_scratch = kinetic_eval ? kinetic_n_scratch : 0;
     next.e_n_electrons = n_electrons;
     return aim_mc_replace_electrons(mc, &next);
+}
+
+int32_t aim_mc_state_attach_electrons_4c(aim_mc_state *mc, const aim_wfx_4c_density *density)
+{
+    if (!mc || !density) return AIM_ERR_ARG;
+    /* a relaxed (response) 1-RDM is not the density of a state, and a declared count must be the one the trace holds */
+    if (strstr(density->density_kind, "RELAXED") != NULL) return AIM_ERR_UNSUPPORTED;
+    if (!isfinite(density->electron_count) || density->electron_count < 0.0 ||
+        fabs(density->rdm_trace - density->electron_count) > 1e-8 * fmax(1.0, density->electron_count)) {
+        return AIM_ERR_UNSUPPORTED;
+    }
+    aim_density_source src;
+    int32_t rc = aim_wfx_4c_density_as_source(density, &src);
+    if (rc != AIM_OK) return rc;
+    aim_kinetic_eval_fn keval = NULL;
+    aim_int kscr = 0;
+    if (density->n_prim_s > 0) {
+        rc = aim_wfx_4c_density_as_kinetic_source(density, &keval, &kscr);
+        if (rc != AIM_OK) return rc;
+    }
+    if (src.n_scratch < 0 || src.n_centers <= 0 || !src.center_xyz) return AIM_ERR_ARG;
+    for (int32_t i = 0; i < mc->n_species; ++i) {
+        if (mc->species[i].has_ea_2rdm) return AIM_ERR_UNSUPPORTED;
+    }
+    if (mc->n_species >= AIM_MC_MAX_SPECIES || !aim_mc_callback_scratch_fits(src.n_scratch, keval ? kscr : 0)) {
+        return AIM_ERR_RANGE;
+    }
+    aim_mc_state next = *mc;
+    next.e_owned_wfn = NULL;
+    next.e_wfn = NULL;
+    next.e_4c = density;
+    next.diagnostics = 0;
+    if ((const aim_wfx_4c_density *)mc->e_owned_4c != density) next.e_owned_4c = NULL;
+    /* J^0 only where both components are there: a four-component label without small-component functions holds the
+     * large component alone */
+    next.e_field = (strncmp(density->hamiltonian, "4C", 2) == 0 && density->n_prim_s > 0)
+                       ? AIM_MC_ELECTRON_FIELD_J0 : AIM_MC_ELECTRON_FIELD_2C_PICTURE;
+    next.e_has_source = 1;
+    next.e_src = src;
+    next.e_kin = keval;
+    next.e_kin_user = keval ? (void *)density : NULL;
+    next.e_kin_n_scratch = keval ? kscr : 0;
+    next.e_n_electrons = density->electron_count;
+    return aim_mc_replace_electrons(mc, &next);
+}
+
+int32_t aim_mc_state_set_electron_field(aim_mc_state *mc, int32_t field)
+{
+    if (!mc || field < AIM_MC_ELECTRON_FIELD_UNSPECIFIED || field > AIM_MC_ELECTRON_FIELD_2C_PICTURE) return AIM_ERR_ARG;
+    /* a four-component density declares its own picture; a wavefunction or a callback is declared by its caller */
+    if (mc->e_4c || !(mc->e_wfn || mc->e_has_source)) return AIM_ERR_UNSUPPORTED;
+    mc->e_field = field;
+    return AIM_OK;
+}
+
+int32_t aim_mc_state_set_diagnostics(aim_mc_state *mc, uint32_t flags)
+{
+    if (!mc || (flags & ~(uint32_t)AIM_MC_DIAG_SMALL_COMPONENT_FLUX)) return AIM_ERR_ARG;
+    /* rho_S exists only where the electron slot is a four-component density that carries small-component functions */
+    if ((flags & AIM_MC_DIAG_SMALL_COMPONENT_FLUX) && !(mc->e_4c && mc->e_4c->n_prim_s > 0)) return AIM_ERR_UNSUPPORTED;
+    mc->diagnostics = flags;
+    return AIM_OK;
+}
+
+int32_t aim_mc_state_remove_species(aim_mc_state *mc)
+{
+    if (!mc) return AIM_ERR_ARG;
+    if (!(mc->e_wfn || mc->e_has_source)) return AIM_ERR_UNSUPPORTED; /* nothing would remain */
+    aim_mc_state next = *mc;
+    next.species = NULL;
+    next.n_species = 0;
+    next.center_xyz = NULL;
+    int32_t rc = aim_mc_rebuild_centers(&next);
+    if (rc != AIM_OK) return rc;
+    aim_mc_update_scratch_size(&next);
+    for (int32_t i = 0; i < mc->n_species; ++i) aim_mc_species_free(&mc->species[i]);
+    free(mc->species);
+    free(mc->center_xyz);
+    *mc = next;
+    return AIM_OK;
 }
 
 static int32_t aim_mc_append_species(aim_mc_state *mc, aim_mc_species *sp)
@@ -156581,8 +160824,25 @@ aim_mc_state *aim_mc_state_load_buffer(const char *buf, size_t len, int32_t *sta
         return NULL;
     }
 
-    /* Optional electronic WFX wavefunction inside the same file */
-    if (aim_mc_find_tag_in_span(buf, buf_end, "<Molecular Orbital Primitive Coefficients>")) {
+    /* Four-component electrons (a four-component Hamiltonian or small-component functions): J_e^0 = psi^dagger psi from the
+     * spinors and their 1-RDM, not the large-component orbitals of the scalar section a producer may also write */
+    if (aim_wfx_is_four_component(buf)) {
+        int32_t est = AIM_OK;
+        aim_wfx_4c_density *d4 = aim_wfx_4c_load_buffer_frame(buf, len, 0, 0, NULL, NULL, &est);
+        if (!d4) {
+            aim_mc_state_destroy(mc);
+            if (status_out) *status_out = est != AIM_OK ? est : AIM_ERR_PARSE;
+            return NULL;
+        }
+        est = aim_mc_state_attach_electrons_4c(mc, d4);
+        if (est != AIM_OK) {
+            aim_wfx_4c_density_destroy(d4);
+            aim_mc_state_destroy(mc);
+            if (status_out) *status_out = est;
+            return NULL;
+        }
+        mc->e_owned_4c = d4;
+    } else if (aim_mc_find_tag_in_span(buf, buf_end, "<Molecular Orbital Primitive Coefficients>")) {
         int32_t est = AIM_OK;
         aim_wfn *wfn = aim_wfx_load_wfn_buffer_internal(buf, len, &est);
         if (!wfn) {
@@ -156775,7 +161035,9 @@ int32_t aim_mc_state_get_info(const aim_mc_state *mc, aim_mc_state_info *info_ou
     memset(info_out, 0, sizeof(*info_out));
     snprintf(info_out->coordinate_frame, sizeof(info_out->coordinate_frame), "%s", mc->coordinate_frame);
     info_out->rdm_norm = mc->rdm_norm;
-    info_out->selector_tier = mc->selector_tier;
+    info_out->selector_tier = aim_mc_field_tier(mc);
+    info_out->electron_field = mc->e_field;
+    snprintf(info_out->field_label, sizeof(info_out->field_label), "%s", aim_mc_field_label(mc->e_field));
     info_out->has_electrons = (mc->e_wfn || mc->e_has_source) ? 1 : 0;
     info_out->n_quantum_species = mc->n_species;
     info_out->total_species = aim_mc_total_species_count(mc);
@@ -157040,7 +161302,7 @@ int32_t aim_mc_state_eval_species_ea_pair_density(
     }
     const aim_mc_species *sp = &mc->species[quantum_species_idx];
     const aim_wfn *ew = mc->e_wfn;
-    if (!sp->has_ea_2rdm || !sp->gamma_ea || !ew || ew->mo_C_im || !ew->no_C || ew->nao <= 0 ||
+    if (!sp->has_ea_2rdm || !sp->gamma_ea || !ew || ew->mo_C_im || aim_wfn_london_active(ew) || !ew->no_C || ew->nao <= 0 ||
         sp->is_callback || sp->n_prims <= 0 || !sp->mo_C || ew->n_no <= 0 || sp->n_orb <= 0 ||
         ew->n_no != sp->ea_n_e_orb || sp->n_orb != sp->ea_n_sp_orb) {
         return AIM_ERR_UNSUPPORTED;
@@ -157104,7 +161366,7 @@ int32_t aim_mc_state_eval_species_ea_coulomb(
     const aim_mc_species *sp = &mc->species[quantum_species_idx];
     const aim_wfn *ew = mc->e_wfn;
     if (!sp->has_ea_2rdm || !sp->gamma_ea || !ew || sp->is_callback || sp->n_orb <= 0 || !sp->mo_C ||
-        ew->mo_C_im) return AIM_ERR_UNSUPPORTED;
+        ew->mo_C_im || aim_wfn_london_active(ew)) return AIM_ERR_UNSUPPORTED;
     int32_t rc = aim_mc_validate_ea_2rdm(mc, sp, sp->ea_n_e_orb, sp->ea_n_sp_orb, sp->gamma_ea);
     if (rc != AIM_OK) return rc;
     if (sp->charge == 0.0) {
@@ -157386,6 +161648,11 @@ typedef struct aim_mc_int_job {
     double               *thread_acc;
     double               *thread_vol;
     int32_t              *thread_err;
+    /* AIM_MC_DIAG_SMALL_COMPONENT_FLUX: the four-component electrons, their scratch size, and the per-thread
+     * [n_threads * n_basins * 3] accumulators {int rho_S, int m_e^-1 Laplacian rho_S, int Laplacian Gamma} */
+    const aim_wfx_4c_density *small_density;
+    size_t                small_scratch;
+    double               *thread_diag;
 } aim_mc_int_job;
 
 static void aim_mc_integrate_worker(aim_int begin, aim_int end, int32_t tid, void *arg)
@@ -157402,20 +161669,46 @@ static void aim_mc_integrate_worker(aim_int begin, aim_int end, int32_t tid, voi
     const size_t bs_stride = (size_t)jb->n_species * 3u;
     double *my_acc = jb->thread_acc + (size_t)utid * (size_t)jb->n_basins * bs_stride;
     double *my_vol = jb->thread_vol + (size_t)utid * (size_t)jb->n_basins;
+    /* the small-component density has its own scratch: it never shares the buffer of the species evaluation */
+    double *small_scratch = jb->small_density ? (double *)malloc(jb->small_scratch * sizeof(double)) : NULL;
+    double *my_diag = jb->thread_diag ? jb->thread_diag + (size_t)utid * (size_t)jb->n_basins * 3u : NULL;
+    if (jb->small_density && (!small_scratch || !my_diag)) {
+        free(small_scratch);
+        free(scratch);
+        jb->thread_err[utid] = AIM_ERR_NOMEM;
+        return;
+    }
 
     for (aim_int idx = begin; idx < end; ++idx) {
         int32_t b = jb->basin_ids[idx];
         if (b < 0 || b >= jb->n_basins) continue;
         double w = jb->wts[idx];
         if (!isfinite(w) || w == 0.0) continue;
-        double g_mc = 0.0, g_tot = 0.0, k_tot = 0.0;
+        double g_mc = 0.0, g_tot = 0.0, k_tot = 0.0, hess_mc[9];
         int32_t rc = aim_mc_eval_all_internal(
             jb->mc, jb->xyz + 3 * idx, 2, scratch,
-            &g_mc, NULL, NULL, &g_tot, &k_tot, rho_sp, g_sp, k_sp);
+            &g_mc, NULL, jb->small_density ? hess_mc : NULL, &g_tot, &k_tot, rho_sp, g_sp, k_sp);
         if (rc != AIM_OK) {
             jb->thread_err[utid] = rc;
             free(scratch);
+            free(small_scratch);
             return;
+        }
+        if (jb->small_density) {
+            double rho_small = 0.0, grad_small[3], hess_small[9];
+            rc = aim_wfx_4c_density_eval_small(jb->small_density, jb->xyz + 3 * idx, 2, small_scratch,
+                                               &rho_small, grad_small, hess_small);
+            if (rc != AIM_OK) {
+                jb->thread_err[utid] = rc;
+                free(scratch);
+                free(small_scratch);
+                return;
+            }
+            /* the electron weight m_e / m_e = 1 (the nuclei, nonrelativistic, have no small component) */
+            double *drow = my_diag + (size_t)b * 3u;
+            drow[0] += w * rho_small;
+            drow[1] += w * (hess_small[0] + hess_small[4] + hess_small[8]);
+            drow[2] += w * (hess_mc[0] + hess_mc[4] + hess_mc[8]);
         }
         my_vol[b] += w;
         double *row = my_acc + (size_t)b * bs_stride;
@@ -157426,6 +161719,7 @@ static void aim_mc_integrate_worker(aim_int begin, aim_int end, int32_t tid, voi
         }
     }
     free(scratch);
+    free(small_scratch);
 }
 
 int32_t aim_mc_integrate_basins(
@@ -157443,6 +161737,9 @@ int32_t aim_mc_integrate_basins(
     int32_t status = aim_mc_state_get_info(mc, &sinfo);
     if (status != AIM_OK) return status;
     const int32_t tot_sp = sinfo.total_species;
+    /* a diagnostic that cannot be computed is refused before the quadrature, never reported as zero */
+    const int want_small = (mc->diagnostics & AIM_MC_DIAG_SMALL_COMPONENT_FLUX) != 0;
+    if (want_small && !(mc->e_4c && mc->e_4c->n_prim_s > 0 && mc->e_src.n_scratch > 0)) return AIM_ERR_UNSUPPORTED;
 
     aim_ctx *own_ctx = NULL;
     aim_ctx *use_ctx = ctx;
@@ -157539,8 +161836,11 @@ int32_t aim_mc_integrate_basins(
     double *thread_acc = (double *)calloc(thread_rows * acc_stride, sizeof(double));
     double *thread_vol = (double *)calloc(thread_rows, sizeof(double));
     int32_t *thread_err = (int32_t *)calloc((size_t)n_threads, sizeof(int32_t));
-    if ((total_pts > 0 && (!flat_xyz || !flat_wts || !flat_bas)) || !thread_acc || !thread_vol || !thread_err) {
+    double *thread_diag = want_small ? (double *)calloc(thread_rows * 3u, sizeof(double)) : NULL;
+    if ((total_pts > 0 && (!flat_xyz || !flat_wts || !flat_bas)) || !thread_acc || !thread_vol || !thread_err ||
+        (want_small && !thread_diag)) {
         free(flat_xyz); free(flat_wts); free(flat_bas); free(thread_acc); free(thread_vol); free(thread_err);
+        free(thread_diag);
         for (int32_t t = 0; t < n_threads; ++t) {
             free(col.buckets[t].xyz); free(col.buckets[t].wts); free(col.buckets[t].basin);
         }
@@ -157563,7 +161863,8 @@ int32_t aim_mc_integrate_basins(
     free(col.buckets);
 
     if (total_pts > 0) {
-        aim_mc_int_job jb = {mc, nb, tot_sp, total_pts, flat_xyz, flat_wts, flat_bas, n_threads, thread_acc, thread_vol, thread_err};
+        aim_mc_int_job jb = {mc, nb, tot_sp, total_pts, flat_xyz, flat_wts, flat_bas, n_threads, thread_acc, thread_vol, thread_err,
+                             want_small ? mc->e_4c : NULL, (size_t)mc->e_src.n_scratch, thread_diag};
         aim_parallel_for(use_ctx, total_pts, aim_mc_integrate_worker, &jb);
     }
     free(flat_xyz); free(flat_wts); free(flat_bas);
@@ -157574,7 +161875,7 @@ int32_t aim_mc_integrate_basins(
     }
     free(thread_err);
     if (work_rc != AIM_OK) {
-        free(thread_acc); free(thread_vol); free(bk_res);
+        free(thread_acc); free(thread_vol); free(thread_diag); free(bk_res);
         if (own_ctx) aim_ctx_destroy(own_ctx);
         return work_rc;
     }
@@ -157585,7 +161886,7 @@ int32_t aim_mc_integrate_basins(
     }
 
     memset(basins_out, 0, (size_t)nb * sizeof(*basins_out));
-    double sum_G_N = 0.0, sum_L_tot = 0.0;
+    double sum_G_N = 0.0, sum_L_tot = 0.0, sum_small_N = 0.0, sum_small_flux = 0.0, sum_total_flux = 0.0;
     double sum_sp_N[AIM_MC_MAX_SPECIES] = {0.0};
     double sum_sp_L[AIM_MC_MAX_SPECIES] = {0.0};
     const size_t bs_stride = (size_t)tot_sp * 3u;
@@ -157629,6 +161930,22 @@ int32_t aim_mc_integrate_basins(
             sum_sp_L[s] += sb->L_s;
         }
         out->component_sum_N_diff = gamma_from_sp - out->Gamma_N;
+        out->small_component_N = NAN;
+        out->small_component_boundary_flux = NAN;
+        out->total_field_boundary_flux = NAN;
+        if (want_small) {
+            double d[3] = {0.0, 0.0, 0.0};
+            for (int32_t t = 0; t < n_threads; ++t) {
+                const double *row = thread_diag + ((size_t)t * (size_t)nb + (size_t)b) * 3u;
+                for (int k = 0; k < 3; ++k) d[k] += row[k];
+            }
+            out->small_component_N = d[0];
+            out->small_component_boundary_flux = d[1];
+            out->total_field_boundary_flux = d[2];
+            sum_small_N += d[0];
+            sum_small_flux += d[1];
+            sum_total_flux += d[2];
+        }
         sum_G_N += out->Gamma_N;
         sum_L_tot += out->L_mc;
     }
@@ -157636,6 +161953,8 @@ int32_t aim_mc_integrate_basins(
     if (report_out) {
         memset(report_out, 0, sizeof(*report_out));
         report_out->selector_tier = sinfo.selector_tier;
+        report_out->electron_field = sinfo.electron_field;
+        snprintf(report_out->field_label, sizeof(report_out->field_label), "%s", sinfo.field_label);
         report_out->n_basins = nb;
         report_out->n_unconverged_basins = bk_rep.n_unconverged_basins;
         report_out->n_species = tot_sp;
@@ -157644,6 +161963,10 @@ int32_t aim_mc_integrate_basins(
         report_out->ref_Gamma_N = sinfo.tr_gamma_mc;
         report_out->closure_residual_Gamma_N = sum_G_N - sinfo.tr_gamma_mc;
         report_out->sum_L_mc = sum_L_tot;
+        report_out->diagnostics = want_small ? AIM_MC_DIAG_SMALL_COMPONENT_FLUX : 0u;
+        report_out->sum_small_component_N = want_small ? sum_small_N : NAN;
+        report_out->sum_small_component_boundary_flux = want_small ? sum_small_flux : NAN;
+        report_out->sum_total_field_boundary_flux = want_small ? sum_total_flux : NAN;
         for (int32_t s = 0; s < tot_sp; ++s) {
             report_out->sum_N_species[s] = sum_sp_N[s];
             report_out->ref_N_species[s] = sp_infos[s].tr_rdm1;
@@ -157654,6 +161977,7 @@ int32_t aim_mc_integrate_basins(
 
     free(thread_acc);
     free(thread_vol);
+    free(thread_diag);
     free(bk_res);
     if (own_ctx) aim_ctx_destroy(own_ctx);
     return bk_rc;
@@ -177383,6 +181707,11 @@ aim_gaussian_df *aim_gaussian_df_build_wfn(
         if (status_out_opt) *status_out_opt = AIM_ERR_ARG;
         return NULL;
     }
+    /* the fit is built from the density matrix in the field-free basis; the density of London orbitals is not that */
+    if (aim_wfn_london_active(wfn)) {
+        if (status_out_opt) *status_out_opt = AIM_ERR_UNSUPPORTED;
+        return NULL;
+    }
 
     aim_gaussian_df *gdf = (aim_gaussian_df *)calloc(1u, sizeof(*gdf));
     if (!gdf) {
@@ -179161,6 +183490,9 @@ static const aim_selector_info aim_selector_table[] = {
     {"gamma_MC", "Gamma_MC", "Gamma_MC = sum_s (m_e/m_s) rho_s^(1), the mass-weighted multicomponent density of a non-Born-Oppenheimer state of several particle species (earlier formulation; not Gamma_e)", "body frame",
      {AIM_MARK_OPEN, AIM_MARK_OPEN, AIM_MARK_YES, AIM_MARK_OPEN, AIM_MARK_YES},
      2, AIM_TIER_RED, AIM_TIER_GREEN, "open", "not assessed against the marks on the page; CONVENTIONS.md section 6 item 6"},
+    {"gamma_mc_rel", "Gamma_MC^rel", "Gamma_MC^rel = sum_s (m_e/m_s) J_s^0, the mass-weighted sum of the time components J_s^0 = psi_s^dagger psi_s of the species four-currents, a number density on a named slice. One species gives J_e^0, the nonrelativistic limit J_s^0 -> rho_s gives gamma_MC, and Dirac electrons with nonrelativistic quantum nuclei give J_e^0 + sum_s (m_e/m_s) rho_s. The Gamma density and its inverse-mass weights are those of Goli and Shahbazian", "named u (body_frame or lab_pinned for a stationary state)",
+     {AIM_MARK_OPEN, AIM_MARK_OPEN, AIM_MARK_YES, AIM_MARK_OPEN, AIM_MARK_YES},
+     2, AIM_TIER_RED, AIM_TIER_GREEN, "open", "adopted by the maintainer on 2026-12-23 as the selector of relativistic multicomponent states; the marks are those of gamma_MC and none is assessed for it: M1 rests on a sketch of the K3 derivation of the mass weights (a supporting note, not a precondition), M2 on a kinetic closure channel that is nonrelativistic for Gaussian species. The selector density is J^0 = psi^dagger psi, positive and conserved; the scalar density psibar psi is the closure scalar of the second-order Dirac action and is never a selector. The K3 residual that the J^0 zero-flux surface leaves, eps sum_s m_s^-1 d_n rho_S,s with rho_S the density of the small components, is reported as small_component_boundary_flux and never rescaled. Not promoted: a basin result of it is a diagnostic and no claim of the theory"},
     {"noether_current", "", "the Dirac or probability current J", "none",
      {AIM_MARK_YES, AIM_MARK_NO, AIM_MARK_NO, AIM_MARK_NO, AIM_MARK_NO},
      1, AIM_TIER_RED, AIM_TIER_RED, "diagnostic", ""},
@@ -215054,6 +219386,9 @@ static int32_t aim_fci_dirac_coulomb_gaunt(const aim_wfn *geom, int nsp, const i
                     if (!out->mc_state)
                         goto cleanup;
                     rc = aim_mc_state_attach_electrons_wfn(out->mc_state, w);
+                    /* the electron marginal of this route is psi^dagger psi of the positive-energy Dirac spinors (large and
+                     * small components), and so are the nuclear ones: the state partitions Gamma_MC^rel */
+                    if (rc == AIM_OK) rc = aim_mc_state_set_electron_field(out->mc_state, AIM_MC_ELECTRON_FIELD_J0);
                 } else {
                     out->nuclear_species_kinetic_ha[i - 1] = kin;
                     out->nuclear_kinetic_ha += kin;
@@ -220852,7 +225187,7 @@ static void sym_build_probe_stencil(
 static int sym_wfn_has_spin_channels(const aim_wfn *wfn)
 {
     if (!wfn) return 0;
-    if (wfn->has_spin_1rdm && wfn->dm_spin_ao) return 1;
+    if (wfn->has_spin_1rdm && wfn->dm_spin_ao && !aim_wfn_london_active(wfn)) return 1;
     if (wfn->no_spin && wfn->no_C && wfn->no_occ && wfn->n_no > 0) {
         for (int32_t i = 0; i < wfn->n_no; ++i) {
             if (wfn->no_spin[i] == AIM_SPIN_ALPHA || wfn->no_spin[i] == AIM_SPIN_BETA) return 1;
@@ -220894,6 +225229,41 @@ static double sym_eval_spin_point(const aim_wfn *wfn, const double *ao_val)
     return 0.0;
 }
 
+
+/* The spin density sum_i sgn_i n_i |psi_i|^2 of London orbitals at xyz: the orbitals are complex with the phased basis
+ * functions (aim_london_apply_jets), whatever their coefficients. NAN where it cannot be formed. */
+static double sym_eval_spin_point_london(const aim_wfn *wfn, const double xyz[3])
+{
+    const int32_t nao = wfn->nao;
+    const size_t un = (size_t)nao;
+    double *buf = (double *)malloc(3u * un * sizeof(double));
+    if (!buf) return NAN;
+    if (aim_eval_ao_jet_raw(wfn, xyz, 0, buf) != AIM_OK ||
+        aim_london_apply_jets(wfn, xyz, 0, buf, buf + un, buf + 2u * un) != AIM_OK) {
+        free(buf);
+        return NAN;
+    }
+    double sp = 0.0;
+    for (int32_t i = 0; i < wfn->n_no; ++i) {
+        const double sgn = (wfn->no_spin && wfn->no_spin[i] == AIM_SPIN_ALPHA) ? 1.0
+                         : ((wfn->no_spin && wfn->no_spin[i] == AIM_SPIN_BETA) ? -1.0 : 0.0);
+        if (sgn == 0.0 || wfn->no_occ[i] == 0.0) continue;
+        const double *cre = wfn->no_C + (size_t)i * un;
+        const double *cim = wfn->mo_C_im ? wfn->mo_C_im + (size_t)i * un : NULL;
+        double vr = 0.0, vi = 0.0;
+        for (int32_t mu = 0; mu < nao; ++mu) {
+            vr += cre[mu] * buf[un + (size_t)mu];
+            vi += cre[mu] * buf[2u * un + (size_t)mu];
+            if (cim) {
+                vr -= cim[mu] * buf[2u * un + (size_t)mu];
+                vi += cim[mu] * buf[un + (size_t)mu];
+            }
+        }
+        sp += sgn * wfn->no_occ[i] * (vr * vr + vi * vi);
+    }
+    free(buf);
+    return sp;
+}
 
 /* c1^T X_m c2 for cumulant mode m, stored densely or as a factorized orbital pair (NAN if neither). */
 static double sym_xc_mode_bilinear(const aim_wfn *wfn, int32_t m, const double *c1, const double *c2)
@@ -220988,7 +225358,9 @@ static int sym_verify_wfn_op(
     if (res->gross) return 0;
 
     const int32_t nao = wfn->nao;
-    int32_t n_pair_check = n_pts < 12 ? n_pts : 12;
+    /* London orbitals: the one-electron and pair densities are those of real Gaussians, and have no phases to test */
+    const int london = aim_wfn_london_active(wfn);
+    int32_t n_pair_check = london ? 0 : (n_pts < 12 ? n_pts : 12);
     for (int32_t q = 0; q < n_pts && !res->gross; ++q) {
         const double *x = pts + 3 * q;
         double d_in[3] = {x[0] - com[0], x[1] - com[1], x[2] - com[2]};
@@ -221020,7 +225392,7 @@ static int sym_verify_wfn_op(
         sym_resid_note(res, AIM_SYM_OBS_G, fabs(Gv - G_ref[q]), state_tol * 10.0 * (1.0 + fabs(G_ref[q])));
         sym_resid_note(res, AIM_SYM_OBS_K, fabs(Kv - K_ref[q]), state_tol * 10.0 * (1.0 + fabs(K_ref[q])));
 
-        if (wfn->mo_C_im && curr_ref) {
+        if ((wfn->mo_C_im || london) && curr_ref) {
             double r2, g2[3], j2[3] = {0}, divj2 = 0.0;
             if (aim_eval_wfn_current_point(wfn, wfn->em_time_au, xp, ao_scratch, &r2, g2, j2, &divj2) != AIM_OK) {
                 res->ratio = INFINITY; res->obs = AIM_SYM_OBS_CURRENT; res->gross = 1;
@@ -221033,7 +225405,10 @@ static int sym_verify_wfn_op(
         }
 
         const int check_spin = sym_wfn_has_spin_channels(wfn) && spin_ref != NULL;
-        if (check_spin || q < n_pair_check) {
+        if (london && check_spin) {
+            const double sp = sym_eval_spin_point_london(wfn, xp);
+            sym_resid_note(res, AIM_SYM_OBS_SPIN, fabs(sp - spin_ref[q]), state_tol * (1.0 + fabs(spin_ref[q])));
+        } else if (check_spin || q < n_pair_check) {
             if (aim_eval_ao_jet(wfn, xp, 0, ao_tmp) != AIM_OK) {
                 res->ratio = INFINITY; res->obs = AIM_SYM_OBS_RHO; res->gross = 1;
                 return 0;
@@ -221286,7 +225661,8 @@ AIM_INTERNAL int32_t aim_sym_certify_wfn(
 
     const int32_t nao = wfn->nao;
     const int have_spin = sym_wfn_has_spin_channels(wfn);
-    int32_t n_pair_check = n_pts < 12 ? n_pts : 12;
+    const int london = aim_wfn_london_active(wfn);
+    int32_t n_pair_check = london ? 0 : (n_pts < 12 ? n_pts : 12);
     size_t ao_sc_len = (size_t)(nao > 0 ? nao : 1) * 10u + 256u;
     double *ao_scratch = (double *)calloc(ao_sc_len, sizeof(double));
     double *rho_ref = (double *)calloc((size_t)n_pts, sizeof(double));
@@ -221295,17 +225671,18 @@ AIM_INTERNAL int32_t aim_sym_certify_wfn(
     double *G_ref = (double *)calloc((size_t)n_pts, sizeof(double));
     double *K_ref = (double *)calloc((size_t)n_pts, sizeof(double));
     double *spin_ref = have_spin ? (double *)calloc((size_t)n_pts, sizeof(double)) : NULL;
-    double *curr_ref = wfn->mo_C_im ? (double *)calloc((size_t)n_pts * 3u, sizeof(double)) : NULL;
-    double *ao_ref = (double *)calloc((size_t)n_pair_check * (size_t)(nao > 0 ? nao : 1), sizeof(double));
-    double *ao_rot = (double *)calloc((size_t)n_pair_check * (size_t)(nao > 0 ? nao : 1), sizeof(double));
+    double *curr_ref = (wfn->mo_C_im || london) ? (double *)calloc((size_t)n_pts * 3u, sizeof(double)) : NULL;
+    const size_t n_pair_alloc = (size_t)(n_pair_check > 0 ? n_pair_check : 1);
+    double *ao_ref = (double *)calloc(n_pair_alloc * (size_t)(nao > 0 ? nao : 1), sizeof(double));
+    double *ao_rot = (double *)calloc(n_pair_alloc * (size_t)(nao > 0 ? nao : 1), sizeof(double));
     double *ao_tmp = (double *)calloc((size_t)(nao > 0 ? nao : 1), sizeof(double));
-    double *rho1_pair_ref = (double *)calloc((size_t)n_pair_check, sizeof(double));
-    double *xc_pair_ref = (wfn->n_xc_modes > 0) ? (double *)calloc((size_t)n_pair_check, sizeof(double)) : NULL;
+    double *rho1_pair_ref = (double *)calloc(n_pair_alloc, sizeof(double));
+    double *xc_pair_ref = (wfn->n_xc_modes > 0) ? (double *)calloc(n_pair_alloc, sizeof(double)) : NULL;
 
     if (!ao_scratch || !rho_ref || !grad_ref || !hess_ref || !G_ref || !K_ref ||
         !ao_ref || !ao_rot || !ao_tmp || !rho1_pair_ref ||
         (have_spin && !spin_ref) ||
-        (wfn->mo_C_im && !curr_ref) || (wfn->n_xc_modes > 0 && !xc_pair_ref)) {
+        ((wfn->mo_C_im || london) && !curr_ref) || (wfn->n_xc_modes > 0 && !xc_pair_ref)) {
         free(pts); free(ao_scratch); free(rho_ref); free(grad_ref); free(hess_ref);
         free(G_ref); free(K_ref); free(spin_ref); free(curr_ref); free(ao_ref);
         free(ao_rot); free(ao_tmp); free(rho1_pair_ref); free(xc_pair_ref);
@@ -221318,11 +225695,13 @@ AIM_INTERNAL int32_t aim_sym_certify_wfn(
         double lap = 0.0;
         aim_eval_density_point_buf(wfn, x, 2, ao_scratch,
                                    &rho_ref[q], grad_ref + 3 * q, hess_ref + 9 * q, &lap, &G_ref[q], &K_ref[q]);
-        if (wfn->mo_C_im && curr_ref) {
+        if ((wfn->mo_C_im || london) && curr_ref) {
             double r2, g2[3], divj2;
             (void)aim_eval_wfn_current_point(wfn, wfn->em_time_au, x, ao_scratch, &r2, g2, curr_ref + 3 * q, &divj2);
         }
-        if (have_spin || q < n_pair_check) {
+        if (london && have_spin && spin_ref) {
+            spin_ref[q] = sym_eval_spin_point_london(wfn, x);
+        } else if (have_spin || q < n_pair_check) {
             if (aim_eval_ao_jet(wfn, x, 0, ao_tmp) == AIM_OK) {
                 if (have_spin && spin_ref) spin_ref[q] = sym_eval_spin_point(wfn, ao_tmp);
                 if (q < n_pair_check) memcpy(ao_ref + (size_t)q * (size_t)nao, ao_tmp, (size_t)nao * sizeof(double));
@@ -225100,6 +229479,7 @@ AIM_INTERNAL int32_t aim_sym_orbital_create(const aim_wfn *wfn, aim_sym_orbital 
         return AIM_ERR_UNSUPPORTED;
     }
     if (wfn->mo_C_im) { sym_orb_why(why, why_cap, "complex orbitals"); return AIM_ERR_UNSUPPORTED; }
+    if (aim_wfn_london_active(wfn)) { sym_orb_why(why, why_cap, "complex orbitals"); return AIM_ERR_UNSUPPORTED; }
     if (wfn->n_edf > 0) { sym_orb_why(why, why_cap, "EDF core densities"); return AIM_ERR_UNSUPPORTED; }
     if (wfn->has_spin_1rdm) { sym_orb_why(why, why_cap, "a correlated spin density matrix"); return AIM_ERR_UNSUPPORTED; }
     if (wfn->n_xc_modes > 0 && !wfn->xc_is_det_exchange && wfn->nelec > 1.0 + 1e-6) {

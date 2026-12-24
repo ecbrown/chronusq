@@ -881,6 +881,122 @@ AIM_API int32_t aim_ctx_get_param_str(
 
 #endif /* AIM_PARAMS_H */
 
+/* include/aim/ks_dft.h */
+/*
+ * aim/ks_dft.h — Kohn-Sham exchange-correlation energy densities and the functional definition of a host
+ *
+ * Part of the libaim public API (umbrella header: aim.h).
+ *
+ * A Kohn-Sham state has no physical pair density, so its basin energies are those of a labelled model: the orbital
+ * energies of a determinant (kinetic, nuclear attraction, Coulomb, nuclear repulsion), the exact exchange of that
+ * determinant scaled by the host's exact-exchange coefficient, and the semilocal exchange-correlation energy
+ * density of the host's functional, integrated over each basin (CONVENTIONS.md 4.11.14; HOST_SYNC_SPEC.md,
+ * "Kohn-Sham exchange-correlation definition"). The numbers that name a functional are libxc functional numbers
+ * (an identifier space only: no libxc code or library is used). Every energy density is evaluated from the
+ * published formulas in ISO C17.
+ *
+ * Copyright (C) 2026 Eric C. Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef AIM_KS_DFT_H
+#define AIM_KS_DFT_H
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* At most this many leaf functionals in one definition. */
+#define AIM_KS_MAX_COMPONENTS 16
+
+/* Leaf functionals that aim evaluates, under their libxc numbers. */
+enum aim_ks_libxc_number {
+    AIM_KS_LDA_X         = 1,   /* Slater exchange, spin-scaled */
+    AIM_KS_LDA_C_VWN     = 7,   /* Vosko-Wilk-Nusair V: Ceperley-Alder parameters, spin-stiffness interpolation */
+    AIM_KS_LDA_C_VWN_RPA = 8,   /* Vosko-Wilk-Nusair: RPA parameters, f(zeta) interpolation */
+    AIM_KS_GGA_X_PBE     = 101, /* Perdew-Burke-Ernzerhof exchange */
+    AIM_KS_GGA_X_B88     = 106, /* Becke 1988 exchange */
+    AIM_KS_GGA_C_PBE     = 130, /* Perdew-Burke-Ernzerhof correlation */
+    AIM_KS_GGA_C_LYP     = 131  /* Lee-Yang-Parr correlation */
+};
+
+/* The functional definition a host exports (`<AIM Exchange-Correlation Functional Definition>`, AIM-H5
+ * `/system/xc_definition`). The semilocal energy is  E_xc^sl = sum_k c_k int rho eps_k d^3r  with eps_k the energy per
+ * particle of the leaf functional number_k at (rho_alpha, rho_beta, sigma_aa, sigma_ab, sigma_bb); the exact-exchange
+ * operator of the host is [alpha + beta erfc(omega r12)] / r12 (libxc convention). */
+typedef struct aim_ks_xc_definition {
+    int32_t version;                       /* 1 */
+    int32_t noncollinear;                  /* SPIN_FORM: 0 collinear, 1 noncollinear (generalized or two-component) */
+    int32_t exchange_in_two_electron;      /* 1: the host's two_electron term holds J and the exact exchange */
+    int32_t n_components;                  /* 1 .. AIM_KS_MAX_COMPONENTS */
+    double  exact_exchange[3];             /* alpha (long range), beta (short range minus alpha), omega */
+    int32_t component_number[AIM_KS_MAX_COMPONENTS];       /* libxc number of the leaf, 0 for a host kernel without one */
+    double  component_coefficient[AIM_KS_MAX_COMPONENTS];
+    char    component_name[AIM_KS_MAX_COMPONENTS][48];
+    char    name[96];                      /* the host's name for the functional (informational) */
+    char    evaluator[96];                 /* what evaluated the energy density (provenance) */
+    char    quadrature[192];               /* the host's numerical integration of the semilocal energy (optional) */
+    char    unknown_keys[96];              /* keys of the record that aim does not know, comma separated; "" when none */
+} aim_ks_xc_definition;
+
+/* The name of a leaf functional that aim evaluates ("XC_GGA_X_B88"), NULL for a number it does not. */
+AIM_API const char *aim_ks_component_name(int32_t libxc_number);
+
+/* Energy per particle (hartree) of one leaf functional at the spin densities rho = {rho_alpha, rho_beta} (bohr^-3) and
+ * the gradient invariants sigma = {|grad rho_a|^2, grad rho_a . grad rho_b, |grad rho_b|^2} (bohr^-8), with the input
+ * thresholds of the libxc reference implementation (a point below a functional's density threshold gives 0).
+ * AIM_ERR_UNSUPPORTED for a number that aim does not evaluate, AIM_ERR_ARG for a negative or non-finite input. */
+AIM_API int32_t aim_ks_component_eps(int32_t libxc_number, const double rho[2], const double sigma[3], double *eps_out);
+
+/* The semilocal energy density of a definition at that point, sum_k c_k rho eps_k, in hartree per bohr^3. */
+AIM_API int32_t aim_ks_definition_energy_density(
+    const aim_ks_xc_definition *def, const double rho[2], const double sigma[3], double *e_out);
+
+/* AIM_OK when aim partitions the definition. Otherwise AIM_ERR_UNSUPPORTED, and reason (nullable) receives the
+ * name of why: ks_definition_version_unsupported, ks_definition_unknown_key, ks_noncollinear_spinor_functional_unsupported,
+ * ks_manifest_exchange_convention_unsupported, ks_range_separated_exchange_not_implemented or
+ * ks_component_<number>_not_implemented (HOST_SYNC_SPEC.md, "Kohn-Sham exchange-correlation definition"). */
+AIM_API int32_t aim_ks_definition_support(const aim_ks_xc_definition *def, char *reason, size_t reason_cap);
+
+/* Installs the Kohn-Sham model of a definition on a determinant: the determinant exchange of the orbitals scaled
+ * by alpha, tier AIM_XC_KS_DFT, and the definition (for the semilocal energy). The handle must be a one-component
+ * determinant with integer occupations. AIM_ERR_UNSUPPORTED (nothing changed, the pair density stays as it was) for
+ * a definition that aim does not partition or a handle that is not a determinant. */
+AIM_API int32_t aim_wfn_set_ks_definition(aim_wfn *wfn, const aim_ks_xc_definition *def);
+
+/* The definition of a Kohn-Sham model handle; AIM_ERR_UNSUPPORTED for any other handle. */
+AIM_API int32_t aim_wfn_ks_definition(const aim_wfn *wfn, aim_ks_xc_definition *out);
+
+/* The semilocal exchange-correlation energy density of a Kohn-Sham model handle at a point, hartree per bohr^3, from
+ * the occupied orbitals (spin densities and their gradients). AIM_ERR_UNSUPPORTED for another handle. */
+AIM_API int32_t aim_wfn_ks_energy_density(const aim_wfn *wfn, const double xyz[3], double *e_out);
+
+/* The semilocal exchange-correlation energy of a Kohn-Sham model handle over all space, by atom-centred quadrature
+ * with Becke weights (independent of the basin partition), in hartree; *error_out (nullable) receives the difference
+ * between the finest grid and the one before. */
+AIM_API int32_t aim_ks_molecular_xc_energy(aim_ctx *ctx, const aim_wfn *wfn, double *exc_out, double *error_out);
+
+/* The semilocal exchange-correlation energy of each zero-flux basin of a Kohn-Sham model handle: exc_out[a] is the integral of
+ * the semilocal energy density over the basin of atom a (n_atoms entries, the atoms of the handle), by the adaptive basin
+ * integrator that gives the basin energies (the energy channel of a view whose integrand is the semilocal energy density alone),
+ * and *sum_out (nullable) their sum, which is the semilocal energy of the molecule within the integration error. Their sum
+ * agrees with aim_ks_molecular_xc_energy, which no basin enters, and with the host's exchange_correlation term within the
+ * limits of the two quadratures. AIM_ERR_UNSUPPORTED for another handle; AIM_ERR_CONVERGE as aim_integrate_basins. */
+AIM_API int32_t aim_ks_basin_xc_energies(aim_ctx *ctx, const aim_wfn *wfn, int32_t n_atoms, double *exc_out, double *sum_out);
+
+/* The limit of a comparison of the semilocal exchange-correlation energy with a host's number, in hartree: both are
+ * quadratures. It is the larger of AIM_KS_XC_LIMIT_FLOOR (the precision of a production DFT grid of the hosts, the
+ * reference precision of the host's number) and ten times the error estimate of aim's own quadrature. */
+#define AIM_KS_XC_LIMIT_FLOOR 1e-4
+AIM_API double aim_ks_xc_limit(double quadrature_error);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIM_KS_DFT_H */
+
 /* include/aim/wfn.h */
 /*
  * aim/wfn.h — Wavefunctions, WFN/WFX/4C-spinor loaders, EM/freq/frames, state checks & selectors
@@ -950,7 +1066,7 @@ AIM_API int32_t aim_wfn_set_basis_shells(aim_wfn *wfn, const aim_wfn_basis_shell
  *   prim_exponents     : [n_prims] Gaussian exponents alpha_p
  *   mo_occ             : [n_mo] spin-summed orbital/channel occupations
  *   mo_prim_coeffs     : [n_mo * n_prims] row-major unnormalized primitive coefficients
- *   rdm1_mo_optional   : nullable [n_mo * n_mo] non-diagonal 1-RDM (e.g. ZVEC_RELAXED / CI_UNRELAXED)
+ *   rdm1_mo_optional   : nullable [n_mo * n_mo] non-diagonal 1-RDM (e.g. ZVEC_RELAXED / CI_UNRELAXED / CC_LAMBDA_UNRELAXED)
  *   check_unit_mos     : 1 checks scalar MO orthonormality and allows construction of a determinant exchange
  *                        cumulant when the occupation and overlap checks pass. Use 1 only for a host-certified
  *                        determinant; orthonormal KS orbitals and natural orbitals alone do not determine its pair
@@ -1036,18 +1152,27 @@ AIM_API aim_wfn *aim_wfn_create_raw_prims_i64(
  * one of the effective Fock operator by more than 1e-5 Ha); aim_last_error_detail() says which.
  *
  * A closed-shell state whose density occupies the members of a degenerate shell of the core Hamiltonian unlike one another is
- * a broken-symmetry candidate. Auto mode compares it with the state obtained by occupying whole degenerate levels and returns
- * the lower eligible state only when that branch comparison is certified. If a split-shell branch cannot be resolved or
- * certified, the call can return NULL with the reason in aim_last_error_detail(). Setting sym.mode=off requests a C1
- * calculation; it can return the lower broken-symmetry state without an automatic symmetry-breaking flag. When a branch is
- * certified as broken, aim_wfn_scf_flag(wfn) and, right after the call,
+ * a broken-symmetry candidate. Auto mode compares the symmetric configurations of its shell (the shell completed, the shell
+ * emptied, each with whole degenerate levels) and returns the broken state only when that comparison is certified. If a
+ * split-shell branch cannot be resolved or certified, the call returns NULL with the reason in aim_last_error_detail().
+ * Setting sym.mode=off requests a C1 calculation; it can return the lower broken-symmetry state without an automatic
+ * symmetry-breaking flag. When a branch is certified as broken, aim_wfn_scf_flag(wfn) and, right after the call,
  * aim_last_error_detail() give the words ("symmetry-broken solution: the shell of 2 degenerate orbitals ... the symmetric
- * configuration is higher by 1.09 Ha: genuine broken symmetry"); "" when nothing is flagged.
+ * configurations are not lower (the shell filled: higher by 0.79 Ha; ...): genuine broken symmetry; the symmetric
+ * multiconfigurational state is available through GASSCF"); a state whose density breaks the axial symmetry of a linear
+ * molecule without splitting such a shell says so; "" when nothing is flagged.
  *
- * The basis is a code-test basis (CONVENTIONS.md, Section 5, item 3,
- * Molecular Auto Mode): use the result to partition a density and to exercise the code, not for energies, states or
- * response properties; its lowest RHF state for HF, OH- and HCO+ is a symmetry-broken one. Use a host-computed
- * wavefunction for chemistry. */
+ * A stationary state with a certified negative orbital-Hessian mode (a saddle: the dense inertia up to 64 rotations, a
+ * negative-mode search up to 400 rotations and 120 AOs) is never returned; the call follows the mode to the lower state. A
+ * state that breaks the continuous axial symmetry of a linear molecule is one of a continuous orbit of equal states (the
+ * rotations about the axis) and is returned polished and, when a verified rotation fixes it, in one canonical orientation, so
+ * that the molecule translated or computed with and without symmetry has the same density matrix (the flag says when the
+ * orientation could not be fixed).
+ *
+ * The basis is a code-test basis (CONVENTIONS.md, Section 5, Molecular Auto Mode): use the result to partition a density
+ * and to exercise the code, not for energies, states or response properties; the lowest RHF state of HF, OH-, HNC, and of CO,
+ * N2, HCN, CN-, HCO+ and other linear molecules that CONVENTIONS.md lists (whose cylindrical state is a saddle), is a
+ * symmetry-broken one. Use a host-computed wavefunction for chemistry. */
 AIM_API aim_wfn *aim_wfn_from_geometry(
     aim_ctx *ctx,
     int32_t n_atoms,
@@ -1430,8 +1555,11 @@ AIM_API int32_t aim_wfn_get_spin_1rdm(
  * AIM_XC_UNAVAILABLE. So is any file whose occupations, <Molecular Orbital Spin Types>, alpha/beta electron
  * counts and <Active 2-RDMs> do not determine the pair density (see aim_wfn_set_rhf_exchange_cumulant); an
  * <Active 2-RDMs> section with values missing, non-finite or inconsistent is such a case.
- * A <2RDM Block> is used only with the unrelaxed (CI_UNRELAXED) 1-RDM of the same state ordinal. When the selected
- * 1-RDM is ZVEC_RELAXED (a plain load prefers it), or the ordinals differ, the file's pair density is not used: the
+ * A <2RDM Block> is used only with the unrelaxed (CI_UNRELAXED) 1-RDM of the same state ordinal, or with the
+ * coupled-cluster 1-RDM of that ordinal whose host wrote the pair (a coupled-cluster pair is the Hermitian part of the
+ * host's raw density, CONVENTIONS.md 4.9; a file that does not declare it has none, and none is inferred). When the
+ * selected 1-RDM is ZVEC_RELAXED (a plain load prefers it) or a coupled-cluster kind without a pair of its own, or the
+ * ordinals differ, the file's pair density is not used: the
  * load succeeds, the handle is AIM_XC_UNAVAILABLE (aim_wfn_xc_info), and BIE requests return
  * AIM_ERR_UNSUPPORTED, while the density, its derivatives and the basins stay available.
  * Incomplete one-particle data are refused with AIM_ERR_PARSE: a block with too few or too many or non-finite
@@ -1453,11 +1581,38 @@ AIM_API aim_wfn *aim_wfn_load_file(
 
 AIM_API aim_wfn *aim_wfn_load_wfx(const char *wfx_path, int32_t *status_out);
 
+/* The density kinds of a state-specific one-particle density (CONVENTIONS.md 4.9, "Density kinds"). The tokens are
+ * PRIMARY_ORBITALS (the file's primary orbital payload; SCF and DHF name the same selection),
+ * CI_UNRELAXED (expectation value of a variational wavefunction, no orbital response),
+ * ZVEC_RELAXED (response density with orbital relaxation),
+ * CC_LAMBDA_UNRELAXED (a coupled-cluster ground state from its Lambda and T amplitudes, no orbital response) and
+ * EOM_CC_UNRELAXED (an EOM-CC state from its left and right vectors, no orbital response).
+ * The two coupled-cluster kinds store the Hermitian part of a density that is not Hermitian and need not be
+ * N-representable: its natural occupations may leave [0, 1] (spin orbitals) or [0, 2] (spatial orbitals), and AIM keeps
+ * them as stored. No pair density follows from them: it is unavailable unless the producer states a pair of its own, of the
+ * same kind and the same state (aim_cc_pair_report_load says what that pair is and what its Hermitian part dropped). */
 typedef enum {
     AIM_WFX_DEFAULT_ORBITALS = 0,
     AIM_WFX_CI_UNRELAXED = 1,
-    AIM_WFX_ZVEC_RELAXED = 2
+    AIM_WFX_ZVEC_RELAXED = 2,
+    AIM_WFX_CC_LAMBDA_UNRELAXED = 3,
+    AIM_WFX_EOM_CC_UNRELAXED = 4
 } aim_wfx_density_kind;
+
+/* The token of a density kind in WFX and AIM-H5 files (exact, case-sensitive; PRIMARY_ORBITALS for
+ * AIM_WFX_DEFAULT_ORBITALS), NULL for a value that is no kind. */
+AIM_API const char *aim_wfx_density_kind_token(int32_t density_kind);
+/* The kind a token names, -1 for any other text. PRIMARY_ORBITALS, SCF and DHF name AIM_WFX_DEFAULT_ORBITALS. */
+AIM_API int32_t aim_wfx_density_kind_from_token(const char *token);
+/* 1 for a kind that names a state-specific 1-RDM block (every kind but AIM_WFX_DEFAULT_ORBITALS), 0 otherwise. */
+AIM_API int32_t aim_wfx_density_kind_is_state_rdm(int32_t density_kind);
+/* 1 when no pair density follows from a 1-RDM of this kind: a response density (ZVEC_RELAXED). A coupled-cluster 1-RDM
+ * has a pair density only where its host wrote one of the same kind (aim_wfx_density_kind_is_coupled_cluster). 0 for the
+ * others. */
+AIM_API int32_t aim_wfx_density_kind_has_no_pair_density(int32_t density_kind);
+/* 1 for the two coupled-cluster kinds (AIM_WFX_CC_LAMBDA_UNRELAXED, AIM_WFX_EOM_CC_UNRELAXED), 0 for the others. Their pair
+ * density is the one their host wrote for the same state and kind, never an inferred one. */
+AIM_API int32_t aim_wfx_density_kind_is_coupled_cluster(int32_t density_kind);
 
 typedef enum {
     AIM_WFX_SELECT_STATE_ID = 1,
@@ -1520,7 +1675,8 @@ typedef struct aim_wfx_state_identity {
  * wfx_state is the positive file-local ordinal in the RDM block header. Solver root and symmetry belong to
  * the producer's state metadata. AIM_ERR_UNSUPPORTED means the requested state/kind is absent or the file
  * representation is unsupported. AIM_ERR_PARSE means the records are malformed or the selection is duplicated.
- * The ordinary loader continues to prefer the first ZVEC_RELAXED block, followed by the first CI_UNRELAXED block. */
+ * The ordinary loader continues to prefer the first ZVEC_RELAXED block, followed by the first CI_UNRELAXED block and
+ * then the first coupled-cluster block (CC_LAMBDA_UNRELAXED or EOM_CC_UNRELAXED, whichever comes first). */
 AIM_API aim_wfn *aim_wfn_load_wfx_state(const char *path, int32_t wfx_state, int32_t density_kind,
                                              int32_t *status_out);
 
@@ -1835,6 +1991,10 @@ typedef struct aim_em_pulse_mode {
     double  a_im[3];
 } aim_em_pulse_mode;
 
+/* A state with london_giao set and a nonzero bfield has London orbitals: each basis function carries the phase
+ * exp(-(i/2) (B x (R - O)) . r) of its centre R, O the gauge origin (the origin of the frame without one), and its kinetic
+ * energy is that of the mechanical momentum -i grad + (1/2) B x (r - O) (CONVENTIONS.md Section 4.12). aim_wfn_set_em_field
+ * then takes the electron count and the orthonormality of the state from the London overlap and withholds its pair density. */
 typedef struct aim_em_field_spec {
     double   efield[3];
     double   bfield[3];
@@ -2254,6 +2414,11 @@ typedef struct aim_energy_breakdown {
     double e_uniform_electric; /* -E dot mu, total electronic and nuclear dipole about the coordinate origin */
     double e_external_charge_self; /* repulsion among external point charges, signed: NOT in e_Vnn or e_total (aim_wfn_center_role) */
     int32_t n_external_charges;    /* centres with charge and no function centred on them */
+    /* A Kohn-Sham model handle (aim_wfn_set_ks_definition, aim/ks_dft.h): e_coulomb_J is J, e_xc_or_K the exact exchange
+     * of the orbitals times the exact-exchange coefficient, e_2e their sum (the host's two_electron term), and the
+     * semilocal exchange-correlation energy below, by atom-centred quadrature, is in e_total. NaN for any other handle. */
+    double e_xc_semilocal;         /* hartree, on the central adaptive multicentre rule at a hundredth of quad.tol */
+    double e_xc_semilocal_error;   /* hartree, that value minus the one on the rule at quad.tol: the quadrature's own estimate of its error */
 } aim_energy_breakdown;
 
 /* e_Vnn is the repulsion of the nuclei with each other and with the external point charges; the repulsion among
@@ -2443,7 +2608,9 @@ extern "C" {
  * The components of orders 0 to 2 are computed as for deriv_order 2 whatever the order asked for (the same bits under
  * the floating-point model of Section 4.6). This function makes no precision
  * judgment: AIM_OK says nothing about how many digits survive where terms cancel (aim_eval_density_jet judges the
- * density's derivatives). AIM_ERR_ARG, with nothing written, for a NULL pointer or deriv_order outside the range. */
+ * density's derivatives). AIM_ERR_ARG, with nothing written, for a NULL pointer or deriv_order outside the range;
+ * AIM_ERR_UNSUPPORTED, with nothing written, for a state of London orbitals (a nonzero field and the London flag): its
+ * basis functions are complex, with the phase factors of their centres, and the real Gaussians are not them. */
 AIM_API int32_t aim_eval_ao_jet(
     const aim_wfn *wfn,
     const double *xyz,
@@ -2470,6 +2637,12 @@ AIM_API int32_t aim_eval_density_batch(
     double *lap_out,
     double *G_out,
     double *K_out);
+
+/* For a state of London orbitals (CONVENTIONS.md Section 4.12) the orbitals are complex with the phased basis functions, the
+ * density and its derivatives are those of the phased orbitals, and G and K are those of the mechanical momentum
+ * -i grad + A, A = (1/2) B x (r - O): K - G = -lap rho / 4 still holds, and none of them depends on the gauge origin O.
+ * The same holds for aim_eval_density_jet below. AIM_ERR_UNSUPPORTED, with nothing written, for such a state that cannot
+ * be phased (an effective-core density, an explicit vector potential or pulse, a basis function on several centres). */
 
 /* The density rho = sum_i n_i |psi_i|^2, with <EDF> core densities, and its derivatives at one point, to order
  * deriv_order = 0 .. AIM_AO_JET_MAX_ORDER, judged by a bound of their rounding error (CONVENTIONS.md Section 4.6):
@@ -2659,6 +2832,19 @@ AIM_API int32_t aim_ctx_set_basin_guide(aim_ctx *ctx, const aim_density_source *
  * and hess_out are optional, and are written when deriv_order is at least one or two. The density is the real-space
  * contraction of the selected full-complex spinor 1-RDM with the explicit quaternion/Kramers spinor basis. */
 AIM_API int32_t aim_wfx_4c_density_eval_point(
+    const aim_wfx_4c_density *density,
+    const double xyz_bohr[3],
+    int32_t deriv_order,
+    double *rho_out,
+    double grad_out[3],
+    double hess_out[9]);
+
+/* The density of the small components alone, rho_S = psi_S^dagger psi_S, at one Cartesian point in bohr, with the same
+ * arguments as aim_wfx_4c_density_eval_point. J^0 = rho_L + rho_S for the large-component density rho_L, so the large
+ * component is the difference of the two evaluations. A density without small-component functions has rho_S = 0
+ * everywhere. rho_S is the density whose boundary flux aim_mc_integrate_basins reports as small_component_boundary_flux.
+ * AIM_ERR_ARG, AIM_ERR_RANGE and AIM_ERR_NOMEM as for aim_wfx_4c_density_eval_point. */
+AIM_API int32_t aim_wfx_4c_density_eval_small_point(
     const aim_wfx_4c_density *density,
     const double xyz_bohr[3],
     int32_t deriv_order,
@@ -4045,7 +4231,10 @@ typedef struct aim_4c_bie_options {
  * nuclear repulsion. Select exactly one of AIM_4C_BIE_COULOMB (DC),
  * AIM_4C_BIE_GAUNT (DC plus Gaunt), or AIM_4C_BIE_BREIT (DC plus full Breit).
  * The selected state must supply both spinor components and a pair density.
- * AIM_ERR_UNSUPPORTED means an analytic contraction is unavailable. */
+ * AIM_ERR_UNSUPPORTED means an analytic contraction is unavailable. When the contraction is
+ * refused for its size (primitive-pair quartets or the dense primitive pair-density matrix)
+ * aim_last_error_detail() names the limit that was exceeded; the reference is never replaced
+ * by quadrature and the result, when returned, is the exact analytic contraction. */
 AIM_API int32_t aim_4c_mol_ref_energy(
     aim_ctx *ctx, const aim_wfx_4c_density *density, uint32_t operator_flag, double *energy_out);
 
@@ -4855,6 +5044,11 @@ typedef struct aim_native_energy_terms {
     double *values;
 } aim_native_energy_terms;
 AIM_API int32_t aim_h5_read_native_energy_terms(const char *h5_path, aim_native_energy_terms *out);
+
+/* The functional definition of a Kohn-Sham state (`<AIM Exchange-Correlation Functional Definition>`,
+ * /system/xc_definition; CONVENTIONS.md 4.11.14, aim/ks_dft.h). AIM_ERR_UNSUPPORTED when the file has none (or a build
+ * without HDF5), AIM_ERR_PARSE when the group is present and malformed. */
+AIM_API int32_t aim_h5_read_xc_definition(const char *h5_path, aim_ks_xc_definition *out);
 AIM_API void aim_native_energy_terms_free(aim_native_energy_terms *terms);
 
 /* A two-electron approximation a host solved with and declared: density fitting (DF), PARI, MOPARI, FMM, a long-range
@@ -4879,6 +5073,38 @@ typedef struct aim_two_electron_approximation {
     int32_t robust[AIM_TWO_ELECTRON_APPROX_MAX];
 } aim_two_electron_approximation;
 AIM_API int32_t aim_h5_read_two_electron_approximation(const char *h5_path, aim_two_electron_approximation *out);
+
+/* The one-electron operator a host solved with when it is not the nonrelativistic kinetic energy plus nuclear attraction,
+ * named by what the SCF used, which a Hamiltonian label cannot do: a "2C-X2C" label covers the one-electron decoupling
+ * of the whole molecule, atom-local corrections added to the nonrelativistic molecular Hamiltonian, and the different
+ * screenings of the spin-orbit term, which are different operators (CONVENTIONS.md 4.11.15). AIM-WFX-3.0 <AIM One-Electron
+ * Operator>, a block of lines of KEY value; AIM-H5 /system/one_electron_operator, the validated body as a string scalar.
+ * Version 1 has the keys VERSION (1), KIND (X2C_ONE_ELECTRON), DECOUPLING (FULL, ALH, ALU, DLH, DLU or FOCK),
+ * GLOBAL_PICTURE_CHANGE (1 only when one global pair of picture-change matrices reproduces the operator: never for an
+ * atom-local decoupling), SPIN_ORBIT_SCREENING (NONE, SNSO_BOETTGER, SNSO_DC, SNSO_DCB or SNSO_ROW_DEP_DCB),
+ * NUCLEAR_MODEL (POINT or GAUSSIAN), C_AU, REST_MASS_SUBTRACTED, TWO_ELECTRON_OPERATOR (NONRELATIVISTIC_COULOMB),
+ * TWO_ELECTRON_PICTURE_CHANGE (NONE), OPERATOR_MATCH (HOST_DECLARED) and COMPLETE (0 or 1), and optionally MATRIX_BASIS_ID
+ * and MATRIX_FORM, which name an exported operator matrix. A key outside the list, a value outside its vocabulary or a
+ * key given twice makes the file unreadable (AIM_ERR_PARSE), because a skipped record reads as an operator the host never
+ * described. AIM does not evaluate this operator: it names it in the audit and leaves the one-electron term unresolved.
+ * AIM_ERR_UNSUPPORTED when the container declares none. */
+typedef struct aim_one_electron_operator {
+    int32_t version;
+    char    kind[32];
+    char    decoupling[16];
+    int32_t global_picture_change;
+    char    spin_orbit_screening[24];
+    char    nuclear_model[16];
+    double  c_au;
+    int32_t rest_mass_subtracted;
+    char    two_electron_operator[40];
+    char    two_electron_picture_change[16];
+    char    matrix_basis_id[64];  /* empty when no operator matrix is named */
+    char    matrix_form[48];      /* empty when no operator matrix is named */
+    char    operator_match[24];
+    int32_t complete;
+} aim_one_electron_operator;
+AIM_API int32_t aim_h5_read_one_electron_operator(const char *h5_path, aim_one_electron_operator *out);
 
 /* The quantum species of a multicomponent state (/multicomponent, from <Non-BO Quantum Species>): their number. A state
  * with species has a total energy that includes the species' own terms and their coupling with the electrons, which the
@@ -4916,9 +5142,21 @@ typedef struct aim_native_terms_audit {
     double  approximation_difference; /* AIM minus host two_electron when the file declares an approximation, for information
                                          only (it is not judged); NaN otherwise or when AIM did not supply the term */
     char    unevaluated[160];      /* nonzero host terms outside the four AIM compares, comma separated */
+    double  xc_residual;           /* AIM minus host exchange_correlation (aim_h5_audit_native_terms_ks); NaN when it was not compared */
+    double  xc_limit;              /* the limit that residual was held to, hartree; NaN when it was not compared */
 } aim_native_terms_audit;
 AIM_API int32_t aim_h5_audit_native_terms(
     const char *h5_path, const double aim_terms[4], const char *one_electron_reason, aim_native_terms_audit *out);
+
+/* The same for a Kohn-Sham model (aim/ks_dft.h): xc_term is AIM's semilocal exchange-correlation energy of the state
+ * (aim_energy_breakdown.e_xc_semilocal), compared with the host's exchange_correlation term, which is no longer left
+ * unevaluated, and two_electron holds J and the exact exchange. The exchange-correlation term is a quadrature and not an
+ * analytic integral: it fails when |AIM - host| exceeds xc_limit (hartree), which the caller derives from the
+ * quadrature's own error estimate and the host's grid (CONVENTIONS.md 4.11.14). A NaN xc_term, or a manifest with no
+ * exchange_correlation term, leaves the term unresolved and named. */
+AIM_API int32_t aim_h5_audit_native_terms_ks(
+    const char *h5_path, const double aim_terms[4], double xc_term, double xc_limit,
+    const char *one_electron_reason, aim_native_terms_audit *out);
 
 /* The symmetry the run used and what it measured (/aim/symmetry): the group of the nuclear frame and the declared
  * fields, the subgroup that the state certifies, the tolerances and where the state tolerance came from, and the
@@ -6768,6 +7006,16 @@ AIM_API int32_t aim_scene_build(
     uint32_t flags,
     aim_scene *out);
 
+/* A scene from what a completed project stores (nuclei, critical points, traced bond paths), without evaluating its
+ * density: for projects aim_scene_build cannot evaluate, such as four-component J0 projects. Only
+ * AIM_SCENE_INCLUDE_CPS and AIM_SCENE_INCLUDE_BONDS are available; any other layer returns AIM_ERR_UNSUPPORTED, as does a
+ * project without stored topology or bond paths. */
+AIM_API int32_t aim_scene_build_stored(
+    const char *h5_path,
+    const char *title_opt,
+    uint32_t flags,
+    aim_scene *out);
+
 AIM_API void aim_scene_free(aim_scene *sc);
 
 AIM_API int32_t aim_scene_export_json(
@@ -7196,7 +7444,8 @@ AIM_API int32_t aim_h2p_lchem_max_flat(
 /* =========================================================================
  * Multicomponent Non-Born-Oppenheimer (MC-AIM) Prototype (<Non-BO Quantum Species>)
  * =========================================================================
- * Implements Gamma_MC(r) = sum_s (m_e / m_s) rho_s^(1)(r) >= 0 with explicit species
+ * Implements Gamma_MC(r) = sum_s (m_e / m_s) rho_s^(1)(r) >= 0 (the Gamma density and its inverse-mass weights are those of
+ * the multicomponent theory of Goli and Shahbazian) with explicit species
  * metadata, exchange statistics, mass factors, input RDM normalization, and per-species
  * kinetic/basin results kept strictly distinct from aim_atom_result. Densities are used as
  * supplied. Borrowed electronic wavefunctions retain their orbital occupations in either convention.
@@ -7216,6 +7465,23 @@ enum aim_mc_rdm_norm {
     AIM_MC_NORM_UNIT              = 2
 };
 
+/* What the electron slot of a state holds. It decides which field the state partitions:
+ *   RHO          the nonrelativistic (or Levy-Leblond) number density: the field is Gamma_MC = sum_s (m_e/m_s) rho_s;
+ *   J0           J_e^0 = psi^dagger psi of the Dirac picture, large and small components: the field is
+ *                Gamma_MC^rel = sum_s (m_e/m_s) J_s^0, which with nonrelativistic quantum nuclei is
+ *                J_e^0 + sum_s (m_e/m_s) rho_s, reduces to J_e^0 for one species and to Gamma_MC for c -> infinity;
+ *   2C_PICTURE   the density of an effective two-component picture (X2C): not J^0, never labelled gamma_mc_rel;
+ *   UNSPECIFIED  a callback source whose picture the caller did not declare (aim_mc_state_set_electron_field).
+ * Gamma_MC^rel puts J_s^0 in the place of rho_s of the Gamma density of Goli and Shahbazian. It was adopted on 2026-12-23 and
+ * carries the registry status of gamma_MC (aim_selector_find("gamma_mc_rel"): RED, verdict open): a basin result of it is a
+ * diagnostic. */
+enum aim_mc_electron_field {
+    AIM_MC_ELECTRON_FIELD_UNSPECIFIED = 0,
+    AIM_MC_ELECTRON_FIELD_RHO         = 1,
+    AIM_MC_ELECTRON_FIELD_J0          = 2,
+    AIM_MC_ELECTRON_FIELD_2C_PICTURE  = 3
+};
+
 typedef struct aim_mc_state aim_mc_state;
 
 typedef struct aim_mc_state_info {
@@ -7227,6 +7493,8 @@ typedef struct aim_mc_state_info {
     int32_t total_species;        /* (has_electrons ? 1 : 0) + n_quantum_species */
     double  n_electrons;
     double  tr_gamma_mc;          /* analytic sum_s (m_e / m_s) tr_s */
+    int32_t electron_field;       /* enum aim_mc_electron_field */
+    char    field_label[32];      /* the field the state partitions: "gamma_mc_rel", "gamma_mc_2c_picture" or "gamma_mc" */
 } aim_mc_state_info;
 
 typedef struct aim_mc_species_info {
@@ -7268,16 +7536,44 @@ typedef struct aim_mc_basin_result {
     double  K_mc;                 /* sum_s K_s */
     double  L_mc;                 /* K_mc - G_mc */
     double  component_sum_N_diff; /* (sum_s Gamma_N_s) - Gamma_N; independent cubatures leave a finite tolerance-level residual */
+    /* AIM_MC_DIAG_SMALL_COMPONENT_FLUX, four-component electrons only (NaN when not requested). rho_S = psi_S^dagger psi_S is the
+     * density of the small components, J^0 = psi^dagger psi = rho_L + rho_S the selector density, and psibar psi = rho_L - rho_S
+     * the scalar density, which is never a selector. The amplitude boundary term of the second-order Dirac action, on a surface
+     * with outward normal n, is -(eps/2) sum_s m_s^-1 d_n(psibar psi)_s. On the zero-flux surface of Gamma_MC^rel = sum_s
+     * (m_e/m_s) J_s^0, where sum_s m_s^-1 d_n J^0_s vanishes and J^0 = psibar psi + 2 rho_S, it equals
+     * +eps sum_s m_s^-1 d_n rho_S,s: the closure defect of the J^0 selector with respect to K3. It is reported, never
+     * subtracted from the field and never rescaled. The nonrelativistic nuclei have rho_S = 0, so only the electron term
+     * m_e^-1 d_n rho_S,e remains. Atomic units; the three numbers below are the eps = 1 moment over the whole closed boundary
+     * of a basin, computed through the divergence theorem on the sampled basin. */
+    double  small_component_N;             /* int_Omega rho_S d^3r: the small-component population of the basin */
+    double  small_component_boundary_flux; /* oint_{dOmega} sum_s m_s^-1 d_n rho_S,s dS = int_Omega sum_s m_s^-1 Laplacian rho_S,s d^3r.
+                                              A basin with several interatomic surfaces is not decomposed over them, and a defect
+                                              that changes sign on a surface can integrate to zero while it does not vanish */
+    double  total_field_boundary_flux;     /* oint_{dOmega} d_n Gamma dS = int_Omega Laplacian Gamma d^3r, zero for an exact
+                                              zero-flux basin: a control of the partition of the whole field. It carries the cubature
+                                              floor of the Laplacian of the whole field (about 1e-7 per basin for two electrons, the
+                                              same for a Levy-Leblond state), which is not the error of the two numbers above, whose
+                                              integrands are smaller by about N_S / N_e */
     int32_t n_species;
     aim_mc_species_basin species[AIM_MC_MAX_SPECIES];
 } aim_mc_basin_result;
 
 typedef struct aim_mc_report {
-    int32_t selector_tier;        /* AIM_TIER_RED */
+    int32_t selector_tier;        /* AIM_TIER_RED (the registry tier of the field named in field_label) */
+    int32_t electron_field;       /* enum aim_mc_electron_field */
+    char    field_label[32];      /* "gamma_mc_rel", "gamma_mc_2c_picture" or "gamma_mc" */
     int32_t n_basins;
     int32_t n_unconverged_basins;
     int32_t n_species;
     int32_t n_sample_points;
+    uint32_t diagnostics;         /* the diagnostics that were computed: AIM_MC_DIAG_* bits */
+    double  sum_small_component_N;             /* sum over the basins of small_component_N: the small-component population of the
+                                                  state (NaN when not computed) */
+    double  sum_small_component_boundary_flux; /* sum over the basins of small_component_boundary_flux: zero in exact arithmetic,
+                                                  since each interface enters twice with opposite normals, so its size is the
+                                                  quadrature error of the total; misassignment between two basins cancels in it
+                                                  (NaN when not computed) */
+    double  sum_total_field_boundary_flux;     /* the same sum of total_field_boundary_flux (NaN when not computed) */
     double  sum_Gamma_N;
     double  ref_Gamma_N;
     double  closure_residual_Gamma_N;
@@ -7319,6 +7615,35 @@ AIM_API int32_t aim_mc_state_attach_electrons_source(
     void *kinetic_user,
     aim_int kinetic_n_scratch,
     double n_electrons);
+
+/* Diagnostics of aim_mc_integrate_basins, off by default because they add a pass over the sample points.
+ * AIM_MC_DIAG_SMALL_COMPONENT_FLUX requests small_component_N, small_component_boundary_flux and total_field_boundary_flux
+ * of aim_mc_basin_result, for a state whose electron slot is a four-component density with small-component functions. */
+#define AIM_MC_DIAG_SMALL_COMPONENT_FLUX 1u
+
+/* Attach the four-component electrons of a loaded state (aim_wfx_4c_density_load_* ): the electron slot then holds
+ * J_e^0 = psi^dagger psi, large and small components, with the local Dirac kinetic density when the state has small
+ * components. The caller keeps ownership and must keep the density alive as long as mc. The field is J0 for a four-component
+ * Hamiltonian (4C-DC, 4C-DCG, 4C-DCB) with small components, and 2C_PICTURE for a state without them.
+ * AIM_ERR_UNSUPPORTED when the state is a response density or holds fewer electrons than it declares. */
+AIM_API int32_t aim_mc_state_attach_electrons_4c(aim_mc_state *mc, const aim_wfx_4c_density *density);
+
+/* Declare the picture of the electron slot of a callback source or of a wavefunction that holds a density other than the
+ * nonrelativistic one (enum aim_mc_electron_field): the relativistic NEO-FCI declares the J^0 marginals of its Dirac
+ * spinors this way. AIM_ERR_ARG for a value that is not one of the four, AIM_ERR_UNSUPPORTED when the slot holds a
+ * four-component state, which declares its own picture, or no electrons. */
+AIM_API int32_t aim_mc_state_set_electron_field(aim_mc_state *mc, int32_t field);
+
+/* Request diagnostics (AIM_MC_DIAG_* bits; 0 clears them) for the following aim_mc_integrate_basins. AIM_ERR_ARG for an
+ * unknown bit, AIM_ERR_UNSUPPORTED when AIM_MC_DIAG_SMALL_COMPONENT_FLUX is requested and the electron slot is not a
+ * four-component density with small-component functions (a scalar, Levy-Leblond or two-component-picture electron state has no
+ * rho_S). Attaching another electron source clears the request. */
+AIM_API int32_t aim_mc_state_set_diagnostics(aim_mc_state *mc, uint32_t flags);
+
+/* Drop every quantum species and keep the electron slot: the state then partitions the electron field alone (J_e^0 for
+ * four-component electrons, rho_e for a scalar wavefunction). The comparison of that partition with the one of the
+ * whole state is the one-species limit of the adopted field. */
+AIM_API int32_t aim_mc_state_remove_species(aim_mc_state *mc);
 
 /* Add a quantum nuclear / exotic species in Cartesian GTO basis with natural-orbital (occ, mo_C)
  * OR full primitive-basis symmetric 1-RDM (gamma_prim [n_prims * n_prims]). One of {mo_occ/mo_C, gamma_prim}
@@ -8267,6 +8592,35 @@ AIM_API void aim_rdm_coverage_copy_destroy(aim_rdm_coverage *copy);
 
 /* Return an independent deep copy of the complete state/RDM archive attached to wfn. */
 AIM_API int32_t aim_wfn_rdm_archive_copy(const aim_wfn *wfn, aim_rdm_archive **out);
+
+/* The pair density of the selected coupled-cluster state in an RDM archive (CONVENTIONS.md 4.9): the stored block, which is
+ * the Hermitian part (P+P^+)/2 of the host's raw pair density, and the raw density in the record of kind <KIND>_RAW, which
+ * aim never uses for a result. The norms are measured here, on the raw record, and not taken from the host:
+ * antihermitian_* is (P-P^+)/2 over every element of the canonical tensor, hermitian_residual the largest difference of
+ * the stored block from (P+P^+)/2 of the raw one. A raw record that is absent leaves the norms at -1. When the state has a
+ * coupled-cluster 1-RDM but no stored pair, the host's rank-two coverage entry is reported: its status and the code that
+ * opens its reason (cc_pair_density_too_large, eom_cc_pair_density_unsupported, ...). */
+typedef struct aim_cc_pair_report {
+    int32_t density_kind;          /* AIM_WFX_CC_LAMBDA_UNRELAXED or AIM_WFX_EOM_CC_UNRELAXED, -1 when the state is of no such kind */
+    int32_t has_stored_record;     /* the Hermitian-part record is in the archive */
+    int32_t has_raw_record;        /* the raw record is in the archive */
+    int32_t spin_summed;           /* 1: spatial orbitals, spin summed; 0: spin orbitals (spinors) */
+    uint64_t n_orbitals;           /* extent of each axis of the pair records, 0 when there is none */
+    double antihermitian_max;      /* max |P - P^+|/2 of the raw record, -1 when absent */
+    double antihermitian_fro;      /* Frobenius norm of the same, -1 when absent */
+    double hermitian_residual;     /* max |stored - (P+P^+)/2|, -1 when either record is absent */
+    double raw_trace_real;         /* trace of the raw record (N(N-1)), NaN when absent */
+    char coverage_status[24];      /* status of the rank-two coverage entry of the state ("" when it has none) */
+    char coverage_code[64];        /* the code that opens its reason, "" when the reason has none */
+} aim_cc_pair_report;
+
+/* AIM_OK with the report filled when the selected state of the archive has a coupled-cluster 1-RDM (kind in
+ * report->density_kind); AIM_ERR_UNSUPPORTED for a state of any other kind (the report is then zeroed with kind -1). */
+AIM_API int32_t aim_rdm_archive_cc_pair_report(const aim_rdm_archive *archive, aim_cc_pair_report *report);
+/* The same for the archive of a WFX or AIM-H5 file, on any of its routes (scalar or spinor). */
+AIM_API int32_t aim_cc_pair_report_load(const char *path, aim_cc_pair_report *report);
+/* The same for a loaded scalar handle (the archive it was read with). */
+AIM_API int32_t aim_wfn_cc_pair_report(const aim_wfn *wfn, aim_cc_pair_report *report);
 
 #ifdef __cplusplus
 }
